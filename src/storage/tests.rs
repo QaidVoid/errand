@@ -1,13 +1,16 @@
 //! Tests for the root plan and the containment rules a path is judged by.
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::{PAIR_RESERVE_BYTES, Pair, Plan, RootProbe, RootStat, SHARED_STATE_RESERVE_BYTES};
+use super::{
+    PAIR_RESERVE_BYTES, Pair, Plan, RootProbe, RootStat, SHARED_STATE_RESERVE_BYTES, SystemProbe,
+};
 use crate::config::schema::Config;
 use crate::config::validate::validate_config;
 
@@ -148,6 +151,55 @@ fn text(path: &Path) -> String {
 
 fn make(path: &Path) {
     std::fs::create_dir_all(path).expect("a directory");
+}
+
+fn temp_on_device(dev: u64) -> Option<TempDir> {
+    let mut candidates = Vec::new();
+    if let Some(parent) = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+    {
+        candidates.push(parent);
+    }
+    candidates.push(std::env::temp_dir());
+    candidates.push(std::path::PathBuf::from("/var/tmp"));
+    for candidate in candidates {
+        let Ok(dir) = tempfile::Builder::new()
+            .prefix("storage-system-probe")
+            .tempdir_in(&candidate)
+        else {
+            continue;
+        };
+        let Ok(metadata) = std::fs::metadata(dir.path()) else {
+            continue;
+        };
+        if metadata.dev() == dev {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+fn expected_free(path: &Path) -> u64 {
+    let statvfs = nix::sys::statvfs::statvfs(path).expect("a statvfs result");
+    let free = u128::from(statvfs.fragment_size()) * u128::from(statvfs.blocks_available());
+    u64::try_from(free).unwrap_or(u64::MAX)
+}
+
+// Other tests create and remove temporary directories on the same filesystem
+// while this samples, so allow some drift and retry until the samples agree.
+fn matching_stat(path: &Path) -> RootStat {
+    const SLACK: u64 = 1024 * 1024;
+    for _ in 0..100 {
+        let stat = SystemProbe.stat(&text(path)).expect("a system probe stat");
+        if stat.free.abs_diff(expected_free(path)) <= SLACK {
+            return stat;
+        }
+    }
+    panic!(
+        "the probe free space did not agree with statvfs at {}",
+        path.display()
+    );
 }
 
 #[test]
@@ -1522,4 +1574,83 @@ fn pair_available_refuses_a_split_extra() {
     assert!(message.contains(EXTRA_PROJECT));
     assert!(message.contains(EXTRA_STATE));
     assert!(message.contains("different devices"));
+}
+
+#[test]
+fn the_system_probe_reports_a_temp_directory() {
+    let dir = TempDir::new().expect("a temp directory");
+    let stat = matching_stat(dir.path());
+    let metadata = std::fs::metadata(dir.path()).expect("the temp directory metadata");
+
+    assert!(stat.is_dir);
+    assert_eq!(stat.dev, metadata.dev());
+    assert!(stat.free > 0);
+}
+
+#[test]
+fn the_system_probe_reports_a_file_as_not_a_directory() {
+    let dir = TempDir::new().expect("a temp directory");
+    let path = dir.path().join("file");
+    std::fs::write(&path, b"contents").expect("a regular file");
+    let stat = SystemProbe.stat(&text(&path)).expect("a regular file stat");
+
+    assert!(!stat.is_dir);
+}
+
+#[test]
+fn the_system_probe_reports_the_root_directory() {
+    let stat = matching_stat(Path::new("/"));
+    let metadata = std::fs::metadata("/").expect("the root directory metadata");
+
+    assert!(stat.is_dir);
+    assert_eq!(stat.dev, metadata.dev());
+}
+
+#[test]
+fn the_system_probe_refuses_a_missing_path() {
+    let dir = TempDir::new().expect("a temp directory");
+    let missing = dir.path().join("missing");
+
+    assert!(SystemProbe.stat(&text(&missing)).is_err());
+}
+
+#[test]
+fn an_extra_root_on_the_root_device_is_refused_by_the_host_probe() {
+    let root_device = std::fs::metadata("/")
+        .expect("the root directory metadata")
+        .dev();
+    let Some(root_dir) = temp_on_device(root_device) else {
+        println!(
+            "skipping: no writable temp directory on the root filesystem device {root_device}"
+        );
+        return;
+    };
+    let primary = TempDir::new().expect("a temp directory");
+    let primary_project = primary.path().join("projects");
+    let primary_state = primary.path().join("state");
+    let extra_project = root_dir.path().join("projects");
+    let extra_state = root_dir.path().join("state");
+    make(&primary_project);
+    make(&primary_state);
+    make(&extra_project);
+    make(&extra_state);
+
+    let config = configuration(
+        &text(&primary_project),
+        &text(&primary_state),
+        &[(&text(&extra_project), &text(&extra_state))],
+    );
+    let plan = Plan::for_host(&config);
+    let primary_stat = plan
+        .pair_available(plan.primary())
+        .expect("the primary pair is available");
+    let primary_metadata = std::fs::metadata(&primary_state).expect("the primary state metadata");
+    assert_eq!(primary_stat.dev, primary_metadata.dev());
+    let extra = plan.pairs().nth(1).expect("the extra pair");
+
+    let message = plan
+        .pair_available(extra)
+        .expect_err("an extra root on the root filesystem is refused");
+    assert!(message.contains(&text(&extra_project)));
+    assert!(message.contains("root filesystem"));
 }

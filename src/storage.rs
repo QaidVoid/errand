@@ -8,6 +8,7 @@
 //! it carries is what later checks call.
 
 use std::collections::{BTreeMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -58,6 +59,22 @@ pub(crate) trait RootProbe: Send + Sync {
     fn stat(&self, path: &str) -> std::io::Result<RootStat>;
 }
 
+/// Reads a root's device, free space, and kind from the host filesystem.
+pub(crate) struct SystemProbe;
+
+impl RootProbe for SystemProbe {
+    fn stat(&self, path: &str) -> std::io::Result<RootStat> {
+        let metadata = std::fs::metadata(path)?;
+        let statvfs = nix::sys::statvfs::statvfs(path)?;
+        let free = u128::from(statvfs.fragment_size()) * u128::from(statvfs.blocks_available());
+        Ok(RootStat {
+            dev: metadata.dev(),
+            free: u64::try_from(free).unwrap_or(u64::MAX),
+            is_dir: metadata.is_dir(),
+        })
+    }
+}
+
 /// Every pair a daemon may place a session on, and the probe later checks use.
 pub struct Plan {
     primary: Pair,
@@ -96,6 +113,15 @@ impl Plan {
             has_storage: config.storage.is_some(),
             probe,
         }
+    }
+
+    /// Builds the plan from the resolved configuration with the host probe.
+    #[allow(
+        dead_code,
+        reason = "built by the startup and CLI wiring that follows this module"
+    )]
+    pub fn for_host(config: &Config) -> Self {
+        Self::new(config, Arc::new(SystemProbe))
     }
 
     /// Every pair, the primary pair first and then the extras in declaration
