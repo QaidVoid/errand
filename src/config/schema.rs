@@ -822,6 +822,40 @@ pub struct RetentionConfig {
     pub every: String,
 }
 
+/// Storage beyond the primary `projectRoot` and `stateDir` pair.
+///
+/// Absent means no extra root and no draining of the primary pair. An extra
+/// root is storage the operator has already prepared; the daemon never
+/// creates one.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageConfig {
+    /// Whether the primary `projectRoot` and `stateDir` pair takes no new
+    /// sessions. Sessions already on it keep running until they end.
+    pub primary_draining: bool,
+    /// Extra project and state root pairs. Each must already exist, and the
+    /// daemon never creates one.
+    pub roots: Vec<StorageRoot>,
+}
+
+/// One extra project and state root pair.
+///
+/// Both paths name storage the operator has prepared, and the daemon never
+/// creates this pair. Neither path may duplicate or sit inside any other
+/// root's project or state directory.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageRoot {
+    /// Absolute path under which this root's session project directories
+    /// live.
+    pub project_root: String,
+    /// Where this root's per-session state directories live.
+    pub state_dir: String,
+    /// Whether this root takes no new sessions. Sessions already on it keep
+    /// running until they end.
+    pub draining: bool,
+}
+
 /// The fully resolved configuration the daemon runs on.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -841,6 +875,9 @@ pub struct Config {
     /// write both, and the transcript is kept beside this directory precisely
     /// so that it cannot.
     pub state_dir: String,
+    /// Extra project and state roots, or none when only the primary pair is
+    /// used. The daemon never creates an extra root.
+    pub storage: Option<StorageConfig>,
     /// What a session may consume, and what the backend enforces.
     pub sandbox: SandboxConfig,
     /// How much of the agent's activity reaches the thread.

@@ -252,6 +252,7 @@ fn shown_type(type_: &str) -> String {
         "Vec<String>" => "string[]".to_owned(),
         "Vec<u16>" => "number[]".to_owned(),
         "Vec<PluginConfig>" => "Plugin[]".to_owned(),
+        "Vec<StorageRoot>" => "StorageRoot[]".to_owned(),
         "HashMap<String, String>" | "BTreeMap<String, String>" => {
             "Record<string, string>".to_owned()
         }
@@ -297,6 +298,7 @@ pub fn required_fields() -> std::collections::BTreeSet<String> {
     collect(&serde_json::json!({ "forge": { "app": {} } }));
     collect(&serde_json::json!({ "github": { "app": {} } }));
     collect(&serde_json::json!({ "web": { "login": {} } }));
+    collect(&serde_json::json!({ "storage": {} }));
     named
 }
 
@@ -385,6 +387,8 @@ fn defaults_table() -> BTreeMap<&'static str, Value> {
             Value::from(defaults::RETENTION_OLDER_THAN),
         ),
         ("retention/every", Value::from(defaults::RETENTION_EVERY)),
+        ("storage/primarydraining", Value::Bool(false)),
+        ("storageroot/draining", Value::Bool(false)),
         // Left out, a token asks for everything its installation was granted.
         ("forgeapp/permissions", serde_json::json!({})),
         ("forgeapp/repositories", serde_json::json!([])),
@@ -470,7 +474,7 @@ fn defaults_table() -> BTreeMap<&'static str, Value> {
 ///
 /// Ordered here rather than taken from the file, because what a reader needs
 /// first is not the order the types happen to be declared in.
-const KEYS: [(&str, &str); 20] = [
+const KEYS: [(&str, &str); 22] = [
     ("Root", "top level"),
     ("Chat", "chat"),
     ("Agent", "agent"),
@@ -491,6 +495,8 @@ const KEYS: [(&str, &str); 20] = [
     ("Limits", "limits"),
     ("Timeouts", "timeouts"),
     ("Retention", "retention"),
+    ("Storage", "storage"),
+    ("StorageRoot", "storage.roots[]"),
 ];
 
 /// The configuration reference.
@@ -613,6 +619,9 @@ fn json_type(type_: &str, sections: &[Section]) -> Value {
         "number[]" => json!({ "type": "array", "items": { "type": "number" } }),
         "Plugin[]" => {
             json!({ "type": "array", "items": json_type("PluginConfig", sections) })
+        }
+        "StorageRoot[]" => {
+            json!({ "type": "array", "items": json_type("StorageRoot", sections) })
         }
         "Record<string, string>" => json!({
             "type": "object",

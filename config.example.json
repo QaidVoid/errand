@@ -33,6 +33,16 @@
   },
   "projectRoot": "/srv/errand/projects",
   "stateDir": "/var/lib/errand",
+  "storage": {
+    "primaryDraining": false,
+    "roots": [
+      {
+        "projectRoot": "/mnt/errand/projects",
+        "stateDir": "/mnt/errand/state",
+        "draining": false
+      }
+    ]
+  },
   "sandbox": {
     "backend": "bailey",
     "requireFullEnforcement": true,

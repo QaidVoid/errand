@@ -18,7 +18,7 @@ use crate::config::schema::{
     self, AgentConfig, ChatConfig, Config, ConfigError, DelegateConfig, EgressConfig, EgressMode,
     ForgeAppConfig, ForgeConfig, ForgeKind, ForgeTrigger, IncusConfig, LimitsConfig, NetworkMode,
     OutputConfig, PluginConfig, PolicyExtraConfig, RetentionConfig, SandboxBackend, SandboxConfig,
-    ShutdownConfig, TimeoutsConfig, WebConfig, WebLoginConfig,
+    ShutdownConfig, StorageConfig, StorageRoot, TimeoutsConfig, WebConfig, WebLoginConfig,
 };
 use crate::config::size::parse_size;
 use crate::config::usage::UsageShape;
@@ -26,7 +26,7 @@ use crate::config::usage::UsageShape;
 /// Variables the policy sets itself, and so refuses to take from a file.
 const SET_BY_THE_POLICY: [&str; 2] = ["PATH", "HOME"];
 
-const KNOWN_ROOT: [&str; 14] = [
+const KNOWN_ROOT: [&str; 15] = [
     // Not a setting: it is how an editor finds the schema to check the file
     // against, and refusing it would make the file uncheckable.
     "$schema",
@@ -36,6 +36,7 @@ const KNOWN_ROOT: [&str; 14] = [
     "github",
     "projectRoot",
     "stateDir",
+    "storage",
     "sandbox",
     "output",
     "shutdown",
@@ -44,6 +45,8 @@ const KNOWN_ROOT: [&str; 14] = [
     "timeouts",
     "retention",
 ];
+const KNOWN_STORAGE: [&str; 2] = ["primaryDraining", "roots"];
+const KNOWN_STORAGE_ROOT: [&str; 3] = ["projectRoot", "stateDir", "draining"];
 const KNOWN_RETENTION: [&str; 3] = ["enabled", "olderThan", "every"];
 const KNOWN_CHAT: [&str; 6] = [
     "token",
@@ -496,18 +499,29 @@ fn nests(one: &str, other: &str) -> bool {
 }
 
 fn directory(source: &Map<String, Value>, key: &str, problems: &mut Problems) -> String {
+    directory_in(source, key, key, problems)
+}
+
+/// A required absolute directory, named in a refusal by `label` rather than
+/// by the bare key, so a path inside a list says which entry it belongs to.
+fn directory_in(
+    source: &Map<String, Value>,
+    key: &str,
+    label: &str,
+    problems: &mut Problems,
+) -> String {
     match source.get(key) {
         Some(Value::String(value)) if !value.trim().is_empty() => {
             let path = value.trim();
             if is_absolute(path) {
                 resolve(path)
             } else {
-                problems.add(format!("{key} must be an absolute path, got {path}"));
+                problems.add(format!("{label} must be an absolute path, got {path}"));
                 String::new()
             }
         }
         _ => {
-            problems.add(format!("{key} is required and must be an absolute path"));
+            problems.add(format!("{label} is required and must be an absolute path"));
             String::new()
         }
     }
@@ -2248,6 +2262,192 @@ fn validate_retention(raw: &Map<String, Value>, problems: &mut Problems) -> Rete
     }
 }
 
+/// Reads the extra storage roots, which the whole section may omit.
+///
+/// A root is a pair of directories the operator has already prepared, so its
+/// paths are resolved as the primary pair is and nothing here checks whether
+/// they exist. Validation stays a pure reading of the file: a root that is
+/// temporarily unmounted must not stop the daemon from reading its
+/// configuration.
+fn validate_storage(
+    raw: &Map<String, Value>,
+    project_root: &str,
+    state_dir: &str,
+    problems: &mut Problems,
+) -> Option<StorageConfig> {
+    raw.get("storage")?;
+    let source = section(raw, "storage");
+    reject_unknown(&source, &KNOWN_STORAGE, "storage", problems);
+
+    let primary_draining = flag(&source, "primaryDraining", false, "storage", problems);
+
+    let mut roots = Vec::new();
+    match source.get("roots") {
+        None => problems.add(
+            "storage.roots is required and must be a list of root pairs; omit storage entirely \
+             when it names none",
+        ),
+        Some(Value::Array(entries)) => {
+            for (index, entry) in entries.iter().enumerate() {
+                let place = format!("storage.roots[{index}]");
+                let Some(fields) = entry.as_object() else {
+                    problems.add(format!(
+                        "{place} must be an object naming projectRoot and stateDir"
+                    ));
+                    continue;
+                };
+                reject_unknown(fields, &KNOWN_STORAGE_ROOT, &place, problems);
+                roots.push(StorageRoot {
+                    project_root: directory_in(
+                        fields,
+                        "projectRoot",
+                        &format!("{place}.projectRoot"),
+                        problems,
+                    ),
+                    state_dir: directory_in(
+                        fields,
+                        "stateDir",
+                        &format!("{place}.stateDir"),
+                        problems,
+                    ),
+                    draining: flag(fields, "draining", false, &place, problems),
+                });
+            }
+            if entries.is_empty() && !primary_draining {
+                problems.add(
+                    "storage is set but names nothing; remove it, name a root, or set \
+                     storage.primaryDraining",
+                );
+            }
+        }
+        Some(_) => problems.add("storage.roots must be a list of root pairs"),
+    }
+
+    for (index, root) in roots.iter().enumerate() {
+        if !project_root.is_empty()
+            && !state_dir.is_empty()
+            && root.project_root == project_root
+            && root.state_dir == state_dir
+        {
+            problems.add(format!(
+                "storage.roots[{index}] repeats the primary projectRoot and stateDir pair; set \
+                 storage.primaryDraining instead of naming it as a root"
+            ));
+        }
+    }
+
+    validate_root_paths(project_root, state_dir, &roots, problems);
+
+    Some(StorageConfig {
+        primary_draining,
+        roots,
+    })
+}
+
+/// Refuses roots that share a path or sit inside one another.
+///
+/// Compared where each really is, so a `..` or a link cannot hide two roots
+/// that would write the same tree. The primary pair is compared with the
+/// extras too, so an extra cannot be placed inside it or around it.
+fn validate_root_paths(
+    project_root: &str,
+    state_dir: &str,
+    roots: &[StorageRoot],
+    problems: &mut Problems,
+) {
+    struct RootPaths {
+        project_label: String,
+        state_label: String,
+        project: String,
+        state: String,
+    }
+
+    let mut pairs = Vec::new();
+    if !project_root.is_empty() && !state_dir.is_empty() {
+        pairs.push(RootPaths {
+            project_label: "projectRoot".to_owned(),
+            state_label: "stateDir".to_owned(),
+            project: real_path(project_root),
+            state: real_path(state_dir),
+        });
+    }
+
+    for (index, root) in roots.iter().enumerate() {
+        if root.project_root.is_empty() || root.state_dir.is_empty() {
+            continue;
+        }
+        let place = format!("storage.roots[{index}]");
+        let project_label = format!("{place}.projectRoot");
+        let state_label = format!("{place}.stateDir");
+        let project = real_path(&root.project_root);
+        let state = real_path(&root.state_dir);
+
+        if nests(&project, &state) {
+            problems.add(format!(
+                "{project_label} and {state_label} must be separate directories, neither inside \
+                 the other: a session may write both"
+            ));
+        }
+
+        for other in &pairs {
+            compare_root_paths(
+                &project_label,
+                &project,
+                &other.project_label,
+                &other.project,
+                problems,
+            );
+            compare_root_paths(
+                &project_label,
+                &project,
+                &other.state_label,
+                &other.state,
+                problems,
+            );
+            compare_root_paths(
+                &state_label,
+                &state,
+                &other.project_label,
+                &other.project,
+                problems,
+            );
+            compare_root_paths(
+                &state_label,
+                &state,
+                &other.state_label,
+                &other.state,
+                problems,
+            );
+        }
+
+        pairs.push(RootPaths {
+            project_label,
+            state_label,
+            project,
+            state,
+        });
+    }
+}
+
+/// Refuses two paths that are the same directory or one inside the other.
+fn compare_root_paths(
+    left_label: &str,
+    left: &str,
+    right_label: &str,
+    right: &str,
+    problems: &mut Problems,
+) {
+    if left == right {
+        problems.add(format!(
+            "{left_label} and {right_label} are the same directory; every root needs its own path"
+        ));
+    } else if nests(left, right) {
+        problems.add(format!(
+            "{left_label} and {right_label} must not sit inside one another"
+        ));
+    }
+}
+
 /// What a configuration that still spells the forge section `github` should
 /// be told, as a warning rather than a refusal: the spelling is read, and
 /// accepted until it is not. Empty when the file names `forge`, or no forge
@@ -2284,6 +2484,7 @@ pub fn validate_config(parsed: &Value) -> Result<Config, ConfigError> {
     let forge = validate_forge(raw, &mut problems);
     let project_root = directory(raw, "projectRoot", &mut problems);
     let state_dir = directory(raw, "stateDir", &mut problems);
+    let storage = validate_storage(raw, &project_root, &state_dir, &mut problems);
     let sandbox = validate_sandbox(raw, &mut problems);
     let output = validate_output(raw, &mut problems);
     let shutdown = validate_shutdown(raw, &mut problems);
@@ -2308,18 +2509,25 @@ pub fn validate_config(parsed: &Value) -> Result<Config, ConfigError> {
     // read is the App itself, able to mint any permission it was granted.
     // Compared where each really is, so neither a `..` nor a link moves the
     // key into a root without it showing.
+    let mut readable_roots: Vec<&str> = vec![&project_root, &state_dir];
+    if let Some(storage) = storage.as_ref() {
+        for root in &storage.roots {
+            readable_roots.push(&root.project_root);
+            readable_roots.push(&root.state_dir);
+        }
+    }
     if let Some(key) = forge
         .as_ref()
         .and_then(|forge| forge.app.as_ref())
         .map(|app| real_path(&app.private_key_path))
         .filter(|key| !key.is_empty())
-        && [&project_root, &state_dir]
+        && readable_roots
             .iter()
             .any(|root| !root.is_empty() && nests(&real_path(root), &key))
     {
         problems.add(format!(
-            "{}.app.privateKeyPath must lie outside projectRoot and stateDir, which a session \
-             can read",
+            "{}.app.privateKeyPath must lie outside every project and state root, which a \
+             session can read",
             if raw.contains_key("forge") {
                 "forge"
             } else {
@@ -2343,6 +2551,7 @@ pub fn validate_config(parsed: &Value) -> Result<Config, ConfigError> {
             forge,
             project_root,
             state_dir,
+            storage,
             sandbox,
             output,
             shutdown,

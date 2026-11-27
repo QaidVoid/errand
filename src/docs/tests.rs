@@ -408,6 +408,68 @@ fn forge_app_required_fields_and_forgejo_example_are_documented() {
     assert!(page.contains("forge token and repository traffic in cleartext"));
 }
 
+/// A storage root is a typed entry in the page and the editor schema, not an
+/// unconstrained object: its two paths are required and its flag is boolean.
+#[test]
+fn storage_roots_are_documented_as_required_pairs_with_a_draining_flag() {
+    let generated = pages(&schema());
+    let page = &generated["docs/reference/configuration.md"];
+    assert!(page.contains("## storage\n"), "{page}");
+    assert!(page.contains("## storage.roots[]\n"), "{page}");
+    let storage = page
+        .split("## storage\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n## ").next())
+        .expect("the storage section");
+    assert!(
+        storage.contains("| `roots` | `StorageRoot[]` | required |"),
+        "{storage}"
+    );
+    assert!(
+        storage.contains("| `primaryDraining` | `boolean` | `false` |"),
+        "{storage}"
+    );
+    let roots = page
+        .split("## storage.roots[]\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n## ").next())
+        .expect("the storage.roots section");
+    for (field, kind, default) in [
+        ("projectRoot", "string", "required"),
+        ("stateDir", "string", "required"),
+        ("draining", "boolean", "`false`"),
+    ] {
+        assert!(
+            roots.contains(&format!("| `{field}` | `{kind}` | {default} |")),
+            "{roots}"
+        );
+    }
+
+    let schema: serde_json::Value =
+        serde_json::from_str(&generated["config.schema.json"]).expect("JSON");
+    let roots = &schema["properties"]["storage"]["properties"]["roots"];
+    assert_eq!(roots["type"], "array", "{roots}");
+    let item = &roots["items"];
+    assert_eq!(item["type"], "object", "{item}");
+    assert_eq!(item["additionalProperties"], false, "{item}");
+    assert_eq!(
+        item["required"],
+        serde_json::json!(["projectRoot", "stateDir"]),
+        "{item}"
+    );
+    assert_eq!(item["properties"]["projectRoot"]["type"], "string");
+    assert_eq!(item["properties"]["stateDir"]["type"], "string");
+    assert_eq!(item["properties"]["draining"]["type"], "boolean");
+    assert_eq!(
+        schema["properties"]["storage"]["properties"]["primaryDraining"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        schema["properties"]["storage"]["required"],
+        serde_json::json!(["roots"])
+    );
+}
+
 #[test]
 fn web_login_credentials_are_required_when_login_is_configured() {
     let required = required_fields();

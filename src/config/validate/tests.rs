@@ -2228,7 +2228,7 @@ fn a_github_app_is_read_whole_and_checked() {
         ),
         (
             json!({ "appId": 1, "installationId": 7, "privateKeyPath": "/tmp/errand/state/app.pem" }),
-            "outside projectRoot and stateDir",
+            "outside every project and state root",
         ),
     ] {
         assert!(problems_contain(&with(app.clone()), says), "{app}");
@@ -2314,7 +2314,7 @@ fn an_app_key_reached_through_a_link_into_the_state_is_refused() {
         format!("{}/../state/app.pem", projects.display()),
     ] {
         assert!(
-            problems_contain(&with(key.clone()), "outside projectRoot and stateDir"),
+            problems_contain(&with(key.clone()), "outside every project and state root"),
             "{key}"
         );
     }
@@ -2472,4 +2472,225 @@ fn kage_options_kage_reads_are_accepted() {
     }));
 
     assert!(validate_config(&config).is_ok(), "{config}");
+}
+
+/// A storage section names the extra pairs the daemon may place sessions on.
+/// Both flags default to taking new sessions, and an absent section means
+/// only the primary pair exists.
+#[test]
+fn storage_names_extra_roots_and_defaults_to_taking_sessions() {
+    let config = validate_config(&valid(json!({
+        "storage": {
+            "roots": [
+                { "projectRoot": "/srv/extra/projects", "stateDir": "/srv/extra/state" },
+            ],
+        },
+    })))
+    .expect("a storage section with one root resolves");
+
+    let storage = config.storage.expect("the storage section");
+    assert!(!storage.primary_draining);
+    assert_eq!(storage.roots.len(), 1);
+    assert_eq!(storage.roots[0].project_root, "/srv/extra/projects");
+    assert_eq!(storage.roots[0].state_dir, "/srv/extra/state");
+    assert!(!storage.roots[0].draining);
+
+    let draining = validate_config(&valid(json!({
+        "storage": {
+            "primaryDraining": true,
+            "roots": [
+                {
+                    "projectRoot": "/srv/extra/projects",
+                    "stateDir": "/srv/extra/state",
+                    "draining": true,
+                },
+            ],
+        },
+    })))
+    .expect("a draining storage section resolves")
+    .storage
+    .expect("the storage section");
+    assert!(draining.primary_draining);
+    assert!(draining.roots[0].draining);
+
+    assert!(
+        validate_config(&valid(json!({})))
+            .expect("a minimal file resolves")
+            .storage
+            .is_none()
+    );
+}
+
+/// A misspelt key in the storage section or in one of its roots is refused,
+/// since a setting that takes no effect is worse than one that is rejected.
+#[test]
+fn a_misspelled_storage_setting_is_refused_like_any_other() {
+    assert!(problems_contain(
+        &valid(json!({ "storage": { "primaryDrainig": true, "roots": [] } })),
+        "storage.primaryDrainig is not a setting"
+    ));
+    assert!(problems_contain(
+        &valid(json!({
+            "storage": {
+                "roots": [
+                    {
+                        "projectRoot": "/srv/extra/projects",
+                        "stateDir": "/srv/extra/state",
+                        "drainig": true,
+                    },
+                ],
+            },
+        })),
+        "storage.roots[0].drainig is not a setting"
+    ));
+}
+
+#[test]
+fn a_root_repeating_the_primary_pair_is_refused() {
+    assert!(problems_contain(
+        &valid(json!({
+            "storage": {
+                "roots": [
+                    {
+                        "projectRoot": "/tmp/errand/projects",
+                        "stateDir": "/tmp/errand/state",
+                    },
+                ],
+            },
+        })),
+        "repeats the primary projectRoot and stateDir pair"
+    ));
+}
+
+#[test]
+fn the_repeated_primary_pair_refusal_names_primary_draining() {
+    assert!(problems_contain(
+        &valid(json!({
+            "storage": {
+                "roots": [
+                    {
+                        "projectRoot": "/tmp/errand/projects",
+                        "stateDir": "/tmp/errand/state",
+                    },
+                ],
+            },
+        })),
+        "primaryDraining"
+    ));
+}
+
+#[test]
+fn a_relative_path_in_an_extra_root_names_its_indexed_label() {
+    let problems = problems_of(&valid(json!({
+        "storage": {
+            "roots": [
+                { "projectRoot": "projects", "stateDir": "/srv/one/state" },
+                { "projectRoot": "/srv/two/projects", "stateDir": "state" },
+            ],
+        },
+    })))
+    .join("\n");
+
+    assert!(
+        problems.contains("storage.roots[0].projectRoot must be an absolute path"),
+        "{problems}"
+    );
+    assert!(
+        problems.contains("storage.roots[1].stateDir must be an absolute path"),
+        "{problems}"
+    );
+}
+
+#[test]
+fn an_empty_storage_section_is_refused_as_a_no_op() {
+    assert!(problems_contain(
+        &valid(json!({ "storage": { "roots": [] } })),
+        "storage is set but names nothing"
+    ));
+}
+
+#[test]
+fn storage_without_roots_is_refused() {
+    assert!(problems_contain(
+        &valid(json!({ "storage": {} })),
+        "storage.roots is required"
+    ));
+}
+
+#[test]
+fn storage_roots_that_are_not_a_list_are_refused() {
+    assert!(problems_contain(
+        &valid(json!({ "storage": { "roots": "/srv/extra" } })),
+        "storage.roots must be a list of root pairs"
+    ));
+}
+
+#[test]
+fn a_root_entry_that_is_not_an_object_is_refused() {
+    assert!(problems_contain(
+        &valid(json!({ "storage": { "roots": ["/srv/extra"] } })),
+        "storage.roots[0] must be an object naming projectRoot and stateDir"
+    ));
+}
+
+#[test]
+fn an_app_key_inside_an_extra_root_is_refused() {
+    assert!(problems_contain(
+        &valid(json!({
+            "storage": {
+                "roots": [
+                    {
+                        "projectRoot": "/srv/extra/projects",
+                        "stateDir": "/srv/extra/state",
+                    },
+                ],
+            },
+            "github": {
+                "token": "ghp-long-enough",
+                "userName": "bot",
+                "userEmail": "bot@example.com",
+                "app": {
+                    "appId": 1,
+                    "installationId": 2,
+                    "privateKeyPath": "/srv/extra/state/app.pem",
+                },
+            },
+        })),
+        "outside every project and state root"
+    ));
+}
+
+#[test]
+fn extra_roots_must_not_share_or_nest_paths() {
+    let duplicate = problems_of(&valid(json!({
+        "storage": {
+            "roots": [
+                { "projectRoot": "/srv/one/projects", "stateDir": "/srv/one/state" },
+                { "projectRoot": "/srv/two/projects", "stateDir": "/srv/one/state" },
+            ],
+        },
+    })))
+    .join("\n");
+    assert!(
+        duplicate.contains(
+            "storage.roots[1].stateDir and storage.roots[0].stateDir are the same directory"
+        ),
+        "{duplicate}"
+    );
+
+    let nested = problems_of(&valid(json!({
+        "storage": {
+            "roots": [
+                { "projectRoot": "/srv/one/projects", "stateDir": "/srv/one/state" },
+                { "projectRoot": "/srv/one/state/extra", "stateDir": "/srv/two/state" },
+            ],
+        },
+    })))
+    .join("\n");
+    assert!(
+        nested.contains(
+            "storage.roots[1].projectRoot and storage.roots[0].stateDir must not sit inside one another"
+        ),
+        "{nested}"
+    );
 }
