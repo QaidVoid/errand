@@ -7,10 +7,23 @@
 //! against the same set. Building the plan does no filesystem work; the probe
 //! it carries is what later checks call.
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::schema::Config;
+
+/// The free space a pair must keep after a session's budget is admitted.
+///
+/// A floor, not a quota: it keeps one session from filling a pair to its last
+/// byte, and nothing enforces it once the session runs.
+pub const PAIR_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The free space the primary state root must keep for shared state.
+///
+/// A floor, not a quota: the registry, lock, and memory database live there
+/// for every session, including one placed on an extra pair.
+pub const SHARED_STATE_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// One project root and the state directory that goes with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,10 +37,6 @@ pub struct Pair {
 }
 
 /// What one root reports about itself.
-#[allow(
-    dead_code,
-    reason = "constructed by the probe the availability and placement checks build on"
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RootStat {
     /// The device the root's filesystem lives on.
@@ -46,10 +55,6 @@ pub(crate) trait RootProbe: Send + Sync {
     ///
     /// Returns the error the filesystem reports, which is how an unavailable
     /// root is refused rather than guessed at.
-    #[allow(
-        dead_code,
-        reason = "called by the availability and placement checks built on this plan"
-    )]
     fn stat(&self, path: &str) -> std::io::Result<RootStat>;
 }
 
@@ -58,10 +63,6 @@ pub struct Plan {
     primary: Pair,
     extra: Vec<Pair>,
     has_storage: bool,
-    #[allow(
-        dead_code,
-        reason = "read by the availability and placement checks built on this plan"
-    )]
     probe: Arc<dyn RootProbe>,
 }
 
@@ -109,12 +110,241 @@ impl Plan {
     }
 
     /// Whether the configuration named a storage section.
-    #[allow(
-        dead_code,
-        reason = "read by the placement check that skips probing without one"
-    )]
     pub fn has_storage(&self) -> bool {
         self.has_storage
+    }
+
+    /// Checks both roots of `pair` and returns the state root's stat.
+    ///
+    /// The returned stat is the state root's, after both roots were checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the root and the reason when a root cannot be
+    /// probed, is not a directory, or, for an extra pair, is on the root
+    /// filesystem or on a different device from the other root.
+    #[allow(
+        dead_code,
+        reason = "called by resume, collection, and cleanup once they use the plan"
+    )]
+    pub fn pair_available(&self, pair: &Pair) -> Result<RootStat, String> {
+        let project = self.probe_root(&pair.project_root)?;
+        let state = self.probe_root(&pair.state_dir)?;
+        let root = if pair.primary {
+            None
+        } else {
+            Some(self.probe_root("/")?)
+        };
+        Self::check_pair(pair, project, state, root)
+    }
+
+    /// Picks the pair a new session goes on, or explains why none can take it.
+    ///
+    /// # Errors
+    ///
+    /// Returns one message naming every pair, its free space, and why it was
+    /// skipped when no pair has room or the shared primary state reserve is
+    /// not met.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one placement pass with its refusal report"
+    )]
+    #[allow(
+        dead_code,
+        reason = "called by start once it selects a pair after reserving a session"
+    )]
+    pub fn place(&self, live: &Config, budget: u64) -> Result<&Pair, String> {
+        if !self.has_storage() {
+            return Ok(self.primary());
+        }
+
+        let mut cache: BTreeMap<String, Result<RootStat, String>> = BTreeMap::new();
+        let root = if self.extra.is_empty() {
+            None
+        } else {
+            Some(self.stat_once(&mut cache, "/"))
+        };
+        let required = budget.saturating_add(PAIR_RESERVE_BYTES);
+
+        let mut used: HashSet<u64> = HashSet::new();
+        let mut best: Option<(&Pair, u64)> = None;
+        let mut reports: Vec<(&Pair, Option<u64>, Option<String>)> = Vec::new();
+
+        for pair in self.pairs() {
+            let project = self.stat_once(&mut cache, &pair.project_root);
+            let state = self.stat_once(&mut cache, &pair.state_dir);
+            let free = match (&project, &state) {
+                (Ok(project), Ok(state)) => Some(project.free.min(state.free)),
+                _ => None,
+            };
+
+            let live_root = live.storage.as_ref().and_then(|storage| {
+                storage.roots.iter().find(|root| {
+                    root.project_root == pair.project_root && root.state_dir == pair.state_dir
+                })
+            });
+            let draining = if pair.primary {
+                live.storage
+                    .as_ref()
+                    .is_none_or(|storage| storage.primary_draining)
+            } else {
+                live_root.is_none_or(|root| root.draining)
+            };
+
+            let mut reason = if draining {
+                Some("draining".to_owned())
+            } else {
+                match (&project, &state) {
+                    (Ok(project), Ok(state)) => {
+                        let available = if pair.primary {
+                            Self::check_pair(pair, *project, *state, None)
+                        } else {
+                            match &root {
+                                Some(Ok(root)) => {
+                                    Self::check_pair(pair, *project, *state, Some(*root))
+                                }
+                                Some(Err(error)) => Err(error.clone()),
+                                None => Err("the root filesystem was not probed".to_owned()),
+                            }
+                        };
+                        match available {
+                            Err(detail) => Some(format!("unavailable: {detail}")),
+                            Ok(_)
+                                if !pair.primary
+                                    && (used.contains(&project.dev)
+                                        || used.contains(&state.dev)) =>
+                            {
+                                Some(
+                                    "unavailable: a root shares a device with an earlier pair"
+                                        .to_owned(),
+                                )
+                            }
+                            Ok(_) => None,
+                        }
+                    }
+                    (Err(error), _) | (_, Err(error)) => Some(format!("unavailable: {error}")),
+                }
+            };
+
+            if reason.is_none() {
+                match free {
+                    Some(free) if free >= required => {
+                        if best.is_none_or(|(_, best_free)| free > best_free) {
+                            best = Some((pair, free));
+                        }
+                    }
+                    _ => reason = Some(format!("needs {required} free")),
+                }
+            }
+
+            reports.push((pair, free, reason));
+
+            if let Ok(stat) = project {
+                used.insert(stat.dev);
+            }
+            if let Ok(stat) = state {
+                used.insert(stat.dev);
+            }
+        }
+
+        let shared = self.stat_once(&mut cache, &self.primary.state_dir);
+        let shared_problem = match &shared {
+            Err(error) => Some(error.clone()),
+            Ok(stat) if !stat.is_dir => {
+                Some(format!("{} is not a directory", self.primary.state_dir))
+            }
+            Ok(stat) if stat.free < SHARED_STATE_RESERVE_BYTES => Some(format!(
+                "{} has {} free, needs {}",
+                self.primary.state_dir, stat.free, SHARED_STATE_RESERVE_BYTES
+            )),
+            Ok(_) => None,
+        };
+
+        if shared_problem.is_none()
+            && let Some((pair, _)) = best
+        {
+            return Ok(pair);
+        }
+
+        let entries: Vec<String> = reports
+            .iter()
+            .map(|(pair, free, reason)| {
+                let free = free.map_or_else(
+                    || "free space unknown".to_owned(),
+                    |free| format!("free {free}"),
+                );
+                let reason = reason
+                    .clone()
+                    .unwrap_or_else(|| "the shared primary state reserve is not met".to_owned());
+                format!(
+                    "{} and {}: {free}, {reason}",
+                    pair.project_root, pair.state_dir
+                )
+            })
+            .collect();
+        let message = format!("no pair can take a session: {}", entries.join("; "));
+        match shared_problem {
+            Some(problem) => Err(format!("{message}; shared primary state root {problem}")),
+            None => Err(message),
+        }
+    }
+
+    /// Probes one root, naming it when the probe fails.
+    fn probe_root(&self, path: &str) -> Result<RootStat, String> {
+        self.probe
+            .stat(path)
+            .map_err(|error| format!("{path}: {error}"))
+    }
+
+    /// Probes a path at most once, so a pair and the root device share one
+    /// result.
+    fn stat_once(
+        &self,
+        cache: &mut BTreeMap<String, Result<RootStat, String>>,
+        path: &str,
+    ) -> Result<RootStat, String> {
+        if let Some(result) = cache.get(path) {
+            return result.clone();
+        }
+        let result = self.probe_root(path);
+        cache.insert(path.to_owned(), result.clone());
+        result
+    }
+
+    /// The root checks both availability and placement apply to a pair.
+    fn check_pair(
+        pair: &Pair,
+        project: RootStat,
+        state: RootStat,
+        root: Option<RootStat>,
+    ) -> Result<RootStat, String> {
+        if !project.is_dir {
+            return Err(format!("{} is not a directory", pair.project_root));
+        }
+        if !state.is_dir {
+            return Err(format!("{} is not a directory", pair.state_dir));
+        }
+        if !pair.primary {
+            let Some(root) = root else {
+                return Err(format!(
+                    "{} and {} need the root filesystem device",
+                    pair.project_root, pair.state_dir
+                ));
+            };
+            if project.dev != state.dev {
+                return Err(format!(
+                    "{} and {} are on different devices",
+                    pair.project_root, pair.state_dir
+                ));
+            }
+            if project.dev == root.dev {
+                return Err(format!(
+                    "{} and {} are on the root filesystem",
+                    pair.project_root, pair.state_dir
+                ));
+            }
+        }
+        Ok(state)
     }
 
     /// The pair whose state directory contains `path`.
