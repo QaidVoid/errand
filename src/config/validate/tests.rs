@@ -2543,6 +2543,24 @@ fn a_misspelled_storage_setting_is_refused_like_any_other() {
         })),
         "storage.roots[0].drainig is not a setting"
     ));
+    assert!(problems_contain(
+        &valid(json!({ "storage": { "oopsKey": true, "roots": [] } })),
+        "storage.oopsKey is not a setting"
+    ));
+    assert!(problems_contain(
+        &valid(json!({
+            "storage": {
+                "roots": [
+                    {
+                        "projectRoot": "/srv/extra/projects",
+                        "stateDir": "/srv/extra/state",
+                        "oopsKey": true,
+                    },
+                ],
+            },
+        })),
+        "storage.roots[0].oopsKey is not a setting"
+    ));
 }
 
 #[test]
@@ -2575,7 +2593,7 @@ fn the_repeated_primary_pair_refusal_names_primary_draining() {
                 ],
             },
         })),
-        "primaryDraining"
+        "set storage.primaryDraining instead of naming it as a root"
     ));
 }
 
@@ -2660,6 +2678,54 @@ fn an_app_key_inside_an_extra_root_is_refused() {
     ));
 }
 
+/// An App key inside an extra root reached through a link is refused, because
+/// the extra root is compared where it really is rather than as it is spelled.
+#[cfg(unix)]
+#[test]
+fn an_app_key_inside_a_linked_extra_root_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let real_state = temp.path().join("real-extra-state");
+    let extra_projects = temp.path().join("extra-projects");
+    std::fs::create_dir_all(&real_state).unwrap();
+    std::fs::create_dir_all(&extra_projects).unwrap();
+    let key = real_state.join("app.pem");
+    std::fs::write(&key, "key").unwrap();
+    let linked_state = temp.path().join("linked-extra-state");
+    std::os::unix::fs::symlink(&real_state, &linked_state).unwrap();
+
+    assert!(
+        !linked_state.starts_with(&key) && !key.starts_with(&linked_state),
+        "the link and the key are not spelled inside one another"
+    );
+
+    let problems = problems_of(&valid(json!({
+        "storage": {
+            "roots": [
+                {
+                    "projectRoot": extra_projects.display().to_string(),
+                    "stateDir": linked_state.display().to_string(),
+                },
+            ],
+        },
+        "github": {
+            "token": "ghp-long-enough",
+            "userName": "bot",
+            "userEmail": "bot@example.com",
+            "app": {
+                "appId": 1,
+                "installationId": 2,
+                "privateKeyPath": key.display().to_string(),
+            },
+        },
+    })));
+
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("outside every project and state root"),
+        "{problems:?}"
+    );
+}
+
 #[test]
 fn extra_roots_must_not_share_or_nest_paths() {
     let duplicate = problems_of(&valid(json!({
@@ -2692,5 +2758,153 @@ fn extra_roots_must_not_share_or_nest_paths() {
             "storage.roots[1].projectRoot and storage.roots[0].stateDir must not sit inside one another"
         ),
         "{nested}"
+    );
+}
+
+#[test]
+fn two_extra_pairs_are_accepted() {
+    let storage = validate_config(&valid(json!({
+        "storage": {
+            "roots": [
+                { "projectRoot": "/srv/one/projects", "stateDir": "/srv/one/state" },
+                { "projectRoot": "/srv/two/projects", "stateDir": "/srv/two/state" },
+            ],
+        },
+    })))
+    .expect("two extra pairs resolve")
+    .storage
+    .expect("the storage section");
+
+    assert_eq!(storage.roots.len(), 2);
+    assert_eq!(storage.roots[1].project_root, "/srv/two/projects");
+    assert_eq!(storage.roots[1].state_dir, "/srv/two/state");
+}
+
+#[test]
+fn an_empty_storage_is_accepted_when_the_primary_drains() {
+    let storage = validate_config(&valid(json!({
+        "storage": { "primaryDraining": true, "roots": [] },
+    })))
+    .expect("a draining primary with no extra roots resolves")
+    .storage
+    .expect("the storage section");
+
+    assert!(storage.primary_draining);
+    assert!(storage.roots.is_empty());
+}
+
+#[test]
+fn two_extra_roots_may_not_share_a_project_root() {
+    assert!(problems_contain(
+        &valid(json!({
+            "storage": {
+                "roots": [
+                    { "projectRoot": "/srv/one/projects", "stateDir": "/srv/one/state" },
+                    { "projectRoot": "/srv/one/projects", "stateDir": "/srv/two/state" },
+                ],
+            },
+        })),
+        "storage.roots[1].projectRoot and storage.roots[0].projectRoot are the same directory"
+    ));
+}
+
+#[test]
+fn two_extra_roots_may_not_name_the_same_pair() {
+    assert!(problems_contain(
+        &valid(json!({
+            "storage": {
+                "roots": [
+                    { "projectRoot": "/srv/one/projects", "stateDir": "/srv/one/state" },
+                    { "projectRoot": "/srv/one/projects", "stateDir": "/srv/one/state" },
+                ],
+            },
+        })),
+        "storage.roots[1].projectRoot and storage.roots[0].projectRoot are the same directory"
+    ));
+}
+
+#[test]
+fn a_root_project_inside_its_own_state_is_refused() {
+    assert!(problems_contain(
+        &valid(json!({
+            "storage": {
+                "roots": [
+                    { "projectRoot": "/srv/one/state/projects", "stateDir": "/srv/one/state" },
+                ],
+            },
+        })),
+        "storage.roots[0].projectRoot and storage.roots[0].stateDir must be separate directories"
+    ));
+}
+
+#[test]
+fn a_root_state_inside_its_own_project_is_refused() {
+    assert!(problems_contain(
+        &valid(json!({
+            "storage": {
+                "roots": [
+                    { "projectRoot": "/srv/one/projects", "stateDir": "/srv/one/projects/state" },
+                ],
+            },
+        })),
+        "storage.roots[0].projectRoot and storage.roots[0].stateDir must be separate directories"
+    ));
+}
+
+#[test]
+fn a_parent_step_may_not_hide_a_root_inside_another() {
+    assert!(problems_contain(
+        &valid(json!({
+            "storage": {
+                "roots": [
+                    { "projectRoot": "/srv/one/projects", "stateDir": "/srv/one/state" },
+                    {
+                        "projectRoot": "/srv/one/projects/../state/nested",
+                        "stateDir": "/srv/two/state",
+                    },
+                ],
+            },
+        })),
+        "storage.roots[1].projectRoot and storage.roots[0].stateDir must not sit inside one another"
+    ));
+}
+
+/// An extra root spelled as a link that really points inside the primary state
+/// root is refused, because the comparison is made where each path really is.
+#[cfg(unix)]
+#[test]
+fn an_extra_root_reached_through_a_link_into_the_primary_state_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let primary_projects = temp.path().join("primary-projects");
+    let primary_state = temp.path().join("primary-state");
+    let nested = primary_state.join("nested");
+    let extra_projects = temp.path().join("extra-projects");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(&extra_projects).unwrap();
+    let link = temp.path().join("linked-state");
+    std::os::unix::fs::symlink(&nested, &link).unwrap();
+
+    assert!(
+        !link.starts_with(&primary_state),
+        "the link is not spelled inside the primary state"
+    );
+
+    let problems = problems_of(&valid(json!({
+        "projectRoot": primary_projects.display().to_string(),
+        "stateDir": primary_state.display().to_string(),
+        "storage": {
+            "roots": [
+                {
+                    "projectRoot": extra_projects.display().to_string(),
+                    "stateDir": link.display().to_string(),
+                },
+            ],
+        },
+    })))
+    .join("\n");
+
+    assert!(
+        problems.contains("storage.roots[0].stateDir and stateDir must not sit inside one another"),
+        "{problems}"
     );
 }
