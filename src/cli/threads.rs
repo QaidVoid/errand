@@ -17,6 +17,7 @@ use crate::sandbox::broker::receipts::{Outcome, Receipt};
 use crate::session::collect::{Sweep, cold_sessions, collect, owns_project};
 use crate::session::disk::human_size;
 use crate::session::registry::{ThreadRecord, ThreadRegistry};
+use crate::storage::Plan;
 
 /// Where the project a session worked in is read from the policy it kept.
 #[derive(Debug, Clone)]
@@ -78,6 +79,8 @@ pub struct Deps {
     pub hold_lock: HoldLock,
     /// Deletes the receipts of collected sessions.
     pub forget_receipts: ForgetReceipts,
+    /// The storage roots the daemon places sessions on.
+    pub storage: Arc<Plan>,
 }
 
 const USAGE: &str = "\
@@ -516,9 +519,10 @@ fn sweep_once(deps: &Deps, older_than_ms: i64, dry_run: bool, unindexed: bool) -
     }
     let records = deps.registry.lock().expect("the registry lock").all();
     let is_live = |_: &str| false;
+    let primary = deps.storage.primary();
     let sweep = Sweep {
-        state_root: &deps.state_root,
-        project_root: &deps.project_root,
+        state_root: &primary.state_dir,
+        project_root: &primary.project_root,
         now_ms: (deps.now)(),
         older_than_ms,
         is_live: &is_live,

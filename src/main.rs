@@ -189,6 +189,7 @@ async fn threads(args: &[String], env: &Vars, level: LogLevel) -> Result<i32, Co
     let projects = config.project_root.clone();
     let older_than_ms = crate::config::duration::parse_duration(&config.retention.older_than)
         .expect("validated as a length of time");
+    let storage = Arc::new(crate::storage::Plan::for_host(&config));
 
     Ok(run_threads(
         args,
@@ -241,6 +242,7 @@ async fn threads(args: &[String], env: &Vars, level: LogLevel) -> Result<i32, Co
                 crate::sandbox::broker::receipts::forget_sessions(&forgotten, &session_ids)
                     .map_err(|error| error.to_string())
             }),
+            storage,
         },
     )
     .await)

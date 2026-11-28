@@ -6,8 +6,24 @@ use std::sync::{Arc, Mutex};
 use super::{Deps, Found, Project, find_thread, run_threads};
 use crate::log::{LogFields, Logger};
 use crate::session::registry::{ThreadRecord, ThreadRegistry};
+use crate::storage::Plan;
+use crate::storage::testing::FakeProbe;
 
 const NOW: i64 = 1_700_000_000_000;
+
+/// A plan whose primary pair is the roots a test uses, with no extras.
+fn plan_for(state_dir: &str, project_root: &str) -> Arc<Plan> {
+    let primary = crate::storage::Pair {
+        project_root: project_root.to_owned(),
+        state_dir: state_dir.to_owned(),
+        primary: true,
+    };
+    Arc::new(Plan::from_pairs(
+        primary,
+        Vec::new(),
+        Arc::new(FakeProbe::new()),
+    ))
+}
 
 fn record() -> ThreadRecord {
     record_with("thread-aaaa", "s-1", "/state/s-1")
@@ -104,6 +120,7 @@ fn harness(records: Vec<ThreadRecord>) -> Harness {
         older_than_ms: 30 * 24 * 60 * 60 * 1_000,
         hold_lock: Arc::new(|| Ok(Box::new(|| {}))),
         forget_receipts: Arc::new(|_| Ok(0)),
+        storage: plan_for("/state", "/projects"),
     };
     Harness {
         deps,
@@ -647,13 +664,14 @@ async fn reviving_reads_the_project_from_what_the_session_left_on_disk() {
         Logger::new(LogFields::new(), Arc::new(|_level, _line| {})),
     )));
     let written = Arc::new(Mutex::new(Vec::new()));
+    let state_root = root.path().display().to_string();
     let deps = Deps {
         registry: Arc::clone(&registry),
         size_of: Arc::new(|state_dir: String| {
             Box::pin(async move { std::fs::metadata(&state_dir).is_ok().then_some(10) })
         }),
         remove: Arc::new(|_state_dir: String| Box::pin(async { Ok(()) })),
-        state_root: root.path().display().to_string(),
+        state_root: state_root.clone(),
         project_of: Arc::new(|state_dir: String| {
             Box::pin(async move {
                 let policy = std::path::Path::new(&state_dir).join("policy.toml");
@@ -679,6 +697,7 @@ async fn reviving_reads_the_project_from_what_the_session_left_on_disk() {
         older_than_ms: 30 * 24 * 60 * 60 * 1_000,
         hold_lock: Arc::new(|| Ok(Box::new(|| {}))),
         forget_receipts: Arc::new(|_| Ok(0)),
+        storage: plan_for(&state_root, "/projects"),
     };
 
     let session_dir = root.path().join("s-9");
@@ -734,8 +753,11 @@ fn cold_harness() -> (Harness, tempfile::TempDir, std::path::PathBuf) {
     cold.project_name = "cold1".to_owned();
     cold.updated_at = NOW - 40 * 24 * 60 * 60 * 1_000;
     let mut harness = harness(vec![cold, record()]);
-    harness.deps.state_root = state.display().to_string();
-    harness.deps.project_root = projects.display().to_string();
+    let state_root = state.display().to_string();
+    let project_root = projects.display().to_string();
+    harness.deps.storage = plan_for(&state_root, &project_root);
+    harness.deps.state_root = state_root;
+    harness.deps.project_root = project_root;
     (harness, roots, state)
 }
 

@@ -541,6 +541,7 @@ impl Daemon {
             registry: Arc::clone(&self.registry),
             sessions: Arc::clone(&self.sessions),
             log: self.options.log.clone(),
+            storage: Arc::clone(&self.options.storage),
         };
         let log = self.options.log.clone();
         tokio::task::spawn_blocking(move || parts.preview())
@@ -569,6 +570,7 @@ impl Daemon {
             registry: Arc::clone(&self.registry),
             sessions: Arc::clone(&self.sessions),
             log: self.options.log.clone(),
+            storage: Arc::clone(&self.options.storage),
         };
         let mut swept = parts.sweep_off_workers(None).await;
         if !swept.refused.is_empty() {
@@ -1630,6 +1632,7 @@ struct SweepParts {
     registry: Arc<Mutex<ThreadRegistry>>,
     sessions: Arc<SessionManager>,
     log: Logger,
+    storage: Arc<Plan>,
 }
 
 impl SweepParts {
@@ -1655,6 +1658,7 @@ impl SweepParts {
     /// thread, so what it says can change before a sweep runs.
     fn preview(&self) -> Vec<(String, u64)> {
         let config = &self.config;
+        let primary = self.storage.primary();
         let Some(older_than_ms) = parse_duration(&config.retention.older_than) else {
             return Vec::new();
         };
@@ -1662,8 +1666,8 @@ impl SweepParts {
         let sessions = Arc::clone(&self.sessions);
         let is_live = move |session_id: &str| sessions.for_session(session_id).is_some();
         let sweep = Sweep {
-            state_root: &config.state_dir,
-            project_root: &config.project_root,
+            state_root: &primary.state_dir,
+            project_root: &primary.project_root,
             now_ms: now_ms(),
             older_than_ms,
             is_live: &is_live,
@@ -1699,6 +1703,7 @@ impl SweepParts {
     /// the next one. Each collection is logged with what it freed.
     fn sweep(&self, only: Option<&BTreeMap<String, u64>>) -> Swept {
         let config = &self.config;
+        let primary = self.storage.primary();
         let mut swept = Swept::default();
         if !config.retention.enabled {
             return swept;
@@ -1710,8 +1715,8 @@ impl SweepParts {
         let sessions = Arc::clone(&self.sessions);
         let is_live = move |session_id: &str| sessions.for_session(session_id).is_some();
         let sweep = Sweep {
-            state_root: &config.state_dir,
-            project_root: &config.project_root,
+            state_root: &primary.state_dir,
+            project_root: &primary.project_root,
             now_ms: now_ms(),
             older_than_ms,
             is_live: &is_live,
