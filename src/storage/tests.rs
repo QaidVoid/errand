@@ -1,13 +1,13 @@
 //! Tests for the root plan and the containment rules a path is judged by.
 
-use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use super::testing::{FakeProbe, stat};
 use super::{
     PAIR_RESERVE_BYTES, Pair, Plan, RootProbe, RootStat, SHARED_STATE_RESERVE_BYTES, SystemProbe,
 };
@@ -24,40 +24,6 @@ const OTHER_STATE: &str = "/srv/other/state";
 const STATE_DEVICE_PROJECT: &str = "/srv/state-device/projects";
 const STATE_DEVICE_STATE: &str = "/srv/state-device/state";
 const ROOT_DEVICE: u64 = 1;
-
-/// A probe that answers from values a test configures by path.
-#[derive(Debug, Default)]
-struct FakeProbe {
-    stats: BTreeMap<String, RootStat>,
-    calls: Arc<Mutex<Vec<String>>>,
-}
-
-impl FakeProbe {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn with(mut self, path: &str, stat: RootStat) -> Self {
-        self.stats.insert(path.to_owned(), stat);
-        self
-    }
-
-    fn calls(&self) -> Vec<String> {
-        self.calls.lock().expect("the call log lock").clone()
-    }
-}
-
-impl RootProbe for FakeProbe {
-    fn stat(&self, path: &str) -> std::io::Result<RootStat> {
-        self.calls
-            .lock()
-            .expect("the call log lock")
-            .push(path.to_owned());
-        self.stats.get(path).copied().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, format!("no stat for {path}"))
-        })
-    }
-}
 
 fn configuration(project_root: &str, state_dir: &str, extra: &[(&str, &str)]) -> Config {
     let extra: Vec<(&str, &str, bool)> = extra
@@ -128,14 +94,6 @@ fn plan_logged(config: &Config, stats: &[(&str, RootStat)]) -> (Plan, Arc<FakePr
     let probe = Arc::new(probe);
     let root_probe: Arc<dyn RootProbe> = probe.clone();
     (Plan::new(config, root_probe), probe)
-}
-
-fn stat(dev: u64, free: u64) -> RootStat {
-    RootStat {
-        dev,
-        free,
-        is_dir: true,
-    }
 }
 
 fn not_a_directory(dev: u64, free: u64) -> RootStat {

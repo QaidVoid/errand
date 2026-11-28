@@ -118,6 +118,20 @@ impl Plan {
         Self::new(config, Arc::new(SystemProbe))
     }
 
+    /// Builds a plan from pairs, for a test that has no full configuration.
+    ///
+    /// Placement probes because `has_storage` is true, so the fake probe the
+    /// caller passes is what decides which pair is selected.
+    #[cfg(test)]
+    pub(crate) fn from_pairs(primary: Pair, extra: Vec<Pair>, probe: Arc<dyn RootProbe>) -> Self {
+        Self {
+            primary,
+            extra,
+            has_storage: true,
+            probe,
+        }
+    }
+
     /// Every pair, the primary pair first and then the extras in declaration
     /// order.
     pub fn pairs(&self) -> impl Iterator<Item = &Pair> + '_ {
@@ -168,10 +182,6 @@ impl Plan {
     #[expect(
         clippy::too_many_lines,
         reason = "one placement pass with its refusal report"
-    )]
-    #[allow(
-        dead_code,
-        reason = "called by start once it selects a pair after reserving a session"
     )]
     pub fn place(&self, live: &Config, budget: u64) -> Result<&Pair, String> {
         if !self.has_storage() {
@@ -600,6 +610,70 @@ fn contains(root: &str, path: &str) -> bool {
         return false;
     };
     path.starts_with(root)
+}
+
+/// Test-only helpers for building a plan over fake roots.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use super::{Pair, RootProbe, RootStat};
+
+    /// A probe that answers from values a test configures by path.
+    #[derive(Debug, Default)]
+    pub(crate) struct FakeProbe {
+        stats: BTreeMap<String, RootStat>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeProbe {
+        /// A probe with no root configured.
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+
+        /// Answers `path` with `stat`.
+        pub(crate) fn with(mut self, path: &str, stat: RootStat) -> Self {
+            self.stats.insert(path.to_owned(), stat);
+            self
+        }
+
+        /// The paths this probe was asked about, in the order it was asked.
+        pub(crate) fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("the call log lock").clone()
+        }
+    }
+
+    impl RootProbe for FakeProbe {
+        fn stat(&self, path: &str) -> std::io::Result<RootStat> {
+            self.calls
+                .lock()
+                .expect("the call log lock")
+                .push(path.to_owned());
+            self.stats.get(path).copied().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, format!("no stat for {path}"))
+            })
+        }
+    }
+
+    /// A pair with both roots and the primary flag a test asks for.
+    pub(crate) fn pair(project_root: &str, state_dir: &str, primary: bool) -> Pair {
+        Pair {
+            project_root: project_root.to_owned(),
+            state_dir: state_dir.to_owned(),
+            primary,
+        }
+    }
+
+    /// A directory on `dev` with `free` bytes available.
+    pub(crate) fn stat(dev: u64, free: u64) -> RootStat {
+        RootStat {
+            dev,
+            free,
+            is_dir: true,
+        }
+    }
 }
 
 #[cfg(test)]

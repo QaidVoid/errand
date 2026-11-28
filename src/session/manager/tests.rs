@@ -34,7 +34,8 @@ use crate::session::session::Unavailable;
 use crate::session::session::{IncomingMessage, RunningBox, SessionHandle};
 use crate::session::transcript::TRANSCRIPT_FILENAME;
 use crate::session::views::{SessionView, ViewError};
-use crate::storage::Plan;
+use crate::storage::testing::{FakeProbe, pair, stat};
+use crate::storage::{PAIR_RESERVE_BYTES, Plan, RootStat, SHARED_STATE_RESERVE_BYTES};
 
 const OWNER: &str = "100000000000000001";
 
@@ -326,6 +327,7 @@ struct FakeThreads {
     released: Mutex<Vec<String>>,
     closed: Arc<Mutex<Vec<EndReason>>>,
     refuse: Mutex<Option<String>>,
+    refusal_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     next: Mutex<u32>,
 }
 
@@ -336,8 +338,20 @@ impl FakeThreads {
             released: Mutex::new(Vec::new()),
             closed: Arc::new(Mutex::new(Vec::new())),
             refuse: Mutex::new(None),
+            refusal_hook: Mutex::new(None),
             next: Mutex::new(1),
         })
+    }
+
+    fn on_refusal(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.refusal_hook.lock().unwrap() = hook;
+    }
+
+    fn run_refusal_hook(&self) {
+        let hook = self.refusal_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     fn view(&self) -> Arc<QuietView> {
@@ -378,6 +392,7 @@ impl ThreadFactory for FakeThreads {
     fn create(self: Arc<Self>, _message: IncomingMessage, name: String) -> MadeThread {
         Box::pin(async move {
             if let Some(refuse) = self.refuse.lock().unwrap().clone() {
+                self.run_refusal_hook();
                 return Err(refuse);
             }
             self.created.lock().unwrap().push(name);
@@ -393,6 +408,7 @@ impl ThreadFactory for FakeThreads {
     fn open(self: Arc<Self>, name: String, _opener: String) -> MadeThread {
         Box::pin(async move {
             if let Some(refuse) = self.refuse.lock().unwrap().clone() {
+                self.run_refusal_hook();
                 return Err(refuse);
             }
             self.created.lock().unwrap().push(name);
@@ -449,6 +465,7 @@ struct Harness {
     manager: SessionManager,
     sandbox: Arc<FakeSandbox>,
     threads: Arc<FakeThreads>,
+    scheduler: Arc<Scheduler>,
     registry: Arc<Mutex<ThreadRegistry>>,
     root: tempfile::TempDir,
 }
@@ -544,8 +561,61 @@ async fn with_models(
     available_models: Vec<AvailableModel>,
     run: impl FnOnce(&Harness) -> Pin<Box<dyn Future<Output = ()> + '_>>,
 ) {
+    with_models_and_plan(
+        |_root| overrides.clone(),
+        unavailable,
+        remembering,
+        available_models,
+        None::<fn(&std::path::Path, &Config) -> Arc<Plan>>,
+        run,
+    )
+    .await;
+}
+
+async fn with_plan(
+    overrides: impl FnOnce(&std::path::Path) -> serde_json::Value,
+    stats: impl FnOnce(&std::path::Path) -> Vec<(String, RootStat)>,
+    run: impl FnOnce(&Harness) -> Pin<Box<dyn Future<Output = ()> + '_>>,
+) {
+    with_models_and_plan(
+        overrides,
+        None,
+        false,
+        listed(),
+        Some(move |root: &std::path::Path, settings: &Config| {
+            let probe = stats(root)
+                .into_iter()
+                .fold(FakeProbe::new(), |probe, (path, stat)| {
+                    probe.with(&path, stat)
+                });
+            let primary = pair(&settings.project_root, &settings.state_dir, true);
+            let extra = settings.storage.as_ref().map_or_else(Vec::new, |storage| {
+                storage
+                    .roots
+                    .iter()
+                    .map(|root| pair(&root.project_root, &root.state_dir, false))
+                    .collect()
+            });
+            Arc::new(Plan::from_pairs(primary, extra, Arc::new(probe)))
+        }),
+        run,
+    )
+    .await;
+}
+
+async fn with_models_and_plan<O, P>(
+    overrides: O,
+    unavailable: Option<Unavailable>,
+    remembering: bool,
+    available_models: Vec<AvailableModel>,
+    plan: Option<P>,
+    run: impl FnOnce(&Harness) -> Pin<Box<dyn Future<Output = ()> + '_>>,
+) where
+    O: FnOnce(&std::path::Path) -> serde_json::Value,
+    P: FnOnce(&std::path::Path, &Config) -> Arc<Plan>,
+{
     let root = tempfile::tempdir().expect("a temp directory");
-    let settings = config_with(root.path(), overrides);
+    let settings = config_with(root.path(), &overrides(root.path()));
     let sandbox = FakeSandbox::new();
     let threads = FakeThreads::new();
     let registry = Arc::new(Mutex::new(ThreadRegistry::new(
@@ -566,7 +636,10 @@ async fn with_models(
         settings.agent.aliases.clone(),
     );
 
-    let storage = Arc::new(Plan::for_host(&settings));
+    let storage = match plan {
+        Some(build) => build(root.path(), &settings),
+        None => Arc::new(Plan::for_host(&settings)),
+    };
     let manager = SessionManager::new(ManagerOptions {
         config: LiveConfig::new(settings),
         storage,
@@ -599,6 +672,7 @@ async fn with_models(
         manager,
         sandbox,
         threads,
+        scheduler,
         registry,
         root,
     };
@@ -646,6 +720,369 @@ async fn starting_a_session_creates_its_thread_project_and_state() {
             );
         })
     })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_on_an_extra_pair_keeps_everything_there() {
+    with_plan(
+        |root| {
+            json!({
+                "sandbox": { "disk": "0" },
+                "storage": {
+                    "roots": [{
+                        "projectRoot": root.join("extra/projects").display().to_string(),
+                        "stateDir": root.join("extra/state").display().to_string(),
+                        "draining": false,
+                    }],
+                },
+            })
+        },
+        |root| {
+            vec![
+                ("/".to_owned(), stat(1, 0)),
+                (
+                    root.join("projects").display().to_string(),
+                    stat(10, PAIR_RESERVE_BYTES + 10),
+                ),
+                (
+                    root.join("state").display().to_string(),
+                    stat(10, SHARED_STATE_RESERVE_BYTES + 10),
+                ),
+                (
+                    root.join("extra/projects").display().to_string(),
+                    stat(2, PAIR_RESERVE_BYTES + 1000),
+                ),
+                (
+                    root.join("extra/state").display().to_string(),
+                    stat(2, PAIR_RESERVE_BYTES + 1000),
+                ),
+            ]
+        },
+        |harness| {
+            Box::pin(async move {
+                let outcome = harness.manager.start(message("go", "m1")).await;
+                assert!(outcome.is_started());
+                harness.sandbox.settle_latest();
+                settle().await;
+
+                let record = harness
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .get("thread-1")
+                    .cloned()
+                    .expect("the session was recorded");
+                let extra = harness.root.path().join("extra");
+                assert_eq!(
+                    record.state_dir,
+                    extra.join("state").join("s1").display().to_string()
+                );
+                assert_eq!(
+                    record.project_path,
+                    extra.join("projects").join("s1").display().to_string()
+                );
+                assert_eq!(record.project_name, "s1");
+                assert!(extra.join("state").join("s1").join("home").is_dir());
+                assert!(extra.join("state").join("s1.record").is_dir());
+                assert!(
+                    extra
+                        .join("state")
+                        .join("s1.record")
+                        .join(TRANSCRIPT_FILENAME)
+                        .is_file()
+                );
+                assert!(extra.join("projects").join("s1").is_dir());
+                assert!(!harness.root.path().join("projects").join("s1").exists());
+                assert!(!harness.root.path().join("state").join("s1").exists());
+                assert!(!harness.root.path().join("state").join("s1.record").exists());
+            })
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_placement_refusal_creates_nothing_and_releases_the_slot() {
+    with_plan(
+        |root| {
+            json!({
+                "storage": {
+                    "roots": [{
+                        "projectRoot": root.join("extra/projects").display().to_string(),
+                        "stateDir": root.join("extra/state").display().to_string(),
+                        "draining": false,
+                    }],
+                },
+            })
+        },
+        |root| {
+            vec![
+                ("/".to_owned(), stat(1, 0)),
+                (root.join("projects").display().to_string(), stat(10, 0)),
+                (root.join("state").display().to_string(), stat(10, 0)),
+                (
+                    root.join("extra/projects").display().to_string(),
+                    stat(2, 0),
+                ),
+                (root.join("extra/state").display().to_string(), stat(2, 0)),
+            ]
+        },
+        |harness| {
+            Box::pin(async move {
+                let outcome = harness.manager.start(message("go", "m1")).await;
+
+                assert!(!outcome.is_started());
+                assert!(refused_reason(&outcome).contains("no pair can take a session"));
+                let extra = harness.root.path().join("extra");
+                for path in [
+                    harness.root.path().join("projects").join("s1"),
+                    harness.root.path().join("state").join("s1"),
+                    harness.root.path().join("state").join("s1.record"),
+                    extra.join("projects").join("s1"),
+                    extra.join("state").join("s1"),
+                    extra.join("state").join("s1.record"),
+                ] {
+                    assert!(!path.exists(), "{} exists", path.display());
+                }
+                assert!(harness.threads.made().is_empty());
+                assert!(harness.sandbox.launched.lock().unwrap().is_empty());
+                assert_eq!(harness.scheduler.sessions(), 0);
+            })
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_thread_failure_cleans_the_selected_pair_only() {
+    with_plan(
+        |root| {
+            json!({
+                "sandbox": { "disk": "0" },
+                "storage": {
+                    "roots": [{
+                        "projectRoot": root.join("extra/projects").display().to_string(),
+                        "stateDir": root.join("extra/state").display().to_string(),
+                        "draining": false,
+                    }],
+                },
+            })
+        },
+        |root| {
+            vec![
+                ("/".to_owned(), stat(1, 0)),
+                (
+                    root.join("projects").display().to_string(),
+                    stat(10, PAIR_RESERVE_BYTES + 10),
+                ),
+                (
+                    root.join("state").display().to_string(),
+                    stat(10, SHARED_STATE_RESERVE_BYTES + 10),
+                ),
+                (
+                    root.join("extra/projects").display().to_string(),
+                    stat(2, PAIR_RESERVE_BYTES + 1000),
+                ),
+                (
+                    root.join("extra/state").display().to_string(),
+                    stat(2, PAIR_RESERVE_BYTES + 1000),
+                ),
+            ]
+        },
+        |harness| {
+            Box::pin(async move {
+                let extra = harness.root.path().join("extra");
+                std::fs::create_dir_all(extra.join("state").join("s1.record"))
+                    .expect("a record directory");
+                harness.threads.refuse_with(Some("the channel is gone"));
+                let outcome = harness.manager.start(message("go", "m1")).await;
+
+                assert!(!outcome.is_started());
+                assert!(!extra.join("state").join("s1").exists());
+                assert!(!extra.join("state").join("s1.record").exists());
+                assert!(!extra.join("projects").join("s1").exists());
+                assert!(!harness.root.path().join("projects").join("s1").exists());
+                assert!(!harness.root.path().join("state").join("s1").exists());
+                assert!(!harness.root.path().join("state").join("s1.record").exists());
+                assert_eq!(harness.scheduler.sessions(), 0);
+
+                std::fs::create_dir_all(extra.join("projects").join("s2"))
+                    .expect("a project directory");
+                std::fs::write(extra.join("projects").join("s2").join("keep.txt"), "kept")
+                    .expect("a file in the project");
+                let second = harness.manager.start(message("go", "m2")).await;
+
+                assert!(!second.is_started());
+                assert!(extra.join("projects").join("s2").join("keep.txt").is_file());
+                assert!(!extra.join("state").join("s2").exists());
+                assert_eq!(harness.scheduler.sessions(), 0);
+
+                let selected = extra.join("projects").join("s3");
+                let keep = selected.join("keep.txt");
+                let hook_keep = keep.clone();
+                harness.threads.on_refusal(Some(Arc::new(move || {
+                    std::fs::write(&hook_keep, "kept").expect("a file in the project");
+                })));
+                let third = harness.manager.start(message("go", "m3")).await;
+
+                assert!(!third.is_started());
+                assert!(keep.is_file());
+                harness.threads.on_refusal(None);
+                assert!(!extra.join("state").join("s3").exists());
+                assert_eq!(harness.scheduler.sessions(), 0);
+
+                // A project that was already there is kept even when empty,
+                // because the session did not make it.
+                std::fs::create_dir_all(extra.join("projects").join("s4"))
+                    .expect("a project directory");
+                let fourth = harness.manager.start(message("go", "m4")).await;
+
+                assert!(!fourth.is_started());
+                assert!(extra.join("projects").join("s4").is_dir());
+                assert!(!extra.join("state").join("s4").exists());
+                assert_eq!(harness.scheduler.sessions(), 0);
+            })
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_zero_budget_still_passes_placement_with_the_reserve() {
+    with_plan(
+        |root| {
+            json!({
+                "sandbox": { "disk": "0" },
+                "storage": {
+                    "roots": [{
+                        "projectRoot": root.join("extra/projects").display().to_string(),
+                        "stateDir": root.join("extra/state").display().to_string(),
+                        "draining": false,
+                    }],
+                },
+            })
+        },
+        |root| {
+            vec![
+                ("/".to_owned(), stat(1, 0)),
+                (
+                    root.join("projects").display().to_string(),
+                    stat(10, PAIR_RESERVE_BYTES - 1),
+                ),
+                (
+                    root.join("state").display().to_string(),
+                    stat(10, SHARED_STATE_RESERVE_BYTES + 10),
+                ),
+                (
+                    root.join("extra/projects").display().to_string(),
+                    stat(2, PAIR_RESERVE_BYTES),
+                ),
+                (
+                    root.join("extra/state").display().to_string(),
+                    stat(2, PAIR_RESERVE_BYTES),
+                ),
+            ]
+        },
+        |harness| {
+            Box::pin(async move {
+                let outcome = harness.manager.start(message("go", "m1")).await;
+
+                assert!(outcome.is_started());
+                assert_eq!(
+                    harness.manager.state_dir_of("s1"),
+                    Some(
+                        harness
+                            .root
+                            .path()
+                            .join("extra")
+                            .join("state")
+                            .join("s1")
+                            .display()
+                            .to_string()
+                    )
+                );
+            })
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_draining_extra_is_not_selected() {
+    with_plan(
+        |root| {
+            json!({
+                "sandbox": { "disk": "0" },
+                "storage": {
+                    "roots": [{
+                        "projectRoot": root.join("extra/projects").display().to_string(),
+                        "stateDir": root.join("extra/state").display().to_string(),
+                        "draining": true,
+                    }],
+                },
+            })
+        },
+        |root| {
+            vec![
+                ("/".to_owned(), stat(1, 0)),
+                (
+                    root.join("projects").display().to_string(),
+                    stat(10, PAIR_RESERVE_BYTES + 10),
+                ),
+                (
+                    root.join("state").display().to_string(),
+                    stat(10, SHARED_STATE_RESERVE_BYTES + 10),
+                ),
+                (
+                    root.join("extra/projects").display().to_string(),
+                    stat(2, PAIR_RESERVE_BYTES + 1000),
+                ),
+                (
+                    root.join("extra/state").display().to_string(),
+                    stat(2, PAIR_RESERVE_BYTES + 1000),
+                ),
+            ]
+        },
+        |harness| {
+            Box::pin(async move {
+                let outcome = harness.manager.start(message("go", "m1")).await;
+
+                assert!(outcome.is_started());
+                assert_eq!(
+                    harness.manager.state_dir_of("s1"),
+                    Some(
+                        harness
+                            .root
+                            .path()
+                            .join("state")
+                            .join("s1")
+                            .display()
+                            .to_string()
+                    )
+                );
+                assert!(harness.root.path().join("projects").join("s1").is_dir());
+                assert!(
+                    !harness
+                        .root
+                        .path()
+                        .join("extra")
+                        .join("projects")
+                        .join("s1")
+                        .exists()
+                );
+                assert!(
+                    !harness
+                        .root
+                        .path()
+                        .join("extra")
+                        .join("state")
+                        .join("s1")
+                        .exists()
+                );
+            })
+        },
+    )
     .await;
 }
 

@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -14,6 +15,7 @@ use crate::chat::render::{inert, thread_name, warning_line};
 use crate::config::live::LiveConfig;
 use crate::config::redact::{contains_secret, secret_values};
 use crate::config::schema::Config;
+use crate::config::size::parse_size;
 use crate::log::now_ms;
 use crate::log::{LogValue, Logger, fields};
 use crate::memory::store::MemoryStore;
@@ -475,11 +477,7 @@ impl SessionManager {
     /// slot.
     pub async fn start(&self, message: IncomingMessage) -> StartOutcome {
         let token = self.next_id();
-        let project_root = self.options.storage.primary().project_root.clone();
-
-        let project = own_project(&message.content, &project_root, &token);
-        self.launch(token, project, message, ThreadKind::Created)
-            .await
+        self.launch(token, message, ThreadKind::Created).await
     }
 
     /// Starts a session that no message created.
@@ -501,13 +499,7 @@ impl SessionManager {
             from_interface: true,
         };
 
-        let project = own_project(
-            &request.prompt,
-            &self.options.storage.primary().project_root,
-            &token,
-        );
-        self.launch(token, project, message, ThreadKind::Opened)
-            .await
+        self.launch(token, message, ThreadKind::Opened).await
     }
 
     /// A model named as `--model` names one, with the provider that serves it.
@@ -601,19 +593,13 @@ impl SessionManager {
         clippy::too_many_lines,
         reason = "one arm per step, in the order the original refuses and reserves"
     )]
-    async fn launch(
-        &self,
-        id: String,
-        mut project: ProjectSelection,
-        message: IncomingMessage,
-        kind: ThreadKind,
-    ) -> StartOutcome {
+    async fn launch(&self, id: String, message: IncomingMessage, kind: ThreadKind) -> StartOutcome {
         // The opening message may name the model, because by the time there
         // is a thread to type `!model` in, the session has already started on
         // another. Read before the window is checked: which provider this
         // runs on decides whose window matters, and another provider's being
         // spent is not a reason to refuse work this one can do.
-        let asked = select_model(&project.prompt);
+        let asked = select_model(&message.content);
         // A name that matches nothing is refused here rather than dropped, so
         // the person is told the model was not found instead of finding out
         // from a turn that fails at the provider after a sandbox has started.
@@ -663,28 +649,7 @@ impl SessionManager {
                 }
             },
         };
-        project.prompt = asked.prompt;
         let default_provider = self.options.config.get().agent.provider;
-        self.options.log.debug(
-            "starting a session",
-            &fields([
-                ("session", LogValue::from(id.as_str())),
-                ("project", LogValue::from(project.name.as_str())),
-                (
-                    "provider",
-                    LogValue::from(
-                        chosen
-                            .as_ref()
-                            .and_then(|chosen| chosen.provider.as_deref())
-                            .unwrap_or(&default_provider),
-                    ),
-                ),
-                (
-                    "model",
-                    LogValue::from(chosen.as_ref().map_or("", |chosen| chosen.model.as_str())),
-                ),
-            ]),
-        );
 
         // Before anything is reserved or created, so a window that is already
         // spent does not open a thread and start a sandbox only to fail on
@@ -692,7 +657,7 @@ impl SessionManager {
         let provider_for_window = chosen
             .as_ref()
             .and_then(|chosen| chosen.provider.clone())
-            .unwrap_or(default_provider);
+            .unwrap_or_else(|| default_provider.clone());
         let mut fell_back = None;
         if let Some(spent) = self.unavailable(&provider_for_window).await {
             let Some(fallback) = self.fallback().await else {
@@ -716,14 +681,56 @@ impl SessionManager {
             chosen = Some(fallback);
         }
 
-        // Refused before anything is reserved or created, so a project only
-        // ever has one agent writing to it. Two would be editing one working
-        // tree with neither able to see the other's changes.
+        if self.options.scheduler.reserve_session().is_none() {
+            return self.refused(self.options.scheduler.session_refused_reason());
+        }
+
+        let live = self.options.config.get();
+        let budget = parse_size(&live.sandbox.disk).unwrap_or(0);
+        let pair = match self.options.storage.place(&live, budget) {
+            Ok(pair) => pair,
+            Err(reason) => {
+                self.options.scheduler.release_session();
+                return self.refused(reason);
+            }
+        };
+
+        let mut project = own_project(&message.content, &pair.project_root, &id);
+        project.prompt = asked.prompt;
+
+        self.options.log.debug(
+            "starting a session",
+            &fields([
+                ("session", LogValue::from(id.as_str())),
+                ("project", LogValue::from(project.name.as_str())),
+                (
+                    "provider",
+                    LogValue::from(
+                        chosen
+                            .as_ref()
+                            .and_then(|chosen| chosen.provider.as_deref())
+                            .unwrap_or(&default_provider),
+                    ),
+                ),
+                (
+                    "model",
+                    LogValue::from(chosen.as_ref().map_or("", |chosen| chosen.model.as_str())),
+                ),
+                ("root", LogValue::from(pair.state_dir.as_str())),
+                ("project_root", LogValue::from(pair.project_root.as_str())),
+                ("primary", LogValue::from(pair.primary)),
+            ]),
+        );
+
+        // Refused before anything is created, so a project only ever has one
+        // agent writing to it. Two would be editing one working tree with
+        // neither able to see the other's changes.
         if let Some(busy) = self
             .sessions()
             .into_iter()
             .find(|other| other.project().path == project.path)
         {
+            self.options.scheduler.release_session();
             return self.refused(format!(
                 "{} already has a live session ({}); continue there, or stop it first",
                 project.name,
@@ -731,22 +738,16 @@ impl SessionManager {
             ));
         }
 
-        if self.options.scheduler.reserve_session().is_none() {
-            return self.refused(self.options.scheduler.session_refused_reason());
-        }
-
-        let state_dir = std::path::Path::new(&self.options.storage.primary().state_dir)
-            .join(&id)
-            .display()
-            .to_string();
+        let state_dir = Path::new(&pair.state_dir).join(&id).display().to_string();
 
         // The agent stores its own state under a home inside the session's
         // state directory, so it is writable under a mapped user id.
-        let home = std::path::Path::new(&state_dir).join("home");
+        let home = Path::new(&state_dir).join("home");
+        let project_existed = Path::new(&project.path).exists();
         let thread = match std::fs::create_dir_all(&home)
             .map_err(|error| error.to_string())
             .and_then(|()| {
-                ensure_project_directory(&project, &self.options.storage.primary().project_root)
+                ensure_project_directory(&project, &pair.project_root)
                     .map_err(|error| error.to_string())
             }) {
             Err(error) => Err(error),
@@ -783,6 +784,9 @@ impl SessionManager {
                 self.options.scheduler.release_session();
                 let _ = std::fs::remove_dir_all(&state_dir);
                 let _ = std::fs::remove_dir_all(record_dir(&state_dir));
+                if project.name == id && !project_existed {
+                    let _ = std::fs::remove_dir(&project.path);
+                }
                 return self.refused(format!("no session was started: {error}"));
             }
             Ok(thread) => thread,
