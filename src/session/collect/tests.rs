@@ -387,7 +387,34 @@ fn a_record_on_an_unavailable_pair_is_skipped() {
     assert_eq!(found.skipped.len(), 1);
     assert_eq!(found.skipped[0].session_id, "abc123");
     assert_eq!(found.skipped[0].thread_id.as_deref(), Some("thread-abc123"));
+    assert!(found.skipped[0].root_unavailable);
     assert!(Path::new(&extra.state).join("abc123").exists());
+}
+
+/// A record whose state directory cannot be resolved because its root is
+/// unusable is reported as skipped for an unavailable pair.
+#[test]
+fn a_record_under_an_unresolvable_root_is_skipped_as_unavailable() {
+    let primary = roots();
+    let extra = roots();
+    std::fs::remove_dir_all(&extra.state).unwrap();
+    std::fs::write(&extra.state, "not a directory").unwrap();
+    let plan = plan_with(&primary, Some((&extra, false)));
+    let live = |_: &str| false;
+
+    let found = cold_sessions(
+        &sweep(&plan, &live),
+        &[record(&extra, "abc123", "abc123", 0)],
+        false,
+    );
+
+    assert!(found.cold.is_empty(), "{found:?}");
+    assert_eq!(found.skipped.len(), 1);
+    assert!(
+        found.skipped[0].reason.contains("could not be resolved"),
+        "{found:?}"
+    );
+    assert!(found.skipped[0].root_unavailable);
 }
 
 /// A record whose paths do not belong to the plan is reported as skipped.
@@ -407,6 +434,7 @@ fn a_record_that_fails_validation_is_skipped() {
     assert!(found.cold.is_empty(), "{found:?}");
     assert_eq!(found.skipped.len(), 1);
     assert!(!found.skipped[0].reason.is_empty());
+    assert!(!found.skipped[0].root_unavailable);
 }
 
 /// A record whose session id is not a plausible name is reported as skipped,
@@ -429,6 +457,7 @@ fn a_record_with_an_implausible_id_is_skipped() {
         found.skipped[0].thread_id.as_deref(),
         Some("thread-bad name")
     );
+    assert!(!found.skipped[0].root_unavailable);
 }
 
 /// An unnamed project on an extra pair goes with its session.

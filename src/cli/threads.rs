@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::duration::parse_duration;
 use crate::sandbox::broker::receipts::{Outcome, Receipt};
-use crate::session::collect::{Sweep, cold_sessions, collect, owns_project};
+use crate::session::collect::{Cold, Skipped, Sweep, cold_sessions, collect, owns_project};
 use crate::session::disk::human_size;
 use crate::session::registry::{ThreadRecord, ThreadRegistry};
 use crate::storage::Plan;
@@ -517,7 +517,10 @@ fn sweep_once(deps: &Deps, older_than_ms: i64, dry_run: bool, unindexed: bool) -
         older_than_ms,
         is_live: &is_live,
     };
-    let cold = cold_sessions(&sweep, &records, unindexed).cold;
+    let found = cold_sessions(&sweep, &records, unindexed);
+    print_skipped(deps, &found.skipped);
+    let skipped = found.skipped.len();
+    let cold = found.cold;
     let mut collected = Vec::new();
     let mut failed = 0;
     for session in &cold {
@@ -532,6 +535,13 @@ fn sweep_once(deps: &Deps, older_than_ms: i64, dry_run: bool, unindexed: bool) -
         if dry_run {
             (deps.write)(&format!("would collect {named}: {paths} ({size})"));
             continue;
+        }
+        for path in missing_paths(session) {
+            (deps.write)(&format!(
+                "{path} is already gone for {session}",
+                path = path.display(),
+                session = session.session_id
+            ));
         }
         match collect(&sweep, session) {
             Ok(()) => {
@@ -556,11 +566,42 @@ fn sweep_once(deps: &Deps, older_than_ms: i64, dry_run: bool, unindexed: bool) -
     }
     let bytes: u64 = cold.iter().map(|session| session.bytes).sum();
     (deps.write)(&if dry_run {
-        format!("{} cold, {} would be freed", cold.len(), human_size(bytes))
+        format!(
+            "{} cold, {} would be freed, {skipped} skipped",
+            cold.len(),
+            human_size(bytes)
+        )
     } else {
-        format!("collected {}, {failed} kept", collected.len())
+        format!(
+            "collected {}, {failed} kept, {skipped} skipped",
+            collected.len()
+        )
     });
     i32::from(failed > 0)
+}
+
+/// Prints each record a sweep could not judge, with why it was left alone.
+fn print_skipped(deps: &Deps, skipped: &[Skipped]) {
+    for record in skipped {
+        (deps.write)(&format!(
+            "skipped {}: session {}, state {}, {}",
+            record.thread_id.as_deref().unwrap_or("-"),
+            record.session_id,
+            record.state_dir.display(),
+            record.reason
+        ));
+    }
+}
+
+/// The paths a cold session should have that are already gone. The broker
+/// directory is not one: it is absent by design when no broker is wired.
+fn missing_paths(session: &Cold) -> Vec<&std::path::Path> {
+    let mut paths = vec![session.state_dir.as_path(), session.record_dir.as_path()];
+    if let Some(project) = &session.project_path {
+        paths.push(project.as_path());
+    }
+    paths.retain(|path| std::fs::symlink_metadata(path).is_err());
+    paths
 }
 
 async fn prune(deps: &Deps) -> i32 {

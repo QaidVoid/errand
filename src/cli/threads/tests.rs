@@ -24,6 +24,38 @@ fn plan_for(state_dir: &str, project_root: &str) -> Arc<Plan> {
     Arc::new(Plan::from_pairs(primary, Vec::new(), Arc::new(probe)))
 }
 
+/// A plan with a primary pair and the extra pairs named, each of which the
+/// fake probe reports as available or not.
+fn plan_with_pairs(
+    state_dir: &str,
+    project_root: &str,
+    extras: &[(&str, &str, bool)],
+) -> Arc<Plan> {
+    let primary = crate::storage::Pair {
+        project_root: project_root.to_owned(),
+        state_dir: state_dir.to_owned(),
+        primary: true,
+    };
+    let mut probe = FakeProbe::new()
+        .with("/", stat(1, 1_000_000))
+        .with(state_dir, stat(1, 1_000_000))
+        .with(project_root, stat(1, 1_000_000));
+    let mut pairs = Vec::new();
+    for (extra_state, extra_project, available) in extras {
+        if *available {
+            probe = probe
+                .with(extra_state, stat(2, 1_000_000))
+                .with(extra_project, stat(2, 1_000_000));
+        }
+        pairs.push(crate::storage::Pair {
+            project_root: (*extra_project).to_owned(),
+            state_dir: (*extra_state).to_owned(),
+            primary: false,
+        });
+    }
+    Arc::new(Plan::from_pairs(primary, pairs, Arc::new(probe)))
+}
+
 fn record() -> ThreadRecord {
     record_with("thread-aaaa", "s-1", "/state/s-1")
 }
@@ -774,7 +806,7 @@ async fn a_dry_run_names_what_would_be_collected_and_deletes_nothing() {
         "{}",
         harness.out()
     );
-    assert!(!harness.out().contains("thread-aaaa"));
+    assert!(!harness.out().contains("would collect thread-aaaa"));
     assert!(state.join("cold1").exists());
     assert!(roots.path().join("projects/cold1").exists());
     assert_eq!(harness.registry.lock().unwrap().size(), 2);
@@ -981,4 +1013,97 @@ async fn removing_reads_the_index_again_under_the_lock() {
     assert!(harness.out().contains("no longer remembered"));
     assert!(harness.removed.lock().unwrap().is_empty());
     assert!(*released.lock().unwrap());
+}
+
+/// A record on an unavailable extra root is printed with its thread, session,
+/// state directory and reason, counted in the summary, and left in the index.
+#[tokio::test]
+async fn a_sweep_reports_a_record_whose_root_is_unavailable_and_keeps_it() {
+    let mut skipped = record_with("thread-skip", "skip1", "/extra-state/skip1");
+    skipped.project_name = "skip1".to_owned();
+    skipped.project_path = "/extra-projects/skip1".to_owned();
+    skipped.updated_at = NOW - 40 * 24 * 60 * 60 * 1_000;
+    let mut harness = harness(vec![skipped]);
+    harness.deps.storage = plan_with_pairs(
+        "/state",
+        "/projects",
+        &[("/extra-state", "/extra-projects", false)],
+    );
+
+    assert_eq!(
+        run_threads(&["gc".to_owned(), "--dry-run".to_owned()], &harness.deps).await,
+        0
+    );
+    assert!(
+        harness
+            .out()
+            .contains("0 cold, 0B would be freed, 1 skipped"),
+        "{}",
+        harness.out()
+    );
+    assert_eq!(harness.registry.lock().unwrap().size(), 1);
+
+    harness.written.lock().unwrap().clear();
+    assert_eq!(run_threads(&["gc".to_owned()], &harness.deps).await, 0);
+
+    let out = harness.out();
+    let skipped = out
+        .lines()
+        .find(|line| line.starts_with("skipped thread-skip:"))
+        .expect("the skipped record is printed");
+    let fields: Vec<&str> = skipped.split(", ").collect();
+    assert!(fields.len() >= 3, "{skipped}");
+    assert!(fields[0].contains("session skip1"), "{skipped}");
+    assert_eq!(fields[1], "state /extra-state/skip1", "{skipped}");
+    assert!(!fields[2].is_empty(), "{skipped}");
+    assert!(out.contains("collected 0, 0 kept, 1 skipped"), "{out}");
+    assert_eq!(harness.registry.lock().unwrap().size(), 1);
+    assert_eq!(
+        harness
+            .registry
+            .lock()
+            .unwrap()
+            .get("thread-skip")
+            .unwrap()
+            .session_id,
+        "skip1"
+    );
+}
+
+/// A cold session whose state directory is already gone is printed path by
+/// path, then its record and project are collected and it is forgotten.
+#[tokio::test]
+async fn a_sweep_reports_an_absent_state_directory_and_still_collects() {
+    let (harness, roots, state) = cold_harness();
+    let gone = state.join("cold1");
+    std::fs::remove_dir_all(&gone).unwrap();
+    let record_dir = state.join("cold1.record");
+    let project = roots.path().join("projects/cold1");
+
+    assert_eq!(run_threads(&["gc".to_owned()], &harness.deps).await, 0);
+
+    let out = harness.out();
+    assert!(
+        out.contains(&format!("{} is already gone for cold1", gone.display())),
+        "{out}"
+    );
+    for path in [&record_dir, &project] {
+        assert!(
+            !out.contains(&format!("{} is already gone for cold1", path.display())),
+            "{}: {out}",
+            path.display()
+        );
+    }
+    assert!(!out.contains(".broker"), "{out}");
+    assert!(!record_dir.exists(), "{}", record_dir.display());
+    assert!(!project.exists(), "{}", project.display());
+    let left: Vec<String> = harness
+        .registry
+        .lock()
+        .unwrap()
+        .all()
+        .into_iter()
+        .map(|record| record.thread_id)
+        .collect();
+    assert_eq!(left, ["thread-aaaa"]);
 }

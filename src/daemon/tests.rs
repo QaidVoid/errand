@@ -37,11 +37,13 @@ use crate::session::event::CardColor;
 use crate::session::event::EndReason;
 use crate::session::event::SessionEvent;
 use crate::session::manager::{CreatedThread, FoundView, MadeThread, SandboxPool, ThreadFactory};
+use crate::session::registry::ThreadRecord;
 use crate::session::session::IncomingMessage;
 use crate::session::session::RunningBox;
 use crate::session::views::SessionView;
 use crate::session::views::ViewError;
 use crate::storage::Plan;
+use crate::storage::testing::{FakeProbe, stat};
 
 const OWNER: &str = "100000000000000001";
 
@@ -477,7 +479,7 @@ struct Harness {
     /// The configuration in force, so a test can change it the way a change
     /// to the file does.
     config: LiveConfig,
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
 }
 
 impl Harness {
@@ -516,8 +518,12 @@ impl Harness {
     }
 }
 
+/// Builds the storage plan a daemon test runs with, from its temporary root.
+type PlanFor = Arc<dyn Fn(&std::path::Path) -> Arc<Plan> + Send + Sync>;
+
 struct DaemonCase {
     settings: Option<serde_json::Value>,
+    storage: Option<PlanFor>,
     power_off: Option<super::PowerOff>,
     describe_usage: Option<super::DescribeUsage>,
     draw_image: Option<DrawImage>,
@@ -534,6 +540,7 @@ impl Default for DaemonCase {
     fn default() -> Self {
         Self {
             settings: None,
+            storage: None,
             power_off: None,
             describe_usage: None,
             draw_image: None,
@@ -574,7 +581,10 @@ async fn with_daemon(
     let files = Arc::new(Mutex::new(Vec::new()));
     let lines = Arc::new(Mutex::new(Vec::new()));
 
-    let storage = Arc::new(Plan::for_host(&config));
+    let storage = case.storage.as_ref().map_or_else(
+        || Arc::new(Plan::for_host(&config)),
+        |build| build(root.path()),
+    );
     let config = LiveConfig::new(config);
     let daemon = Daemon::new(DaemonOptions {
         config: config.clone(),
@@ -635,7 +645,7 @@ async fn with_daemon(
         files,
         lines,
         config: config.clone(),
-        _root: root,
+        root,
     };
 
     if case.start {
@@ -3288,5 +3298,554 @@ async fn a_read_in_a_sleeping_thread_is_answered_without_waking_it() {
             assert!(harness.said().contains("paused for maintenance"), "{}", harness.said());
         })
     })
+    .await;
+}
+
+/// A plan whose primary pair is `root`'s state and projects, plus the named
+/// extra pairs. An unavailable extra has no probe answer, so it cannot be
+/// judged.
+fn plan_with_extra_pairs(root: &std::path::Path, extras: &[(&str, bool)]) -> Arc<Plan> {
+    let primary = crate::storage::Pair {
+        project_root: root.join("projects").display().to_string(),
+        state_dir: root.join("state").display().to_string(),
+        primary: true,
+    };
+    let mut probe = FakeProbe::new()
+        .with("/", stat(1, 1_000_000_000))
+        .with(&primary.state_dir, stat(1, 1_000_000_000))
+        .with(&primary.project_root, stat(1, 1_000_000_000));
+    let mut pairs = Vec::new();
+    for (name, available) in extras {
+        let state = root.join(format!("{name}-state")).display().to_string();
+        let project = root.join(format!("{name}-projects")).display().to_string();
+        if *available {
+            probe = probe
+                .with(&state, stat(2, 1_000_000_000))
+                .with(&project, stat(2, 1_000_000_000));
+        }
+        pairs.push(crate::storage::Pair {
+            project_root: project,
+            state_dir: state,
+            primary: false,
+        });
+    }
+    Arc::new(Plan::from_pairs(primary, pairs, Arc::new(probe)))
+}
+
+/// A plan that fills the primary project root and leaves the extra pair with
+/// room, so a new session is placed there.
+fn plan_placing_on_extra(root: &std::path::Path) -> Arc<Plan> {
+    let primary = crate::storage::Pair {
+        project_root: root.join("projects").display().to_string(),
+        state_dir: root.join("state").display().to_string(),
+        primary: true,
+    };
+    let state = root.join("extra-state").display().to_string();
+    let project = root.join("extra-projects").display().to_string();
+    let probe = FakeProbe::new()
+        .with("/", stat(1, 1_000_000_000))
+        .with(&primary.state_dir, stat(1, 1_000_000_000))
+        .with(&primary.project_root, stat(1, 0))
+        .with(&state, stat(2, 10_000_000_000))
+        .with(&project, stat(2, 10_000_000_000));
+    Arc::new(Plan::from_pairs(
+        primary,
+        vec![crate::storage::Pair {
+            project_root: project,
+            state_dir: state,
+            primary: false,
+        }],
+        Arc::new(probe),
+    ))
+}
+
+/// Makes a directory that holds something, so a sweep has a file to remove.
+fn hold(path: &std::path::Path) {
+    std::fs::create_dir_all(path).unwrap();
+    std::fs::write(path.join("held"), "x").unwrap();
+}
+
+/// A record for an unnamed session, unused for four days.
+fn aged_record(
+    thread_id: &str,
+    session_id: &str,
+    state_dir: &std::path::Path,
+    project: &std::path::Path,
+) -> ThreadRecord {
+    let old = std::time::SystemTime::now() - Duration::from_hours(96);
+    ThreadRecord {
+        thread_id: thread_id.to_owned(),
+        session_id: session_id.to_owned(),
+        state_dir: state_dir.display().to_string(),
+        project_name: session_id.to_owned(),
+        project_path: project.display().to_string(),
+        owner_id: OWNER.to_owned(),
+        guests: Vec::new(),
+        provider: None,
+        model: None,
+        subagent: None,
+        stopped: true,
+        updated_at: i64::try_from(
+            old.duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap(),
+    }
+}
+
+/// The warning lines a daemon test's logger has captured.
+fn warned_lines(lines: &Arc<Mutex<Vec<(LogLevel, String)>>>) -> Vec<String> {
+    lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(level, _)| *level == LogLevel::Warn)
+        .map(|(_, line)| line.clone())
+        .collect()
+}
+
+/// Asserts the skipped record and the unavailable-root summary were warned.
+fn assert_unavailable_skip_warned(
+    lines: &Arc<Mutex<Vec<(LogLevel, String)>>>,
+    state: &std::path::Path,
+) {
+    let warned = warned_lines(lines);
+    assert!(
+        warned.iter().any(|line| line.contains("thread-skip")
+            && line.contains("skip1")
+            && line.contains(&state.display().to_string())
+            && line.contains("no stat for")),
+        "{warned:?}"
+    );
+    assert!(
+        warned
+            .iter()
+            .any(|line| line.contains("cold records were skipped") && line.contains("skipped=1")),
+        "{warned:?}"
+    );
+}
+
+/// A cold session on an extra pair is collected there, with its record and
+/// its own project.
+#[tokio::test]
+async fn a_cold_session_on_an_extra_pair_is_collected() {
+    with_daemon(
+        DaemonCase {
+            settings: Some(json!({ "retention": { "olderThan": "3d" } })),
+            storage: Some(Arc::new(|root: &std::path::Path| {
+                plan_with_extra_pairs(root, &[("extra", true)])
+            })),
+            ..DaemonCase::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                let root = harness.root.path();
+                let state = root.join("extra-state").join("cold2");
+                let record_dir = root.join("extra-state").join("cold2.record");
+                let project = root.join("extra-projects").join("cold2");
+                for path in [&state, &record_dir, &project] {
+                    hold(path);
+                }
+                harness
+                    .daemon
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .remember(aged_record("thread-extra-cold", "cold2", &state, &project));
+
+                let collection = harness.daemon.collect_cold().await;
+
+                assert_eq!(collection.collected, 1);
+                for path in [&state, &record_dir, &project] {
+                    assert!(!path.exists(), "{}", path.display());
+                }
+                assert!(
+                    harness
+                        .daemon
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .get("thread-extra-cold")
+                        .is_none()
+                );
+            })
+        },
+    )
+    .await;
+}
+
+/// A live session placed on an extra pair is not cold, so its project stays
+/// even when a record names it and looks old.
+#[tokio::test]
+async fn a_live_session_in_an_extra_pair_keeps_its_project() {
+    with_daemon(
+        DaemonCase {
+            settings: Some(json!({ "retention": { "olderThan": "3d" } })),
+            storage: Some(Arc::new(plan_placing_on_extra)),
+            ..DaemonCase::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                let root = harness.root.path();
+                std::fs::create_dir_all(root.join("extra-state")).unwrap();
+                std::fs::create_dir_all(root.join("extra-projects")).unwrap();
+                harness.config.replace(config_with(&json!({
+                    "projectRoot": root.join("projects").display().to_string(),
+                    "stateDir": root.join("state").display().to_string(),
+                    "retention": { "olderThan": "3d" },
+                    "storage": {
+                        "roots": [{
+                            "projectRoot": root.join("extra-projects").display().to_string(),
+                            "stateDir": root.join("extra-state").display().to_string(),
+                        }],
+                    },
+                })));
+                harness
+                    .daemon
+                    .handle(raw("go"), InboundDecision::Start)
+                    .await;
+                let session = harness
+                    .daemon
+                    .sessions()
+                    .for_thread("thread-1")
+                    .expect("a session started");
+                let id = session.id().to_owned();
+                let project = std::path::PathBuf::from(&session.project().path);
+                assert!(
+                    project.starts_with(root.join("extra-projects")),
+                    "{}",
+                    project.display()
+                );
+                let state = root.join("extra-state").join(&id);
+                harness
+                    .daemon
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .remember(aged_record("thread-cold", &id, &state, &project));
+                while harness.daemon.sessions().is_busy(&id) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let old = std::time::SystemTime::now() - Duration::from_hours(96);
+                std::fs::File::open(crate::session::record::transcript_path(
+                    &state.display().to_string(),
+                ))
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(old))
+                .unwrap();
+
+                assert!(harness.daemon.preview_cold().await.is_empty());
+                let collection = harness.daemon.collect_cold().await;
+
+                assert_eq!(collection.collected, 0);
+                assert!(project.exists());
+                assert!(state.exists());
+                assert!(
+                    harness
+                        .daemon
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .get("thread-cold")
+                        .is_some()
+                );
+            })
+        },
+    )
+    .await;
+}
+
+/// A record on an unavailable extra root is reported and left in the index,
+/// and never appears in the preview.
+#[tokio::test]
+async fn an_unavailable_extra_root_is_skipped_and_its_record_stays() {
+    with_daemon(
+        DaemonCase {
+            settings: Some(json!({ "retention": { "olderThan": "3d" } })),
+            storage: Some(Arc::new(|root: &std::path::Path| {
+                plan_with_extra_pairs(root, &[("extra", false)])
+            })),
+            ..DaemonCase::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                let root = harness.root.path();
+                let state = root.join("extra-state").join("skip1");
+                let record_dir = root.join("extra-state").join("skip1.record");
+                let project = root.join("extra-projects").join("skip1");
+                for path in [&state, &record_dir, &project] {
+                    hold(path);
+                }
+                harness
+                    .daemon
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .remember(aged_record("thread-skip", "skip1", &state, &project));
+
+                assert!(harness.daemon.preview_cold().await.is_empty());
+                assert_unavailable_skip_warned(&harness.lines, &state);
+                harness.lines.lock().unwrap().clear();
+                let collection = harness.daemon.collect_cold().await;
+
+                assert_eq!(collection.collected, 0);
+                assert!(state.exists());
+                assert!(record_dir.exists());
+                assert!(project.exists());
+                assert!(
+                    harness
+                        .daemon
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .get("thread-skip")
+                        .is_some()
+                );
+                assert_unavailable_skip_warned(&harness.lines, &state);
+            })
+        },
+    )
+    .await;
+}
+
+/// A record whose root cannot be resolved because it is not a directory is
+/// counted as skipped for an unavailable root.
+#[tokio::test]
+async fn a_record_under_an_unresolvable_root_is_counted_as_unavailable() {
+    with_daemon(
+        DaemonCase {
+            settings: Some(json!({ "retention": { "olderThan": "3d" } })),
+            storage: Some(Arc::new(|root: &std::path::Path| {
+                plan_with_extra_pairs(root, &[("extra", false)])
+            })),
+            ..DaemonCase::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                let root = harness.root.path();
+                let state = root.join("extra-state").join("skip2");
+                let project = root.join("extra-projects").join("skip2");
+                std::fs::write(root.join("extra-state"), "not a directory").unwrap();
+                harness
+                    .daemon
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .remember(aged_record("thread-skip", "skip2", &state, &project));
+
+                let collection = harness.daemon.collect_cold().await;
+
+                assert_eq!(collection.collected, 0);
+                let warned = warned_lines(&harness.lines);
+                assert!(
+                    warned.iter().any(
+                        |line| line.contains("skip2") && line.contains("could not be resolved")
+                    ),
+                    "{warned:?}"
+                );
+                assert!(
+                    warned
+                        .iter()
+                        .any(|line| line.contains("cold records were skipped")
+                            && line.contains("skipped=1")),
+                    "{warned:?}"
+                );
+                assert!(
+                    harness
+                        .daemon
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .get("thread-skip")
+                        .is_some()
+                );
+            })
+        },
+    )
+    .await;
+}
+
+/// A sweep with a working primary and an unavailable extra collects the
+/// primary and leaves the extra record and its files alone.
+#[tokio::test]
+async fn a_mixed_sweep_collects_the_primary_and_skips_the_unavailable_extra() {
+    with_daemon(
+        DaemonCase {
+            settings: Some(json!({ "retention": { "olderThan": "3d" } })),
+            storage: Some(Arc::new(|root: &std::path::Path| {
+                plan_with_extra_pairs(root, &[("extra", false)])
+            })),
+            ..DaemonCase::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                let root = harness.root.path();
+                let primary_state = root.join("state").join("primary1");
+                let primary_record = root.join("state").join("primary1.record");
+                let primary_project = root.join("projects").join("primary1");
+                let extra_state = root.join("extra-state").join("extra1");
+                let extra_record = root.join("extra-state").join("extra1.record");
+                let extra_project = root.join("extra-projects").join("extra1");
+                for path in [
+                    &primary_state,
+                    &primary_record,
+                    &primary_project,
+                    &extra_state,
+                    &extra_record,
+                    &extra_project,
+                ] {
+                    hold(path);
+                }
+                {
+                    let mut registry = harness.daemon.registry.lock().unwrap();
+                    registry.remember(aged_record(
+                        "thread-primary",
+                        "primary1",
+                        &primary_state,
+                        &primary_project,
+                    ));
+                    registry.remember(aged_record(
+                        "thread-extra",
+                        "extra1",
+                        &extra_state,
+                        &extra_project,
+                    ));
+                }
+
+                let collection = harness.daemon.collect_cold().await;
+
+                assert_eq!(collection.collected, 1);
+                for path in [&primary_state, &primary_record, &primary_project] {
+                    assert!(!path.exists(), "{}", path.display());
+                }
+                for path in [&extra_state, &extra_record, &extra_project] {
+                    assert!(path.exists(), "{}", path.display());
+                }
+                let registry = harness.daemon.registry.lock().unwrap();
+                assert!(registry.get("thread-primary").is_none());
+                assert!(registry.get("thread-extra").is_some());
+            })
+        },
+    )
+    .await;
+}
+
+/// A record skipped for an unusable id is reported with its own reason, not
+/// as an unavailable root, and stays in the index.
+#[tokio::test]
+async fn a_record_with_an_implausible_id_is_not_reported_as_an_unavailable_root() {
+    with_daemon(
+        DaemonCase {
+            settings: Some(json!({ "retention": { "olderThan": "3d" } })),
+            ..DaemonCase::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                let root = harness.root.path();
+                let state = root.join("state").join("bad id");
+                let record_dir = root.join("state").join("bad id.record");
+                let project = root.join("projects").join("bad id");
+                for path in [&state, &record_dir, &project] {
+                    hold(path);
+                }
+                harness
+                    .daemon
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .remember(aged_record("thread-bad", "bad id", &state, &project));
+
+                let collection = harness.daemon.collect_cold().await;
+
+                assert_eq!(collection.collected, 0);
+                assert!(state.exists());
+                let warned = warned_lines(&harness.lines);
+                assert!(
+                    warned.iter().any(
+                        |line| line.contains("bad id") && line.contains("not a plausible name")
+                    ),
+                    "{warned:?}"
+                );
+                assert!(
+                    !warned
+                        .iter()
+                        .any(|line| line.contains("because their root was unavailable")),
+                    "{warned:?}"
+                );
+                assert!(
+                    harness
+                        .daemon
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .get("thread-bad")
+                        .is_some()
+                );
+            })
+        },
+    )
+    .await;
+}
+
+/// A cold session whose state directory is already gone is logged path by
+/// path and still forgotten, so the index does not keep it forever.
+#[tokio::test]
+async fn a_cold_session_with_an_absent_state_directory_is_logged_and_forgotten() {
+    with_daemon(
+        DaemonCase {
+            settings: Some(json!({ "retention": { "olderThan": "3d" } })),
+            ..DaemonCase::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                let root = harness.root.path();
+                let state = root.join("state").join("gone1");
+                let record_dir = root.join("state").join("gone1.record");
+                let project = root.join("projects").join("gone1");
+                hold(&record_dir);
+                hold(&project);
+                harness
+                    .daemon
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .remember(aged_record("thread-gone", "gone1", &state, &project));
+
+                let collection = harness.daemon.collect_cold().await;
+
+                assert_eq!(collection.collected, 1);
+                assert!(
+                    harness
+                        .daemon
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .get("thread-gone")
+                        .is_none()
+                );
+                let warned = warned_lines(&harness.lines);
+                let missing: Vec<&String> = warned
+                    .iter()
+                    .filter(|line| line.contains("is missing a path"))
+                    .collect();
+                assert_eq!(missing.len(), 1, "{missing:?}");
+                assert!(
+                    missing[0].contains(&state.display().to_string()),
+                    "{missing:?}"
+                );
+                for path in [&record_dir, &project] {
+                    assert!(
+                        !missing
+                            .iter()
+                            .any(|line| line.contains(&path.display().to_string())),
+                        "{}: {missing:?}",
+                        path.display()
+                    );
+                }
+                assert!(!missing.iter().any(|line| line.contains(".broker")));
+            })
+        },
+    )
     .await;
 }

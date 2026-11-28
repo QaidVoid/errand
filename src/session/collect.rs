@@ -86,6 +86,9 @@ pub struct Skipped {
     pub state_dir: PathBuf,
     /// Why the record could not be judged.
     pub reason: String,
+    /// Whether the pair the record names could not be reached, rather than
+    /// the record itself being unusable.
+    pub root_unavailable: bool,
 }
 
 /// What one pass over the index found.
@@ -114,7 +117,9 @@ pub fn cold_sessions(sweep: &Sweep, records: &[ThreadRecord], unindexed: bool) -
         let (pair, unnamed) = match sweep.plan.validate_record(record) {
             Ok((pair, project)) => (pair, project.is_some()),
             Err(reason) => {
-                found.skipped.push(skipped(record, reason));
+                let mut report = skipped(record, reason);
+                report.root_unavailable = under_unavailable_root(sweep.plan, &record.state_dir);
+                found.skipped.push(report);
                 continue;
             }
         };
@@ -128,7 +133,10 @@ pub fn cold_sessions(sweep: &Sweep, records: &[ThreadRecord], unindexed: bool) -
         if sweep.plan.has_storage()
             && let Err(reason) = sweep.plan.pair_available(pair)
         {
-            found.skipped.push(skipped(record, reason));
+            found.skipped.push(Skipped {
+                root_unavailable: true,
+                ..skipped(record, reason)
+            });
             continue;
         }
         let state = Path::new(&record.state_dir);
@@ -168,6 +176,17 @@ pub fn cold_sessions(sweep: &Sweep, records: &[ThreadRecord], unindexed: bool) -
     found
 }
 
+/// Whether `state_dir` sits under a pair that cannot be reached.
+///
+/// The record is matched to its pair by the text of its path, because the
+/// path itself is what could not be resolved.
+fn under_unavailable_root(plan: &Plan, state_dir: &str) -> bool {
+    plan.has_storage()
+        && plan.pairs().any(|pair| {
+            Path::new(state_dir).starts_with(&pair.state_dir) && plan.pair_available(pair).is_err()
+        })
+}
+
 /// A record that could not be judged.
 fn skipped(record: &ThreadRecord, reason: String) -> Skipped {
     Skipped {
@@ -175,6 +194,7 @@ fn skipped(record: &ThreadRecord, reason: String) -> Skipped {
         thread_id: Some(record.thread_id.clone()),
         state_dir: PathBuf::from(&record.state_dir),
         reason,
+        root_unavailable: false,
     }
 }
 

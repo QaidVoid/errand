@@ -39,7 +39,7 @@ use crate::sandbox::incus::run_incus_arc;
 use crate::sandbox::podman::PodmanSandbox;
 use crate::sandbox::podman::run_podman_arc;
 use crate::session::attachments::RawAttachment;
-use crate::session::collect::{Sweep, cold_sessions, collect};
+use crate::session::collect::{Cold, Skipped, Sweep, cold_sessions, collect};
 use crate::session::commands::image_args;
 use crate::session::commands::{
     answer_without_session, argument_of, first_word, is_addressed_to_bot, is_aside, parse_user_id,
@@ -1671,7 +1671,9 @@ impl SweepParts {
             is_live: &is_live,
         };
         let live = self.sessions.sessions();
-        let mut cold: Vec<(String, u64)> = cold_sessions(&sweep, &records, false)
+        let found = cold_sessions(&sweep, &records, false);
+        log_skipped(&self.log, &found.skipped);
+        let mut cold: Vec<(String, u64)> = found
             .cold
             .into_iter()
             .filter(|cold| {
@@ -1717,7 +1719,9 @@ impl SweepParts {
             older_than_ms,
             is_live: &is_live,
         };
-        for cold in cold_sessions(&sweep, &records, false).cold {
+        let found = cold_sessions(&sweep, &records, false);
+        log_skipped(&self.log, &found.skipped);
+        for cold in found.cold {
             if only.is_some_and(|only| !only.contains_key(&cold.session_id)) {
                 continue;
             }
@@ -1746,6 +1750,7 @@ impl SweepParts {
             if now.as_ref() != then || is_live(&cold.session_id) || project_busy {
                 continue;
             }
+            log_missing_paths(&self.log, &cold);
             match collect(&sweep, &cold) {
                 Ok(()) => {
                     self.registry
@@ -1776,6 +1781,60 @@ impl SweepParts {
             }
         }
         swept
+    }
+}
+
+/// Logs each record a sweep could not judge, with why it was left alone, and
+/// how many there were.
+fn log_skipped(log: &Logger, skipped: &[Skipped]) {
+    for record in skipped {
+        log.warn(
+            "a cold record was skipped, and its data was left alone",
+            &fields([
+                (
+                    "thread",
+                    LogValue::from(record.thread_id.as_deref().unwrap_or("")),
+                ),
+                ("session", LogValue::from(record.session_id.as_str())),
+                (
+                    "state_dir",
+                    LogValue::from(record.state_dir.display().to_string()),
+                ),
+                ("reason", LogValue::from(record.reason.as_str())),
+            ]),
+        );
+    }
+    let unavailable = skipped
+        .iter()
+        .filter(|record| record.root_unavailable)
+        .count();
+    if unavailable > 0 {
+        log.warn(
+            "cold records were skipped because their root was unavailable",
+            &fields([("skipped", LogValue::from(unavailable))]),
+        );
+    }
+}
+
+/// Logs each path a cold session should have that is already gone, before it
+/// is collected anyway. The broker directory is not checked: it is absent by
+/// design when no broker is wired.
+fn log_missing_paths(log: &Logger, cold: &Cold) {
+    let mut paths = vec![cold.state_dir.as_path(), cold.record_dir.as_path()];
+    if let Some(project) = &cold.project_path {
+        paths.push(project.as_path());
+    }
+    for path in paths {
+        if std::fs::symlink_metadata(path).is_ok() {
+            continue;
+        }
+        log.warn(
+            "a cold session is missing a path, and is collected anyway",
+            &fields([
+                ("session", LogValue::from(cold.session_id.as_str())),
+                ("path", LogValue::from(path.display().to_string())),
+            ]),
+        );
     }
 }
 
