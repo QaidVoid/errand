@@ -220,9 +220,11 @@ fn target_env(
 /// there, so the file sits somewhere the session can rewrite. Nothing reads
 /// it back as a policy: every launch regenerates it, and the tool is handed
 /// its path fresh each time. The one place the daemon reads it again is
-/// `errand threads revive`, which takes the project path out of it; that
-/// reader checks what it finds against the configured project root, so a
-/// rewritten policy cannot point a revived session anywhere else.
+/// `errand threads revive`, which takes the project path out of it. That
+/// reader validates the path through the storage plan: a path that resolves
+/// into a state root is refused, and anything else must already exist as a
+/// directory, so a rewritten policy cannot point a revived session at session
+/// state or create a new directory.
 ///
 /// `resolv_conf` is required rather than defaulted: a caller that forgot it
 /// would silently hand the session the host's own resolver.

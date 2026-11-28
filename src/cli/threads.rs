@@ -35,7 +35,7 @@ type SizeOf =
 type Remove =
     Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 /// The project a session worked in, read back from what it left on disk.
-type ProjectOf =
+pub(crate) type ProjectOf =
     Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<Project>> + Send>> + Send + Sync>;
 
 /// The newest provider calls a session's broker recorded, newest first.
