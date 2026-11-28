@@ -186,10 +186,10 @@ async fn threads(args: &[String], env: &Vars, level: LogLevel) -> Result<i32, Co
         std::path::Path::new(&config.state_dir).join(crate::sandbox::broker::RECEIPTS_FILENAME);
     let forgotten = receipts.clone();
     let lock_dir = config.state_dir.clone();
-    let projects = config.project_root.clone();
     let older_than_ms = crate::config::duration::parse_duration(&config.retention.older_than)
         .expect("validated as a length of time");
     let storage = Arc::new(crate::storage::Plan::for_host(&config));
+    let plan = Arc::clone(&storage);
 
     Ok(run_threads(
         args,
@@ -226,9 +226,8 @@ async fn threads(args: &[String], env: &Vars, level: LogLevel) -> Result<i32, Co
                 )
                 .map_err(|error| error.to_string())
             }),
-            project_root: projects.clone(),
-            remove_project: Arc::new(move |session_id: String| {
-                crate::session::collect::remove_beneath(&projects, &session_id)
+            remove_project: Arc::new(move |path: String| {
+                crate::session::collect::remove_path(&plan, std::path::Path::new(&path))
                     .map_err(|error| error.to_string())
             }),
             older_than_ms,

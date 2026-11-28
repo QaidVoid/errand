@@ -1658,7 +1658,6 @@ impl SweepParts {
     /// thread, so what it says can change before a sweep runs.
     fn preview(&self) -> Vec<(String, u64)> {
         let config = &self.config;
-        let primary = self.storage.primary();
         let Some(older_than_ms) = parse_duration(&config.retention.older_than) else {
             return Vec::new();
         };
@@ -1666,21 +1665,20 @@ impl SweepParts {
         let sessions = Arc::clone(&self.sessions);
         let is_live = move |session_id: &str| sessions.for_session(session_id).is_some();
         let sweep = Sweep {
-            state_root: &primary.state_dir,
-            project_root: &primary.project_root,
+            plan: self.storage.as_ref(),
             now_ms: now_ms(),
             older_than_ms,
             is_live: &is_live,
         };
         let live = self.sessions.sessions();
         let mut cold: Vec<(String, u64)> = cold_sessions(&sweep, &records, false)
+            .cold
             .into_iter()
             .filter(|cold| {
-                let own_project = std::path::Path::new(&config.project_root).join(&cold.session_id);
-                !(cold.unnamed
-                    && live.iter().any(|session| {
-                        std::path::Path::new(&session.project().path) == own_project
-                    }))
+                !cold.project_path.as_deref().is_some_and(|project| {
+                    live.iter()
+                        .any(|session| std::path::Path::new(&session.project().path) == project)
+                })
             })
             .filter_map(|cold| Some((cold.thread_id?, cold.bytes)))
             .collect();
@@ -1703,7 +1701,6 @@ impl SweepParts {
     /// the next one. Each collection is logged with what it freed.
     fn sweep(&self, only: Option<&BTreeMap<String, u64>>) -> Swept {
         let config = &self.config;
-        let primary = self.storage.primary();
         let mut swept = Swept::default();
         if !config.retention.enabled {
             return swept;
@@ -1715,13 +1712,12 @@ impl SweepParts {
         let sessions = Arc::clone(&self.sessions);
         let is_live = move |session_id: &str| sessions.for_session(session_id).is_some();
         let sweep = Sweep {
-            state_root: &primary.state_dir,
-            project_root: &primary.project_root,
+            plan: self.storage.as_ref(),
             now_ms: now_ms(),
             older_than_ms,
             is_live: &is_live,
         };
-        for cold in cold_sessions(&sweep, &records, false) {
+        for cold in cold_sessions(&sweep, &records, false).cold {
             if only.is_some_and(|only| !only.contains_key(&cold.session_id)) {
                 continue;
             }
@@ -1741,13 +1737,12 @@ impl SweepParts {
                 .expect("the registry lock")
                 .get(thread_id)
                 .cloned();
-            let own_project = std::path::Path::new(&config.project_root).join(&cold.session_id);
-            let project_busy = cold.unnamed
-                && self
-                    .sessions
+            let project_busy = cold.project_path.as_deref().is_some_and(|project| {
+                self.sessions
                     .sessions()
                     .iter()
-                    .any(|live| std::path::Path::new(&live.project().path) == own_project);
+                    .any(|live| std::path::Path::new(&live.project().path) == project)
+            });
             if now.as_ref() != then || is_live(&cold.session_id) || project_busy {
                 continue;
             }
@@ -1771,7 +1766,11 @@ impl SweepParts {
                     thread_id: thread_id.to_owned(),
                     session_id: cold.session_id.clone(),
                     bytes,
-                    paths: cold.paths.clone(),
+                    paths: cold
+                        .paths()
+                        .into_iter()
+                        .map(std::path::Path::to_path_buf)
+                        .collect(),
                     why,
                 }),
             }

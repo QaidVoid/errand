@@ -7,7 +7,7 @@ use super::{Deps, Found, Project, find_thread, run_threads};
 use crate::log::{LogFields, Logger};
 use crate::session::registry::{ThreadRecord, ThreadRegistry};
 use crate::storage::Plan;
-use crate::storage::testing::FakeProbe;
+use crate::storage::testing::{FakeProbe, stat};
 
 const NOW: i64 = 1_700_000_000_000;
 
@@ -18,11 +18,10 @@ fn plan_for(state_dir: &str, project_root: &str) -> Arc<Plan> {
         state_dir: state_dir.to_owned(),
         primary: true,
     };
-    Arc::new(Plan::from_pairs(
-        primary,
-        Vec::new(),
-        Arc::new(FakeProbe::new()),
-    ))
+    let probe = FakeProbe::new()
+        .with(state_dir, stat(1, 1_000_000))
+        .with(project_root, stat(1, 1_000_000));
+    Arc::new(Plan::from_pairs(primary, Vec::new(), Arc::new(probe)))
 }
 
 fn record() -> ThreadRecord {
@@ -115,7 +114,6 @@ fn harness(records: Vec<ThreadRecord>) -> Harness {
         },
         now: Arc::new(|| NOW),
         receipts_of: Arc::new(|_| Ok(Vec::new())),
-        project_root: "/projects".to_owned(),
         remove_project: Arc::new(|_| Ok(())),
         older_than_ms: 30 * 24 * 60 * 60 * 1_000,
         hold_lock: Arc::new(|| Ok(Box::new(|| {}))),
@@ -692,7 +690,6 @@ async fn reviving_reads_the_project_from_what_the_session_left_on_disk() {
         },
         now: Arc::new(|| NOW),
         receipts_of: Arc::new(|_| Ok(Vec::new())),
-        project_root: "/projects".to_owned(),
         remove_project: Arc::new(|_| Ok(())),
         older_than_ms: 30 * 24 * 60 * 60 * 1_000,
         hold_lock: Arc::new(|| Ok(Box::new(|| {}))),
@@ -751,13 +748,13 @@ fn cold_harness() -> (Harness, tempfile::TempDir, std::path::PathBuf) {
         &state.join("cold1").display().to_string(),
     );
     cold.project_name = "cold1".to_owned();
+    cold.project_path = projects.join("cold1").display().to_string();
     cold.updated_at = NOW - 40 * 24 * 60 * 60 * 1_000;
     let mut harness = harness(vec![cold, record()]);
     let state_root = state.display().to_string();
     let project_root = projects.display().to_string();
     harness.deps.storage = plan_for(&state_root, &project_root);
     harness.deps.state_root = state_root;
-    harness.deps.project_root = project_root;
     (harness, roots, state)
 }
 
@@ -872,8 +869,8 @@ async fn removing_an_unnamed_session_takes_its_project_and_a_named_one_keeps_it(
     let mut harness = harness(vec![unnamed, record()]);
     let projects_removed = Arc::new(Mutex::new(Vec::new()));
     let noted = Arc::clone(&projects_removed);
-    harness.deps.remove_project = Arc::new(move |id| {
-        noted.lock().unwrap().push(id);
+    harness.deps.remove_project = Arc::new(move |path| {
+        noted.lock().unwrap().push(path);
         Ok(())
     });
 
@@ -906,7 +903,7 @@ async fn removing_an_unnamed_session_takes_its_project_and_a_named_one_keeps_it(
     )
     .await;
 
-    assert_eq!(*projects_removed.lock().unwrap(), ["un1"]);
+    assert_eq!(*projects_removed.lock().unwrap(), ["/projects/un1"]);
     assert!(harness.out().contains("and /projects/un1"));
 }
 

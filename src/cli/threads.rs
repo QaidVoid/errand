@@ -40,7 +40,7 @@ type ProjectOf =
 
 /// The newest provider calls a session's broker recorded, newest first.
 type ReceiptsOf = Arc<dyn Fn(String) -> Result<Vec<Receipt>, String> + Send + Sync>;
-/// Deletes an unnamed session's project, by its session id.
+/// Deletes an unnamed session's project, by its exact path.
 type RemoveProject = Arc<dyn Fn(String) -> Result<(), String> + Send + Sync>;
 /// Takes the daemon's lock, returning what releases it, or says why it could
 /// not.
@@ -69,8 +69,6 @@ pub struct Deps {
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// What a session spent provider credentials on, by session id.
     pub receipts_of: ReceiptsOf,
-    /// Where session projects live, which `gc` collects unnamed ones from.
-    pub project_root: String,
     /// Deletes an unnamed session's project.
     pub remove_project: RemoveProject,
     /// How long a session goes unused before `gc` collects it, unless told.
@@ -354,11 +352,8 @@ async fn remove(deps: &Deps, wanted: Option<&str>, confirmed: bool) -> i32 {
     // An unnamed session's project is named after it and is the session's
     // own. A named one is the operator's, and outlives every session in it.
     let records = deps.registry.lock().expect("the registry lock").all();
-    let unnamed = owns_project(&deps.project_root, &record, &records);
-    let own_project = std::path::Path::new(&deps.project_root)
-        .join(&record.session_id)
-        .display()
-        .to_string();
+    let unnamed = owns_project(&record, &records);
+    let own_project = record.project_path.clone();
 
     // Asked for rather than assumed: this deletes the agent's history, and
     // nothing else keeps a copy of it.
@@ -411,11 +406,8 @@ async fn remove_held(deps: &Deps, asked: &ThreadRecord) -> i32 {
         (deps.write)(&format!("{} is no longer remembered", asked.thread_id));
         return 1;
     };
-    let unnamed = owns_project(&deps.project_root, &record, &records);
-    let own_project = std::path::Path::new(&deps.project_root)
-        .join(&record.session_id)
-        .display()
-        .to_string();
+    let unnamed = owns_project(&record, &records);
+    let own_project = record.project_path.clone();
     if !remove_session(deps, &record, unnamed, &own_project).await {
         return 1;
     }
@@ -447,7 +439,7 @@ async fn remove_session(deps: &Deps, record: &ThreadRecord, unnamed: bool, proje
         (deps.write)(&format!("could not delete {}: {}", record.state_dir, error));
         return false;
     }
-    if unnamed && let Err(error) = (deps.remove_project)(record.session_id.clone()) {
+    if unnamed && let Err(error) = (deps.remove_project)(project.to_owned()) {
         (deps.write)(&format!(
             "could not delete the project at {project}: {error}"
         ));
@@ -519,21 +511,19 @@ fn sweep_once(deps: &Deps, older_than_ms: i64, dry_run: bool, unindexed: bool) -
     }
     let records = deps.registry.lock().expect("the registry lock").all();
     let is_live = |_: &str| false;
-    let primary = deps.storage.primary();
     let sweep = Sweep {
-        state_root: &primary.state_dir,
-        project_root: &primary.project_root,
+        plan: deps.storage.as_ref(),
         now_ms: (deps.now)(),
         older_than_ms,
         is_live: &is_live,
     };
-    let cold = cold_sessions(&sweep, &records, unindexed);
+    let cold = cold_sessions(&sweep, &records, unindexed).cold;
     let mut collected = Vec::new();
     let mut failed = 0;
     for session in &cold {
         let named = session.thread_id.as_deref().unwrap_or(&session.session_id);
         let paths = session
-            .paths
+            .paths()
             .iter()
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>()

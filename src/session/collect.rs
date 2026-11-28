@@ -5,15 +5,16 @@
 //! record, its project when that is its own, and last its index entry, so a
 //! sweep cut short leaves an entry still naming what remains. A named project
 //! is never collected, a live session never, and nothing is deleted through a
-//! link or outside the root it belongs under. Every path is derived from the
-//! session's id and the configured roots, never read from anything a session
-//! could have written.
+//! link or outside a root it belongs under. Every path a record names comes
+//! from the index and is checked against the plan before anything is removed;
+//! unindexed state is found under a state root.
 
 use std::path::{Path, PathBuf};
 
 use crate::session::disk::tree_bytes;
 use crate::session::record::transcript_path;
 use crate::session::registry::ThreadRecord;
+use crate::storage::Plan;
 
 /// What sits in the state root and is not a session, so a sweep never
 /// touches it.
@@ -21,10 +22,8 @@ const NOT_SESSIONS: [&str; 1] = ["probe"];
 
 /// What a sweep is asked to judge by.
 pub struct Sweep<'a> {
-    /// Where session state directories live.
-    pub state_root: &'a str,
-    /// Where session projects live.
-    pub project_root: &'a str,
+    /// The storage roots a record's paths must belong to.
+    pub plan: &'a Plan,
     /// Now, in milliseconds since the epoch.
     pub now_ms: i64,
     /// How long a session goes unused before it is collected.
@@ -41,13 +40,49 @@ pub struct Cold {
     pub session_id: String,
     /// The thread it ran in, when the index still names it.
     pub thread_id: Option<String>,
-    /// Whether its project is its own, named after it, and goes with it.
-    pub unnamed: bool,
-    /// What would be deleted: the unnamed project, the state directory and
-    /// the record, whichever exist.
-    pub paths: Vec<PathBuf>,
-    /// How much those hold.
+    /// Where the agent's own session history lives.
+    pub state_dir: PathBuf,
+    /// The session's own project, when it has one and it goes with it.
+    pub project_path: Option<PathBuf>,
+    /// The transcript record that sits beside the state directory.
+    pub record_dir: PathBuf,
+    /// How much the existing paths hold.
     pub bytes: u64,
+}
+
+impl Cold {
+    /// The state, record, and project paths that exist, which is what
+    /// collection deletes.
+    pub fn paths(&self) -> Vec<&Path> {
+        let mut paths = vec![self.state_dir.as_path(), self.record_dir.as_path()];
+        if let Some(project) = &self.project_path {
+            paths.push(project.as_path());
+        }
+        paths.retain(|path| std::fs::symlink_metadata(path).is_ok());
+        paths
+    }
+}
+
+/// A record the sweep could not judge, and why it was left alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    /// The session's id.
+    pub session_id: String,
+    /// The thread it ran in.
+    pub thread_id: Option<String>,
+    /// The state directory the record names.
+    pub state_dir: PathBuf,
+    /// Why the record could not be judged.
+    pub reason: String,
+}
+
+/// What one pass over the index found.
+#[derive(Debug, Default)]
+pub struct ColdSessions {
+    /// The sessions that could be collected.
+    pub cold: Vec<Cold>,
+    /// The records that could not be judged.
+    pub skipped: Vec<Skipped>,
 }
 
 /// The sessions `sweep` would collect: those the index names that have gone
@@ -60,38 +95,75 @@ pub struct Cold {
 /// reads as empty, and would otherwise make every old session look
 /// abandoned. Its project goes with it only when the id is a bare token,
 /// which only an unnamed session's is, and no entry names the directory.
-pub fn cold_sessions(sweep: &Sweep, records: &[ThreadRecord], unindexed: bool) -> Vec<Cold> {
+pub fn cold_sessions(sweep: &Sweep, records: &[ThreadRecord], unindexed: bool) -> ColdSessions {
     let cutoff = sweep.now_ms.saturating_sub(sweep.older_than_ms);
-    let mut cold = Vec::new();
+    let mut found = ColdSessions::default();
     for record in records {
-        let active = last_written(sweep, &record.session_id).max(record.updated_at);
-        if active >= cutoff || (sweep.is_live)(&record.session_id) {
+        let (pair, unnamed) = match sweep.plan.validate_record(record) {
+            Ok((pair, project)) => (pair, project.is_some()),
+            Err(reason) => {
+                found.skipped.push(skipped(record, reason));
+                continue;
+            }
+        };
+        if !plausible_id(&record.session_id) {
+            found.skipped.push(skipped(
+                record,
+                "the session id is not a plausible name".to_owned(),
+            ));
             continue;
         }
-        let unnamed = owns_project(sweep.project_root, record, records);
-        cold.extend(what_is_held(
-            sweep,
+        if sweep.plan.has_storage()
+            && let Err(reason) = sweep.plan.pair_available(pair)
+        {
+            found.skipped.push(skipped(record, reason));
+            continue;
+        }
+        let state = Path::new(&record.state_dir);
+        if last_written(state).max(record.updated_at) >= cutoff
+            || (sweep.is_live)(&record.session_id)
+        {
+            continue;
+        }
+        let project =
+            (unnamed && owns_project(record, records)).then(|| PathBuf::from(&record.project_path));
+        found.cold.extend(what_is_held(
+            state,
             &record.session_id,
+            project.as_deref(),
             Some(record.thread_id.clone()),
-            unnamed,
         ));
     }
     if !unindexed {
-        return cold;
+        return found;
     }
-    for session_id in unindexed_state(sweep.state_root, records) {
+    let primary = sweep.plan.primary();
+    for session_id in unindexed_state(&primary.state_dir, records) {
         if (sweep.is_live)(&session_id) {
             continue;
         }
-        let state = Path::new(sweep.state_root).join(&session_id);
-        let active = modified_ms(&state).max(last_written(sweep, &session_id));
+        let state = Path::new(&primary.state_dir).join(&session_id);
+        let active = modified_ms(&state).max(last_written(&state));
         if active < cutoff {
-            let unnamed = is_bare_token(&session_id)
-                && !uses_project(records, &Path::new(sweep.project_root).join(&session_id));
-            cold.extend(what_is_held(sweep, &session_id, None, unnamed));
+            let project = Path::new(&primary.project_root).join(&session_id);
+            let project =
+                (is_bare_token(&session_id) && !uses_project(records, &project)).then_some(project);
+            found
+                .cold
+                .extend(what_is_held(&state, &session_id, project.as_deref(), None));
         }
     }
-    cold
+    found
+}
+
+/// A record that could not be judged.
+fn skipped(record: &ThreadRecord, reason: String) -> Skipped {
+    Skipped {
+        session_id: record.session_id.clone(),
+        thread_id: Some(record.thread_id.clone()),
+        state_dir: PathBuf::from(&record.state_dir),
+        reason,
+    }
 }
 
 /// Collects one cold session: its state, its record, then its project when
@@ -99,23 +171,61 @@ pub fn cold_sessions(sweep: &Sweep, records: &[ThreadRecord], unindexed: bool) -
 /// sweep finds the rest and tries again. The index entry is the caller's, to
 /// forget once this succeeds.
 pub fn collect(sweep: &Sweep, cold: &Cold) -> Result<(), String> {
-    let id = &cold.session_id;
-    let mut parts = vec![
-        (sweep.state_root, id.clone()),
-        (sweep.state_root, format!("{id}.record")),
-    ];
-    if cold.unnamed {
-        parts.push((sweep.project_root, id.clone()));
-    }
-    for (root, name) in parts {
-        remove_beneath(root, &name).map_err(|error| {
-            format!(
-                "could not delete {}: {error}",
-                Path::new(root).join(&name).display()
-            )
-        })?;
+    for path in cold.paths() {
+        remove_path(sweep.plan, path)
+            .map_err(|error| format!("could not delete {}: {error}", path.display()))?;
     }
     Ok(())
+}
+
+/// Deletes `path`, which must be strictly inside a configured state or
+/// project root.
+///
+/// The parent is resolved so a path that climbs out through a link is
+/// refused, while the final component is not followed, so a link planted at
+/// a session's name is removed as a link and what it points at survives. A
+/// path that is not there is nothing to do.
+///
+/// # Errors
+///
+/// Returns an error when the path has no parent, lies outside every
+/// configured root, is a configured root itself, or cannot be removed.
+pub fn remove_path(plan: &Plan, path: &Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let Some(name) = path.file_name() else {
+        return Err(std::io::Error::other(format!(
+            "{} has no final component",
+            path.display()
+        )));
+    };
+    let Some(parent) = path.parent() else {
+        return Err(std::io::Error::other(format!(
+            "{} has no parent",
+            path.display()
+        )));
+    };
+    let joined = std::fs::canonicalize(parent)?.join(name);
+    let inside = plan.pairs().any(|pair| {
+        [&pair.state_dir, &pair.project_root].iter().any(|root| {
+            std::fs::canonicalize(root)
+                .is_ok_and(|real_root| joined.starts_with(&real_root) && joined != real_root)
+        })
+    });
+    if !inside {
+        return Err(std::io::Error::other(format!(
+            "{} is not inside a configured root",
+            joined.display()
+        )));
+    }
+    if meta.is_dir() {
+        std::fs::remove_dir_all(&joined)
+    } else {
+        std::fs::remove_file(&joined)
+    }
 }
 
 /// Whether `record`'s project is its own: named after it, as only an
@@ -123,13 +233,12 @@ pub fn collect(sweep: &Sweep, cold: &Cold) -> Result<(), String> {
 ///
 /// A later session can name its project after an old unnamed one's token,
 /// and then the directory is that session's too.
-pub fn owns_project(project_root: &str, record: &ThreadRecord, records: &[ThreadRecord]) -> bool {
-    let own = Path::new(project_root).join(&record.session_id);
+pub fn owns_project(record: &ThreadRecord, records: &[ThreadRecord]) -> bool {
     record.project_name == record.session_id
         && !records
             .iter()
             .filter(|other| other.session_id != record.session_id)
-            .any(|other| Path::new(&other.project_path) == own)
+            .any(|other| Path::new(&other.project_path) == Path::new(&record.project_path))
 }
 
 /// Whether any entry works in `project`.
@@ -149,8 +258,7 @@ fn is_bare_token(id: &str) -> bool {
 }
 
 /// When a session's transcript was last written, or never.
-fn last_written(sweep: &Sweep, session_id: &str) -> i64 {
-    let state = Path::new(sweep.state_root).join(session_id);
+fn last_written(state: &Path) -> i64 {
     modified_ms(&transcript_path(&state.display().to_string()))
 }
 
@@ -167,35 +275,31 @@ fn modified_ms(path: &Path) -> i64 {
 
 /// What of a session is on disk, when anything is.
 fn what_is_held(
-    sweep: &Sweep,
+    state_dir: &Path,
     session_id: &str,
+    project: Option<&Path>,
     thread_id: Option<String>,
-    unnamed: bool,
 ) -> Option<Cold> {
     if !plausible_id(session_id) {
         return None;
     }
-    let mut paths = Vec::new();
-    if unnamed {
-        paths.push(Path::new(sweep.project_root).join(session_id));
-    }
-    paths.push(Path::new(sweep.state_root).join(session_id));
-    paths.push(Path::new(sweep.state_root).join(format!("{session_id}.record")));
-    paths.retain(|path| std::fs::symlink_metadata(path).is_ok());
-    if paths.is_empty() && thread_id.is_none() {
+    let cold = Cold {
+        session_id: session_id.to_owned(),
+        thread_id,
+        state_dir: state_dir.to_path_buf(),
+        project_path: project.map(Path::to_path_buf),
+        record_dir: state_dir.with_file_name(format!("{session_id}.record")),
+        bytes: 0,
+    };
+    let paths = cold.paths();
+    if paths.is_empty() && cold.thread_id.is_none() {
         return None;
     }
     let bytes = paths
         .iter()
         .filter_map(|path| tree_bytes(&path.display().to_string()))
         .sum();
-    Some(Cold {
-        session_id: session_id.to_owned(),
-        thread_id,
-        unnamed,
-        paths,
-        bytes,
-    })
+    Some(Cold { bytes, ..cold })
 }
 
 /// State directories the index does not name, by session id.
@@ -210,6 +314,7 @@ fn unindexed_state(state_root: &str, records: &[ThreadRecord]) -> Vec<String> {
         .filter(|name| {
             !NOT_SESSIONS.contains(&name.as_str())
                 && !name.ends_with(".record")
+                && !name.ends_with(".broker")
                 && plausible_id(name)
                 && !records.iter().any(|record| record.session_id == *name)
         })
@@ -225,45 +330,6 @@ fn plausible_id(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
-/// Deletes `name` beneath `root`, creating nothing on the way.
-///
-/// A link at the name is removed as a link and what it points at is left
-/// alone. A directory is deleted only when its real path lies strictly
-/// inside the real root, so neither the root itself nor anything a session
-/// moved out of it can be named. A name that is not there is nothing to do.
-pub fn remove_beneath(root: &str, name: &str) -> std::io::Result<()> {
-    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
-        return Err(std::io::Error::other(format!(
-            "{name:?} is not one name beneath {root}"
-        )));
-    }
-    let path = Path::new(root).join(name);
-    let meta = match std::fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if meta.file_type().is_symlink() {
-        return std::fs::remove_file(&path);
-    }
-    if !meta.is_dir() {
-        return Err(std::io::Error::other(format!(
-            "{} is not a directory",
-            path.display()
-        )));
-    }
-    let real_root = std::fs::canonicalize(root)?;
-    let real_path = std::fs::canonicalize(&path)?;
-    if real_path == real_root || !real_path.starts_with(&real_root) {
-        return Err(std::io::Error::other(format!(
-            "{} is not inside {}",
-            path.display(),
-            real_root.display()
-        )));
-    }
-    std::fs::remove_dir_all(&real_path)
 }
 
 #[cfg(test)]
