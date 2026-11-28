@@ -8,11 +8,13 @@
 //! it carries is what later checks call.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::schema::Config;
+use crate::session::registry::ThreadRecord;
 
 /// The free space a pair must keep after a session's budget is admitted.
 ///
@@ -374,20 +376,17 @@ impl Plan {
     }
 
     /// The pair whose state directory contains `path`.
-    #[allow(dead_code, reason = "read by the record validation built on this plan")]
     pub fn pair_for_state(&self, path: &str) -> Option<&Pair> {
         self.pairs().find(|pair| contains(&pair.state_dir, path))
     }
 
     /// The pair whose project root contains `path`.
-    #[allow(dead_code, reason = "read by the record validation built on this plan")]
     pub fn pair_for_project(&self, path: &str) -> Option<&Pair> {
         self.pairs().find(|pair| contains(&pair.project_root, path))
     }
 
     /// The pair whose state directory contains `state_dir` and whose project
     /// root contains `project_path`.
-    #[allow(dead_code, reason = "read by the record validation built on this plan")]
     pub fn pair_for_paths(&self, state_dir: &str, project_path: &str) -> Option<&Pair> {
         let pair = self.pair_for_state(state_dir)?;
         if contains(&pair.project_root, project_path) {
@@ -398,15 +397,138 @@ impl Plan {
     }
 
     /// Whether `path` is under any configured state directory.
-    #[allow(dead_code, reason = "read by the record validation built on this plan")]
     pub fn contains_state(&self, path: &str) -> bool {
         self.pair_for_state(path).is_some()
     }
 
     /// Whether `path` is under any configured project root.
-    #[allow(dead_code, reason = "read by the record validation built on this plan")]
     pub fn contains_project(&self, path: &str) -> bool {
         self.pair_for_project(path).is_some()
+    }
+
+    /// Checks that a record's state and project paths belong to this plan.
+    ///
+    /// The returned pair is the one whose state root holds the record's state
+    /// directory, and the caller checks its availability. For an unnamed
+    /// record the returned path is the resolved project directory, which
+    /// collection may delete. A named record returns `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the offending path and the reason when the
+    /// state directory cannot be resolved, is not under a configured state
+    /// root, or does not end in the session id; when an unnamed project is
+    /// not exactly the session's own directory in the state pair; when a
+    /// named project is inside a state root; or when a named project outside
+    /// every project root does not exist or is not a directory.
+    #[allow(
+        dead_code,
+        reason = "called by resume, collection, and removal once they use the plan"
+    )]
+    pub fn validate_record(
+        &self,
+        record: &ThreadRecord,
+    ) -> Result<(&Pair, Option<String>), String> {
+        let state = resolved(&record.state_dir).ok_or_else(|| {
+            format!(
+                "{}: the state directory could not be resolved",
+                record.state_dir
+            )
+        })?;
+        if state.file_name() != Some(OsStr::new(&record.session_id)) {
+            return Err(format!(
+                "{}: the state directory's last component is not the session id {}",
+                record.state_dir, record.session_id
+            ));
+        }
+        let pair = self.pair_for_state(&record.state_dir).ok_or_else(|| {
+            format!(
+                "{}: the state directory is not under any configured state root",
+                record.state_dir
+            )
+        })?;
+
+        if record.project_name == record.session_id {
+            let Some(paths_pair) = self.pair_for_paths(&record.state_dir, &record.project_path)
+            else {
+                let reason = match self.pair_for_project(&record.project_path) {
+                    Some(other) => format!(
+                        "it is under the project root {} of another pair",
+                        other.project_root
+                    ),
+                    None => "it is not under any configured project root".to_owned(),
+                };
+                return Err(format!(
+                    "{}: an unnamed session's project must be under the project root {} that \
+                     holds its state, but {reason}",
+                    record.project_path, pair.project_root
+                ));
+            };
+            let project = resolved(&record.project_path).ok_or_else(|| {
+                format!(
+                    "{}: the project path could not be resolved",
+                    record.project_path
+                )
+            })?;
+            let expected = Path::new(&pair.project_root).join(&record.session_id);
+            let expected = expected.to_str().ok_or_else(|| {
+                format!(
+                    "{}: the project path is not valid UTF-8",
+                    record.project_path
+                )
+            })?;
+            let expected = resolved(expected).ok_or_else(|| {
+                format!(
+                    "{}: the project root could not be resolved",
+                    pair.project_root
+                )
+            })?;
+            if project != expected {
+                return Err(format!(
+                    "{}: an unnamed session's project must be exactly {}",
+                    record.project_path,
+                    expected.display()
+                ));
+            }
+            let project = project.to_str().ok_or_else(|| {
+                format!(
+                    "{}: the project path is not valid UTF-8",
+                    record.project_path
+                )
+            })?;
+            Ok((paths_pair, Some(project.to_owned())))
+        } else {
+            let project = resolved(&record.project_path).ok_or_else(|| {
+                format!(
+                    "{}: the project path could not be resolved",
+                    record.project_path
+                )
+            })?;
+            let project_path = project.to_str().ok_or_else(|| {
+                format!(
+                    "{}: the project path is not valid UTF-8",
+                    record.project_path
+                )
+            })?;
+            if self.contains_state(project_path) {
+                return Err(format!(
+                    "{}: the project path is inside a state root",
+                    record.project_path
+                ));
+            }
+            if self.contains_project(project_path) {
+                return Ok((pair, None));
+            }
+            let metadata = std::fs::metadata(&project)
+                .map_err(|error| format!("{}: {error}", record.project_path))?;
+            if !metadata.is_dir() {
+                return Err(format!(
+                    "{}: the project path is not a directory",
+                    record.project_path
+                ));
+            }
+            Ok((pair, None))
+        }
     }
 }
 

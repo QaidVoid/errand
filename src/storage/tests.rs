@@ -13,6 +13,7 @@ use super::{
 };
 use crate::config::schema::Config;
 use crate::config::validate::validate_config;
+use crate::session::registry::ThreadRecord;
 
 const PRIMARY_PROJECT: &str = "/srv/primary/projects";
 const PRIMARY_STATE: &str = "/srv/primary/state";
@@ -151,6 +152,28 @@ fn text(path: &Path) -> String {
 
 fn make(path: &Path) {
     std::fs::create_dir_all(path).expect("a directory");
+}
+
+fn record(
+    session_id: &str,
+    state_dir: &str,
+    project_name: &str,
+    project_path: &str,
+) -> ThreadRecord {
+    ThreadRecord {
+        thread_id: format!("thread-{session_id}"),
+        session_id: session_id.to_owned(),
+        state_dir: state_dir.to_owned(),
+        project_name: project_name.to_owned(),
+        project_path: project_path.to_owned(),
+        owner_id: String::new(),
+        guests: Vec::new(),
+        provider: None,
+        model: None,
+        subagent: None,
+        stopped: false,
+        updated_at: 0,
+    }
 }
 
 fn temp_on_device(dev: u64) -> Option<TempDir> {
@@ -1653,4 +1676,412 @@ fn an_extra_root_on_the_root_device_is_refused_by_the_host_probe() {
         .expect_err("an extra root on the root filesystem is refused");
     assert!(message.contains(&text(&extra_project)));
     assert!(message.contains("root filesystem"));
+}
+
+#[test]
+fn an_unnamed_record_in_an_extra_pair_is_accepted() {
+    let dir = TempDir::new().expect("a temp directory");
+    let primary_project = dir.path().join("primary");
+    let primary_state = dir.path().join("primary-state");
+    let extra_project = dir.path().join("extra");
+    let extra_state = dir.path().join("extra-state");
+    let project = extra_project.join("s-1");
+    let state = extra_state.join("s-1");
+    make(&primary_project);
+    make(&primary_state);
+    make(&project);
+    make(&state);
+
+    let plan = plan_of(&configuration(
+        &text(&primary_project),
+        &text(&primary_state),
+        &[(&text(&extra_project), &text(&extra_state))],
+    ));
+    let record = record("s-1", &text(&state), "s-1", &text(&project));
+
+    let (pair, path) = plan
+        .validate_record(&record)
+        .expect("the extra pair holds the record");
+    assert_eq!(pair.project_root, text(&extra_project));
+    assert_eq!(path, Some(text(&project)));
+}
+
+#[test]
+fn validate_record_does_not_probe_a_root() {
+    let dir = TempDir::new().expect("a temp directory");
+    let primary_project = dir.path().join("primary");
+    let primary_state = dir.path().join("primary-state");
+    let project = primary_project.join("s-1");
+    let state = primary_state.join("s-1");
+    make(&primary_project);
+    make(&primary_state);
+    make(&project);
+    make(&state);
+
+    let config = configuration(&text(&primary_project), &text(&primary_state), &[]);
+    let (plan, probe) = plan_logged(&config, &[]);
+    let record = record("s-1", &text(&state), "s-1", &text(&project));
+
+    plan.validate_record(&record)
+        .expect("the record is valid without a probe");
+    assert!(probe.calls().is_empty());
+}
+
+#[test]
+fn a_named_project_outside_the_roots_is_accepted() {
+    let dir = TempDir::new().expect("a temp directory");
+    let primary_project = dir.path().join("primary");
+    let primary_state = dir.path().join("primary-state");
+    let outside = dir.path().join("outside");
+    let state = primary_state.join("s-1");
+    let project = outside.join("named");
+    make(&primary_project);
+    make(&primary_state);
+    make(&state);
+    make(&project);
+
+    let plan = plan_of(&configuration(
+        &text(&primary_project),
+        &text(&primary_state),
+        &[],
+    ));
+    let record = record("s-1", &text(&state), "named", &text(&project));
+
+    let (pair, path) = plan
+        .validate_record(&record)
+        .expect("an existing directory outside the roots is accepted");
+    assert_eq!(pair, plan.primary());
+    assert_eq!(path, None);
+}
+
+#[test]
+fn a_named_project_outside_the_roots_that_is_a_file_is_refused() {
+    let dir = TempDir::new().expect("a temp directory");
+    let primary_project = dir.path().join("primary");
+    let primary_state = dir.path().join("primary-state");
+    let outside = dir.path().join("outside");
+    let state = primary_state.join("s-1");
+    let project = outside.join("file");
+    make(&primary_project);
+    make(&primary_state);
+    make(&state);
+    make(&outside);
+    std::fs::write(&project, b"contents").expect("a regular file");
+
+    let plan = plan_of(&configuration(
+        &text(&primary_project),
+        &text(&primary_state),
+        &[],
+    ));
+    let record = record("s-1", &text(&state), "named", &text(&project));
+
+    let message = plan
+        .validate_record(&record)
+        .expect_err("a file outside the roots is refused");
+    assert!(message.contains(&text(&project)));
+    assert!(message.contains("not a directory"));
+}
+
+#[test]
+fn a_named_project_outside_the_roots_that_is_missing_is_refused() {
+    let dir = TempDir::new().expect("a temp directory");
+    let primary_project = dir.path().join("primary");
+    let primary_state = dir.path().join("primary-state");
+    let outside = dir.path().join("outside");
+    let state = primary_state.join("s-1");
+    let project = outside.join("missing");
+    make(&primary_project);
+    make(&primary_state);
+    make(&state);
+    make(&outside);
+
+    let plan = plan_of(&configuration(
+        &text(&primary_project),
+        &text(&primary_state),
+        &[],
+    ));
+    let record = record("s-1", &text(&state), "named", &text(&project));
+
+    let message = plan
+        .validate_record(&record)
+        .expect_err("a missing project outside the roots is refused");
+    assert!(message.contains(&text(&project)));
+}
+
+#[test]
+fn a_named_project_inside_a_state_root_is_refused() {
+    let dir = TempDir::new().expect("a temp directory");
+    let primary_project = dir.path().join("primary");
+    let primary_state = dir.path().join("primary-state");
+    let state = primary_state.join("s-1");
+    let project = state.join("named");
+    make(&primary_project);
+    make(&primary_state);
+    make(&state);
+    make(&project);
+
+    let plan = plan_of(&configuration(
+        &text(&primary_project),
+        &text(&primary_state),
+        &[],
+    ));
+    let record = record("s-1", &text(&state), "named", &text(&project));
+
+    let message = plan
+        .validate_record(&record)
+        .expect_err("a project inside a state root is refused");
+    assert!(message.contains(&text(&project)));
+    assert!(message.contains("state root"));
+}
+
+#[test]
+fn a_state_directory_outside_all_roots_is_refused() {
+    let dir = TempDir::new().expect("a temp directory");
+    let primary_project = dir.path().join("primary");
+    let primary_state = dir.path().join("primary-state");
+    let state = dir.path().join("elsewhere").join("s-1");
+    make(&primary_project);
+    make(&primary_state);
+    make(&state);
+
+    let plan = plan_of(&configuration(
+        &text(&primary_project),
+        &text(&primary_state),
+        &[],
+    ));
+    let record = record("s-1", &text(&state), "named", &text(&state));
+
+    let message = plan
+        .validate_record(&record)
+        .expect_err("a state directory outside the roots is refused");
+    assert!(message.contains(&text(&state)));
+    assert!(message.contains("state root"));
+}
+
+#[test]
+fn a_state_symlink_outside_the_roots_is_refused() {
+    let dir = TempDir::new().expect("a temp directory");
+    let primary_project = dir.path().join("primary");
+    let primary_state = dir.path().join("primary-state");
+    let outside = dir.path().join("outside");
+    let target = outside.join("s-1");
+    let project = primary_project.join("s-1");
+    make(&primary_project);
+    make(&primary_state);
+    make(&target);
+    make(&project);
+    let state = primary_state.join("s-1");
+    std::os::unix::fs::symlink(&target, &state).expect("a symlink");
+
+    let plan = plan_of(&configuration(
+        &text(&primary_project),
+        &text(&primary_state),
+        &[],
+    ));
+    let record = record("s-1", &text(&state), "s-1", &text(&project));
+
+    let message = plan
+        .validate_record(&record)
+        .expect_err("a state symlink out of the roots is refused");
+    assert!(message.contains(&text(&state)));
+    assert!(message.contains("state root"));
+}
+
+#[test]
+fn a_state_symlink_whose_resolved_name_differs_is_refused() {
+    let dir = TempDir::new().expect("a temp directory");
+    let primary_project = dir.path().join("primary");
+    let primary_state = dir.path().join("primary-state");
+    let outside = dir.path().join("outside");
+    let target = outside.join("other");
+    let project = primary_project.join("s-1");
+    make(&primary_project);
+    make(&primary_state);
+    make(&target);
+    make(&project);
+    let state = primary_state.join("s-1");
+    std::os::unix::fs::symlink(&target, &state).expect("a symlink");
+
+    let plan = plan_of(&configuration(
+        &text(&primary_project),
+        &text(&primary_state),
+        &[],
+    ));
+    let record = record("s-1", &text(&state), "s-1", &text(&project));
+
+    let message = plan
+        .validate_record(&record)
+        .expect_err("a state symlink with another name is refused");
+    assert!(message.contains(&text(&state)));
+    assert!(message.contains("session id"));
+}
+
+#[test]
+fn a_missing_state_path_still_resolves_lexically() {
+    let dir = TempDir::new().expect("a temp directory");
+    let primary_project = dir.path().join("primary");
+    let primary_state = dir.path().join("primary-state");
+    let project = primary_project.join("s-1");
+    let state = primary_state.join("s-1");
+    make(&primary_project);
+    make(&primary_state);
+
+    let plan = plan_of(&configuration(
+        &text(&primary_project),
+        &text(&primary_state),
+        &[],
+    ));
+    let record = record("s-1", &text(&state), "s-1", &text(&project));
+
+    let (pair, path) = plan
+        .validate_record(&record)
+        .expect("a missing path resolves under the state root");
+    assert_eq!(pair, plan.primary());
+    assert_eq!(path, Some(text(&project)));
+}
+
+#[test]
+fn an_unnamed_project_in_a_different_pair_is_refused() {
+    let dir = TempDir::new().expect("a temp directory");
+    let primary_project = dir.path().join("primary");
+    let primary_state = dir.path().join("primary-state");
+    let extra_project = dir.path().join("extra");
+    let extra_state = dir.path().join("extra-state");
+    let state = primary_state.join("s-1");
+    let project = extra_project.join("s-1");
+    make(&primary_project);
+    make(&primary_state);
+    make(&extra_project);
+    make(&extra_state);
+    make(&state);
+    make(&project);
+
+    let plan = plan_of(&configuration(
+        &text(&primary_project),
+        &text(&primary_state),
+        &[(&text(&extra_project), &text(&extra_state))],
+    ));
+    let record = record("s-1", &text(&state), "s-1", &text(&project));
+
+    let message = plan
+        .validate_record(&record)
+        .expect_err("an unnamed project in another pair is refused");
+    assert!(message.contains(&text(&project)));
+    assert!(message.contains("another pair"));
+}
+
+#[test]
+fn an_unnamed_project_that_resolves_outside_the_roots_is_refused() {
+    let dir = TempDir::new().expect("a temp directory");
+    let primary_project = dir.path().join("primary");
+    let primary_state = dir.path().join("primary-state");
+    let outside = dir.path().join("outside");
+    let target = outside.join("s-1");
+    let state = primary_state.join("s-1");
+    let project = primary_project.join("s-1");
+    make(&primary_project);
+    make(&primary_state);
+    make(&state);
+    make(&target);
+    std::os::unix::fs::symlink(&target, &project).expect("a symlink");
+
+    let plan = plan_of(&configuration(
+        &text(&primary_project),
+        &text(&primary_state),
+        &[],
+    ));
+    let record = record("s-1", &text(&state), "s-1", &text(&project));
+
+    let message = plan
+        .validate_record(&record)
+        .expect_err("an unnamed project symlink out of the roots is refused");
+    assert!(message.contains(&text(&project)));
+}
+
+#[test]
+fn an_unnamed_project_not_exactly_its_own_directory_is_refused() {
+    let dir = TempDir::new().expect("a temp directory");
+    let primary_project = dir.path().join("primary");
+    let primary_state = dir.path().join("primary-state");
+    let state = primary_state.join("s-1");
+    let project = primary_project.join("s-1").join("nested");
+    make(&primary_project);
+    make(&primary_state);
+    make(&state);
+    make(&project);
+
+    let plan = plan_of(&configuration(
+        &text(&primary_project),
+        &text(&primary_state),
+        &[],
+    ));
+    let record = record("s-1", &text(&state), "s-1", &text(&project));
+
+    let message = plan
+        .validate_record(&record)
+        .expect_err("a nested unnamed project is refused");
+    assert!(message.contains(&text(&project)));
+    assert!(message.contains("exactly"));
+}
+
+#[test]
+fn a_state_directory_whose_last_component_is_not_the_session_id_is_refused() {
+    let dir = TempDir::new().expect("a temp directory");
+    let primary_project = dir.path().join("primary");
+    let primary_state = dir.path().join("primary-state");
+    let state = primary_state.join("other");
+    let project = primary_project.join("s-1");
+    make(&primary_project);
+    make(&primary_state);
+    make(&state);
+    make(&project);
+
+    let plan = plan_of(&configuration(
+        &text(&primary_project),
+        &text(&primary_state),
+        &[],
+    ));
+    let record = record("s-1", &text(&state), "s-1", &text(&project));
+
+    let message = plan
+        .validate_record(&record)
+        .expect_err("a state directory named another way is refused");
+    assert!(message.contains(&text(&state)));
+    assert!(message.contains("session id"));
+}
+
+#[test]
+fn a_named_project_under_another_pairs_project_root_is_accepted() {
+    let dir = TempDir::new().expect("a temp directory");
+    let primary_project = dir.path().join("primary");
+    let primary_state = dir.path().join("primary-state");
+    let extra_project = dir.path().join("extra");
+    let extra_state = dir.path().join("extra-state");
+    let state = primary_state.join("s-1");
+    let project = extra_project.join("named");
+    make(&primary_project);
+    make(&primary_state);
+    make(&extra_project);
+    make(&extra_state);
+    make(&state);
+    make(&project);
+
+    let plan = plan_of(&configuration(
+        &text(&primary_project),
+        &text(&primary_state),
+        &[(&text(&extra_project), &text(&extra_state))],
+    ));
+    let record = record("s-1", &text(&state), "named", &text(&project));
+
+    let (pair, path) = plan
+        .validate_record(&record)
+        .expect("a named project under another pair's root is accepted");
+    assert_eq!(pair, plan.primary());
+    assert_eq!(path, None);
+
+    let project_pair = plan
+        .pair_for_project(&text(&project))
+        .expect("the extra project root contains the path");
+    assert_eq!(project_pair.project_root, text(&extra_project));
+    assert!(!project_pair.primary);
 }
