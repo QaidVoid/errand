@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -1531,6 +1532,9 @@ impl Running {
         };
 
         self.start_disk_watch().await;
+        if self.ended {
+            return false;
+        }
         self.start_delegating();
         self.start_recalling();
 
@@ -3179,6 +3183,22 @@ impl Running {
         );
     }
 
+    /// Ends the session when its disk use cannot be measured.
+    async fn end_for_unreadable_disk(&mut self, path: PathBuf) {
+        self.log.warn(
+            "session stopped because its disk use could not be read",
+            &fields([("path", path.display().to_string().into())]),
+        );
+        self.end_because(
+            EndReason::ResourceLimit,
+            &format!(
+                "this session stopped because {} could not be read, and it will not run without a disk bound",
+                path.display()
+            ),
+        )
+        .await;
+    }
+
     /// Records what the project already held, then watches how much the
     /// session adds to it.
     async fn start_disk_watch(&mut self) {
@@ -3189,7 +3209,13 @@ impl Running {
             return;
         }
 
-        self.disk_baseline = self.measure_disk().await;
+        self.disk_baseline = match self.measure_disk().await {
+            Ok(baseline) => baseline,
+            Err(path) => {
+                self.end_for_unreadable_disk(path).await;
+                return;
+            }
+        };
         if self.ended {
             return;
         }
@@ -3206,10 +3232,12 @@ impl Running {
         clippy::unused_async_trait_impl,
         reason = "keeping the signature async keeps every caller's await uniform"
     )]
-    async fn measure_disk(&self) -> u64 {
-        let project = tree_bytes(&self.options.project.path).unwrap_or(0);
-        let state = tree_bytes(&self.options.state_dir).unwrap_or(0);
-        project + state
+    async fn measure_disk(&self) -> Result<u64, PathBuf> {
+        let project = tree_bytes(&self.options.project.path)
+            .ok_or_else(|| PathBuf::from(&self.options.project.path))?;
+        let state = tree_bytes(&self.options.state_dir)
+            .ok_or_else(|| PathBuf::from(&self.options.state_dir))?;
+        Ok(project + state)
     }
 
     /// Ends the session once it has written more than its budget.
@@ -3228,7 +3256,13 @@ impl Running {
         }
 
         let budget = parse_size(&self.options.config.sandbox.disk).unwrap_or(0);
-        let written = self.measure_disk().await.saturating_sub(self.disk_baseline);
+        let written = match self.measure_disk().await {
+            Ok(total) => total.saturating_sub(self.disk_baseline),
+            Err(path) => {
+                self.end_for_unreadable_disk(path).await;
+                return;
+            }
+        };
         if self.ended {
             return;
         }

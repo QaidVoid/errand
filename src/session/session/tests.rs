@@ -1955,6 +1955,99 @@ async fn an_agent_that_dies_unexpectedly_ends_the_session_as_a_crash() {
     .await;
 }
 
+/// A project that cannot be read is not zero bytes, so the session stops
+/// rather than run without a disk bound.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_project_path_ends_the_session() {
+    with_session(SessionTestCase::default(), |harness| {
+        Box::pin(async move {
+            let project = harness.root.path().join("project");
+            std::fs::remove_dir_all(&project).expect("the project is removed");
+            harness.timers.advance(1_000);
+            settle().await;
+
+            assert_eq!(*harness.ended.lock().unwrap(), [EndReason::ResourceLimit]);
+            assert_eq!(harness.thread.closed(), Some(EndReason::ResourceLimit));
+            let (text, level) = harness.thread.notices().pop().expect("a notice");
+            assert_eq!(level, NoticeLevel::Ended);
+            assert!(text.contains(&project.display().to_string()), "{text}");
+            assert!(text.contains("will not run without a disk bound"), "{text}");
+        })
+    })
+    .await;
+}
+
+/// A baseline that cannot be measured ends the session before the agent runs.
+#[tokio::test(start_paused = true)]
+async fn a_failed_baseline_ends_the_session_before_the_agent_runs() {
+    with_session(
+        SessionTestCase {
+            start: false,
+            ..SessionTestCase::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                let project = harness.root.path().join("project");
+                std::fs::remove_dir_all(&project).expect("the project is removed");
+                let started = harness
+                    .session
+                    .start(message_from("do the thing", OWNER, "m1"))
+                    .await;
+                settle().await;
+
+                assert!(!started);
+                assert_eq!(*harness.ended.lock().unwrap(), [EndReason::ResourceLimit]);
+                assert_eq!(harness.thread.closed(), Some(EndReason::ResourceLimit));
+                let (text, level) = harness.thread.notices().pop().expect("a notice");
+                assert_eq!(level, NoticeLevel::Ended);
+                assert!(text.contains(&project.display().to_string()), "{text}");
+                assert!(text.contains("will not run without a disk bound"), "{text}");
+                assert!(
+                    harness.thread.posts().is_empty(),
+                    "nothing is posted after the session ends: {:?}",
+                    harness.thread.posts()
+                );
+            })
+        },
+    )
+    .await;
+}
+
+/// The same holds when the state directory goes instead of the project.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_state_path_ends_the_session() {
+    with_session(SessionTestCase::default(), |harness| {
+        Box::pin(async move {
+            std::fs::remove_dir_all(&harness.state_dir).expect("the state is removed");
+            harness.timers.advance(1_000);
+            settle().await;
+
+            assert_eq!(*harness.ended.lock().unwrap(), [EndReason::ResourceLimit]);
+            assert_eq!(harness.thread.closed(), Some(EndReason::ResourceLimit));
+            let (text, level) = harness.thread.notices().pop().expect("a notice");
+            assert_eq!(level, NoticeLevel::Ended);
+            assert!(text.contains(&harness.state_dir), "{text}");
+            assert!(text.contains("will not run without a disk bound"), "{text}");
+        })
+    })
+    .await;
+}
+
+/// With both roots readable, the watch measures and the session continues.
+#[tokio::test(start_paused = true)]
+async fn a_readable_project_and_state_keep_the_disk_watch_running() {
+    with_session(SessionTestCase::default(), |harness| {
+        Box::pin(async move {
+            harness.timers.advance(1_000);
+            settle().await;
+
+            assert!(harness.ended.lock().unwrap().is_empty());
+            assert!(!harness.session.is_ended().await);
+        })
+    })
+    .await;
+}
+
 /// A prompt can wait in the queue for as long as the queue allows, and the
 /// window can be spent in that time. A slot held by a turn that never ran
 /// shrinks the concurrency cap for good.
