@@ -30,6 +30,7 @@ use crate::session::manager::{
 use crate::session::registry::ThreadRegistry;
 use crate::session::session::{IncomingMessage, RunningBox};
 use crate::session::views::{SessionView, ViewError};
+use crate::storage::Plan;
 use crate::web::login::{Discord, DiscordCall, Logins, Visitor};
 
 const OWNER: &str = "100000000000000001";
@@ -388,9 +389,11 @@ async fn with_server_using(
     );
     let id = Mutex::new(0);
 
+    let storage = Arc::new(Plan::for_host(&settings));
     let live = LiveConfig::new(settings);
     let manager = Arc::new(SessionManager::new(ManagerOptions {
         config: live.clone(),
+        storage,
         sandbox: Arc::new(FakeSandbox) as Arc<dyn SandboxPool>,
         scheduler: Arc::clone(&scheduler),
         threads: Arc::new(FakeThreads {
@@ -1029,8 +1032,10 @@ async fn an_interface_asked_to_bind_publicly_refuses_to_start() {
         300_000,
         750,
     );
+    let storage = Arc::new(Plan::for_host(&settings));
     let manager = Arc::new(SessionManager::new(ManagerOptions {
         config: LiveConfig::new(settings),
+        storage,
         sandbox: Arc::new(FakeSandbox) as Arc<dyn SandboxPool>,
         scheduler: Arc::clone(&scheduler),
         threads: Arc::new(FakeThreads {

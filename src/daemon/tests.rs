@@ -41,6 +41,7 @@ use crate::session::session::IncomingMessage;
 use crate::session::session::RunningBox;
 use crate::session::views::SessionView;
 use crate::session::views::ViewError;
+use crate::storage::Plan;
 
 const OWNER: &str = "100000000000000001";
 
@@ -573,9 +574,11 @@ async fn with_daemon(
     let files = Arc::new(Mutex::new(Vec::new()));
     let lines = Arc::new(Mutex::new(Vec::new()));
 
+    let storage = Arc::new(Plan::for_host(&config));
     let config = LiveConfig::new(config);
     let daemon = Daemon::new(DaemonOptions {
         config: config.clone(),
+        storage,
         sandbox: Arc::clone(&sandbox) as Arc<dyn SandboxPool>,
         threads: Arc::clone(&threads) as Arc<dyn ThreadFactory>,
         describe_images: None,
@@ -2642,7 +2645,8 @@ fn create_sandbox_names_the_configured_backend() {
         "projectRoot": root.path().join("projects").display().to_string(),
         "stateDir": root.path().join("state").display().to_string(),
     }));
-    let sandbox = create_sandbox(&config, silent(), None, BTreeMap::new());
+    let storage = Arc::new(Plan::for_host(&config));
+    let sandbox = create_sandbox(&config, silent(), None, BTreeMap::new(), storage);
     assert!(matches!(sandbox, Backend::Bailey(_)));
 
     let config = config_with(&json!({
@@ -2650,7 +2654,8 @@ fn create_sandbox_names_the_configured_backend() {
         "stateDir": root.path().join("state").display().to_string(),
         "sandbox": { "backend": "podman" },
     }));
-    let sandbox = create_sandbox(&config, silent(), None, BTreeMap::new());
+    let storage = Arc::new(Plan::for_host(&config));
+    let sandbox = create_sandbox(&config, silent(), None, BTreeMap::new(), storage);
     assert!(matches!(sandbox, Backend::Podman(_)));
 }
 

@@ -42,6 +42,7 @@ use crate::session::session::{
 };
 use crate::session::transcript::{TRANSCRIPT_FILENAME, Transcript};
 use crate::session::views::{Attached, DEFAULT_TRANSCRIPT_LIMIT, Held, SessionView, ViewFanOut};
+use crate::storage::Plan;
 
 /// How a request to start a session turned out.
 pub enum StartOutcome {
@@ -163,6 +164,8 @@ pub struct ManagerOptions {
     /// The configuration every session is started from, and which a change to
     /// the file may replace while the daemon runs.
     pub config: LiveConfig,
+    /// The storage plan built from the startup configuration.
+    pub storage: Arc<Plan>,
     /// The backend sessions are confined by.
     pub sandbox: Arc<dyn SandboxPool>,
     /// Admits turns up to the configured cap.
@@ -472,7 +475,7 @@ impl SessionManager {
     /// slot.
     pub async fn start(&self, message: IncomingMessage) -> StartOutcome {
         let token = self.next_id();
-        let project_root = self.options.config.get().project_root;
+        let project_root = self.options.storage.primary().project_root.clone();
 
         let project = own_project(&message.content, &project_root, &token);
         self.launch(token, project, message, ThreadKind::Created)
@@ -500,7 +503,7 @@ impl SessionManager {
 
         let project = own_project(
             &request.prompt,
-            &self.options.config.get().project_root,
+            &self.options.storage.primary().project_root,
             &token,
         );
         self.launch(token, project, message, ThreadKind::Opened)
@@ -732,8 +735,7 @@ impl SessionManager {
             return self.refused(self.options.scheduler.session_refused_reason());
         }
 
-        let config = self.options.config.get();
-        let state_dir = std::path::Path::new(&config.state_dir)
+        let state_dir = std::path::Path::new(&self.options.storage.primary().state_dir)
             .join(&id)
             .display()
             .to_string();
@@ -744,7 +746,7 @@ impl SessionManager {
         let thread = match std::fs::create_dir_all(&home)
             .map_err(|error| error.to_string())
             .and_then(|()| {
-                ensure_project_directory(&project, &config.project_root)
+                ensure_project_directory(&project, &self.options.storage.primary().project_root)
                     .map_err(|error| error.to_string())
             }) {
             Err(error) => Err(error),

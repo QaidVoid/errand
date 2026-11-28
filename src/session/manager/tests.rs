@@ -34,6 +34,7 @@ use crate::session::session::Unavailable;
 use crate::session::session::{IncomingMessage, RunningBox, SessionHandle};
 use crate::session::transcript::TRANSCRIPT_FILENAME;
 use crate::session::views::{SessionView, ViewError};
+use crate::storage::Plan;
 
 const OWNER: &str = "100000000000000001";
 
@@ -565,8 +566,10 @@ async fn with_models(
         settings.agent.aliases.clone(),
     );
 
+    let storage = Arc::new(Plan::for_host(&settings));
     let manager = SessionManager::new(ManagerOptions {
         config: LiveConfig::new(settings),
+        storage,
         sandbox: Arc::clone(&sandbox) as Arc<dyn SandboxPool>,
         scheduler: Arc::clone(&scheduler),
         threads: Arc::clone(&threads) as Arc<dyn ThreadFactory>,

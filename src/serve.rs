@@ -94,6 +94,7 @@ use crate::session::session::IncomingMessage;
 use crate::session::session::SpeakText;
 use crate::session::session::Unavailable;
 use crate::session::views::SessionView;
+use crate::storage::Plan;
 use crate::web::login::{DiscordApi, Logins};
 use crate::web::server::WEB_ACTOR;
 use crate::web::server::WebServer;
@@ -1049,7 +1050,14 @@ async fn run(
     // a login round trip.
     let store = agent_directory(&host_environment());
     let built_in = built_in_models(&config.agent, store.as_deref());
-    let sandbox = Arc::new(create_sandbox(config, log.clone(), broker, built_in));
+    let storage = Arc::new(Plan::for_host(config));
+    let sandbox = Arc::new(create_sandbox(
+        config,
+        log.clone(),
+        broker,
+        built_in,
+        Arc::clone(&storage),
+    ));
     let launch_settings = sandbox.settings();
     let report = match probe_sandbox(sandbox.as_ref(), config, log).await {
         Ok(report) => report,
@@ -1446,6 +1454,7 @@ async fn run(
 
     let daemon = Arc::new(Daemon::new(DaemonOptions {
         config: live.clone(),
+        storage,
         sandbox,
         threads: Arc::clone(&threads),
         log: log.clone(),

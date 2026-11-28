@@ -88,10 +88,6 @@ pub struct Plan {
 impl Plan {
     /// Builds the plan from the resolved configuration, without touching the
     /// filesystem.
-    #[allow(
-        dead_code,
-        reason = "built by the startup and CLI wiring that follows this module"
-    )]
     pub fn new(config: &Config, probe: Arc<dyn RootProbe>) -> Self {
         let primary = Pair {
             project_root: config.project_root.clone(),
@@ -118,10 +114,6 @@ impl Plan {
     }
 
     /// Builds the plan from the resolved configuration with the host probe.
-    #[allow(
-        dead_code,
-        reason = "built by the startup and CLI wiring that follows this module"
-    )]
     pub fn for_host(config: &Config) -> Self {
         Self::new(config, Arc::new(SystemProbe))
     }

@@ -56,6 +56,7 @@ use crate::session::manager::{
 use crate::session::model::{configured_model, split_level};
 use crate::session::registry::ThreadRegistry;
 use crate::session::session::{DescribeImages, DrawImage, FetchLinked, IncomingMessage, SpeakText};
+use crate::storage::Plan;
 
 /// Draining the daemon for maintenance, and restarting it.
 pub mod maintenance;
@@ -97,12 +98,15 @@ pub enum StartError {
 /// under `egress.mode = proxy`: a session gets a listener and nonces of its
 /// own at launch, under either backend. `built_in` is the host store's definitions of each
 /// defined provider's models, which either backend writes under an entry
-/// naming one.
+/// naming one. `storage` is the plan whose primary pair names the roots the
+/// backend is built with.
+#[expect(clippy::needless_pass_by_value)]
 pub fn create_sandbox(
     config: &Config,
     log: Logger,
     broker: Option<BrokerTemplate>,
     built_in: BTreeMap<String, Vec<serde_json::Value>>,
+    storage: Arc<Plan>,
 ) -> Backend {
     match config.sandbox.backend {
         SandboxBackend::Podman => Backend::Podman(Arc::new(PodmanSandbox::new(
@@ -115,7 +119,7 @@ pub fn create_sandbox(
         SandboxBackend::Bailey => Backend::Bailey(Arc::new(BaileySandbox::new(
             config.sandbox.clone(),
             log,
-            config.state_dir.clone(),
+            storage.primary().state_dir.clone(),
             run_bailey_arc(),
             BaileyOptions {
                 broker,
@@ -126,8 +130,8 @@ pub fn create_sandbox(
         SandboxBackend::Incus => Backend::Incus(Arc::new(IncusSandbox::new(
             config.sandbox.clone(),
             log,
-            config.project_root.clone(),
-            config.state_dir.clone(),
+            storage.primary().project_root.clone(),
+            storage.primary().state_dir.clone(),
             crate::sandbox::incus::HostFacts::read(),
             run_incus_arc(),
             built_in,
@@ -335,6 +339,8 @@ pub struct DaemonOptions {
     /// The configuration every session is started from, and which a change to
     /// the file may replace while the daemon runs.
     pub config: LiveConfig,
+    /// The storage plan built from the startup configuration.
+    pub storage: Arc<Plan>,
     /// The backend sessions are confined by.
     pub sandbox: Arc<dyn SandboxPool>,
     /// What makes a thread for a new session.
@@ -443,6 +449,7 @@ impl Daemon {
         )));
         let sessions = SessionManager::new(ManagerOptions {
             config: options.config.clone(),
+            storage: Arc::clone(&options.storage),
             sandbox: Arc::clone(&options.sandbox),
             scheduler: Arc::clone(&scheduler),
             threads: Arc::clone(&options.threads),
