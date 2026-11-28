@@ -1038,6 +1038,34 @@ impl SessionManager {
             ));
         }
 
+        let (pair, resolved_project) = match self.options.storage.validate_record(&record) {
+            Ok(validated) => validated,
+            Err(reason) => {
+                return self.refused(format!("cannot resume {}: {reason}", record.session_id));
+            }
+        };
+
+        if self.options.storage.has_storage() {
+            if let Err(reason) = self.options.storage.pair_available(pair) {
+                return self.refused(format!(
+                    "cannot resume {}: its state directory {} is on the unavailable root {}: \
+                     {reason}",
+                    record.session_id, record.state_dir, pair.state_dir
+                ));
+            }
+            if record.project_name != record.session_id
+                && let Some(project_pair) =
+                    self.options.storage.pair_for_project(&record.project_path)
+                && project_pair != pair
+                && let Err(reason) = self.options.storage.pair_available(project_pair)
+            {
+                return self.refused(format!(
+                    "cannot resume {}: its project {} is on the unavailable root {}: {reason}",
+                    record.session_id, record.project_path, project_pair.project_root
+                ));
+            }
+        }
+
         if self.options.scheduler.reserve_session().is_none() {
             return self.refused(self.options.scheduler.session_refused_reason());
         }
@@ -1128,7 +1156,7 @@ impl SessionManager {
             id: record.session_id.clone(),
             project: ProjectSelection {
                 name: record.project_name.clone(),
-                path: record.project_path.clone(),
+                path: resolved_project.unwrap_or_else(|| record.project_path.clone()),
                 prompt: message.content.clone(),
             },
             chosen,

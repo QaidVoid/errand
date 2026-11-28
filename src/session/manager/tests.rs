@@ -1431,6 +1431,500 @@ async fn a_thread_that_already_has_a_session_is_not_resumed_on_top_of_it() {
     .await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_unavailable_extra_root_refuses_a_resume() {
+    with_plan(
+        |root| {
+            json!({
+                "sandbox": { "disk": "0" },
+                "storage": {
+                    "roots": [{
+                        "projectRoot": root.join("extra/projects").display().to_string(),
+                        "stateDir": root.join("extra/state").display().to_string(),
+                        "draining": false,
+                    }],
+                },
+            })
+        },
+        |root| {
+            vec![
+                ("/".to_owned(), stat(1, 0)),
+                (
+                    root.join("projects").display().to_string(),
+                    stat(10, PAIR_RESERVE_BYTES + 10),
+                ),
+                (
+                    root.join("state").display().to_string(),
+                    stat(10, SHARED_STATE_RESERVE_BYTES + 10),
+                ),
+            ]
+        },
+        |harness| {
+            Box::pin(async move {
+                harness.manager.start(message("go", "m1")).await;
+                harness
+                    .manager
+                    .end_thread("thread-1", EndReason::Idle)
+                    .await;
+                settle().await;
+
+                let extra = harness.root.path().join("extra");
+                let state = extra.join("state").join("s1");
+                let project = extra.join("projects").join("s1");
+                let mut record = harness
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .get("thread-1")
+                    .cloned()
+                    .expect("the session was recorded");
+                record.state_dir = state.display().to_string();
+                record.project_path = project.display().to_string();
+                harness.registry.lock().unwrap().remember(record.clone());
+
+                let outcome = harness
+                    .manager
+                    .resume("thread-1", message("carry on", "m2"))
+                    .await;
+
+                assert!(!outcome.is_started());
+                let reason = refused_reason(&outcome);
+                assert!(reason.contains("cannot resume s1"));
+                assert!(reason.contains(&state.display().to_string()));
+                assert!(reason.contains(&extra.join("state").display().to_string()));
+                assert_eq!(harness.sandbox.launched.lock().unwrap().len(), 1);
+                assert!(harness.manager.for_thread("thread-1").is_none());
+                assert!(harness.root.path().join("state").join("s1").exists());
+                assert!(!state.exists());
+                assert!(!project.exists());
+                assert_eq!(
+                    harness.registry.lock().unwrap().get("thread-1").cloned(),
+                    Some(record)
+                );
+                assert_eq!(harness.scheduler.sessions(), 0);
+
+                let again = harness
+                    .manager
+                    .resume("thread-1", message("carry on", "m3"))
+                    .await;
+                assert!(!again.is_started());
+                let again_reason = refused_reason(&again);
+                assert_eq!(again_reason, reason);
+                assert!(!again_reason.contains("being reopened"));
+                assert_eq!(harness.scheduler.sessions(), 0);
+            })
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_state_directory_outside_every_root_refuses_a_resume() {
+    with_plan(
+        |root| {
+            json!({
+                "sandbox": { "disk": "0" },
+                "storage": {
+                    "roots": [{
+                        "projectRoot": root.join("extra/projects").display().to_string(),
+                        "stateDir": root.join("extra/state").display().to_string(),
+                        "draining": false,
+                    }],
+                },
+            })
+        },
+        |root| {
+            vec![
+                ("/".to_owned(), stat(1, 0)),
+                (
+                    root.join("projects").display().to_string(),
+                    stat(10, PAIR_RESERVE_BYTES + 1000),
+                ),
+                (
+                    root.join("state").display().to_string(),
+                    stat(10, SHARED_STATE_RESERVE_BYTES + 1000),
+                ),
+                (
+                    root.join("extra/projects").display().to_string(),
+                    stat(2, PAIR_RESERVE_BYTES + 10),
+                ),
+                (
+                    root.join("extra/state").display().to_string(),
+                    stat(2, PAIR_RESERVE_BYTES + 10),
+                ),
+            ]
+        },
+        |harness| {
+            Box::pin(async move {
+                let first = harness.manager.start(message("go", "m1")).await;
+                assert!(first.is_started(), "{}", refused_reason(&first));
+                harness
+                    .manager
+                    .end_thread("thread-1", EndReason::Idle)
+                    .await;
+                settle().await;
+
+                let outside = harness.root.path().join("outside");
+                let state = outside.join("s1");
+                let project = outside.join("projects").join("s1");
+                let mut record = harness
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .get("thread-1")
+                    .cloned()
+                    .expect("the session was recorded");
+                record.state_dir = state.display().to_string();
+                record.project_path = project.display().to_string();
+                harness.registry.lock().unwrap().remember(record);
+
+                let outcome = harness
+                    .manager
+                    .resume("thread-1", message("carry on", "m2"))
+                    .await;
+
+                assert!(!outcome.is_started());
+                let reason = refused_reason(&outcome);
+                assert!(reason.contains("cannot resume s1"));
+                assert!(reason.contains("not under any configured state root"));
+                assert!(!state.exists());
+                assert!(!project.exists());
+                assert_eq!(harness.sandbox.launched.lock().unwrap().len(), 1);
+                assert!(harness.root.path().join("state").join("s1").exists());
+                assert_eq!(harness.scheduler.sessions(), 0);
+            })
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_named_project_inside_a_state_root_refuses_a_resume() {
+    with_plan(
+        |root| {
+            json!({
+                "sandbox": { "disk": "0" },
+                "storage": {
+                    "roots": [{
+                        "projectRoot": root.join("extra/projects").display().to_string(),
+                        "stateDir": root.join("extra/state").display().to_string(),
+                        "draining": false,
+                    }],
+                },
+            })
+        },
+        |root| {
+            vec![
+                ("/".to_owned(), stat(1, 0)),
+                (
+                    root.join("projects").display().to_string(),
+                    stat(10, PAIR_RESERVE_BYTES + 1000),
+                ),
+                (
+                    root.join("state").display().to_string(),
+                    stat(10, SHARED_STATE_RESERVE_BYTES + 1000),
+                ),
+                (
+                    root.join("extra/projects").display().to_string(),
+                    stat(2, PAIR_RESERVE_BYTES + 10),
+                ),
+                (
+                    root.join("extra/state").display().to_string(),
+                    stat(2, PAIR_RESERVE_BYTES + 10),
+                ),
+            ]
+        },
+        |harness| {
+            Box::pin(async move {
+                harness.manager.start(message("go", "m1")).await;
+                harness
+                    .manager
+                    .end_thread("thread-1", EndReason::Idle)
+                    .await;
+                settle().await;
+
+                let state = harness.root.path().join("state").join("s1");
+                let mut record = harness
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .get("thread-1")
+                    .cloned()
+                    .expect("the session was recorded");
+                record.project_name = "named".to_owned();
+                record.project_path = state.display().to_string();
+                harness.registry.lock().unwrap().remember(record.clone());
+
+                let outcome = harness
+                    .manager
+                    .resume("thread-1", message("carry on", "m2"))
+                    .await;
+
+                assert!(!outcome.is_started());
+                let reason = refused_reason(&outcome);
+                assert!(reason.contains("cannot resume s1"));
+                assert!(reason.contains("inside a state root"));
+                assert_eq!(harness.sandbox.launched.lock().unwrap().len(), 1);
+                assert!(state.exists());
+                assert!(harness.root.path().join("projects").join("s1").is_dir());
+                assert_eq!(
+                    harness.registry.lock().unwrap().get("thread-1").cloned(),
+                    Some(record)
+                );
+                assert_eq!(harness.scheduler.sessions(), 0);
+            })
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_named_project_under_an_unavailable_root_refuses_a_resume() {
+    with_plan(
+        |root| {
+            json!({
+                "sandbox": { "disk": "0" },
+                "storage": {
+                    "roots": [{
+                        "projectRoot": root.join("extra/projects").display().to_string(),
+                        "stateDir": root.join("extra/state").display().to_string(),
+                        "draining": false,
+                    }],
+                },
+            })
+        },
+        |root| {
+            vec![
+                ("/".to_owned(), stat(1, 0)),
+                (
+                    root.join("projects").display().to_string(),
+                    stat(10, PAIR_RESERVE_BYTES + 10),
+                ),
+                (
+                    root.join("state").display().to_string(),
+                    stat(10, SHARED_STATE_RESERVE_BYTES + 10),
+                ),
+            ]
+        },
+        |harness| {
+            Box::pin(async move {
+                harness.manager.start(message("go", "m1")).await;
+                harness
+                    .manager
+                    .end_thread("thread-1", EndReason::Idle)
+                    .await;
+                settle().await;
+
+                let extra = harness.root.path().join("extra");
+                let named = extra.join("projects").join("named");
+                let mut record = harness
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .get("thread-1")
+                    .cloned()
+                    .expect("the session was recorded");
+                record.project_name = "named".to_owned();
+                record.project_path = named.display().to_string();
+                harness.registry.lock().unwrap().remember(record);
+
+                let outcome = harness
+                    .manager
+                    .resume("thread-1", message("carry on", "m2"))
+                    .await;
+
+                assert!(!outcome.is_started());
+                let reason = refused_reason(&outcome);
+                assert!(reason.contains("cannot resume s1"));
+                assert!(reason.contains(&named.display().to_string()));
+                assert!(reason.contains(&extra.join("projects").display().to_string()));
+                assert!(!named.exists());
+                assert_eq!(harness.sandbox.launched.lock().unwrap().len(), 1);
+                assert!(harness.root.path().join("state").join("s1").exists());
+                assert_eq!(harness.scheduler.sessions(), 0);
+            })
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resume_from_an_extra_pair_keeps_everything_there() {
+    with_plan(
+        |root| {
+            json!({
+                "sandbox": { "disk": "0" },
+                "storage": {
+                    "roots": [{
+                        "projectRoot": root.join("extra/projects").display().to_string(),
+                        "stateDir": root.join("extra/state").display().to_string(),
+                        "draining": false,
+                    }],
+                },
+            })
+        },
+        |root| {
+            vec![
+                ("/".to_owned(), stat(1, 0)),
+                (
+                    root.join("projects").display().to_string(),
+                    stat(10, PAIR_RESERVE_BYTES + 10),
+                ),
+                (
+                    root.join("state").display().to_string(),
+                    stat(10, SHARED_STATE_RESERVE_BYTES + 10),
+                ),
+                (
+                    root.join("extra/projects").display().to_string(),
+                    stat(2, PAIR_RESERVE_BYTES + 1000),
+                ),
+                (
+                    root.join("extra/state").display().to_string(),
+                    stat(2, PAIR_RESERVE_BYTES + 1000),
+                ),
+            ]
+        },
+        |harness| {
+            Box::pin(async move {
+                let started = harness.manager.start(message("go", "m1")).await;
+                assert!(started.is_started());
+                harness.sandbox.settle_latest();
+                settle().await;
+
+                let extra = harness.root.path().join("extra");
+                let record = harness
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .get("thread-1")
+                    .cloned()
+                    .expect("the session was recorded");
+                assert_eq!(
+                    record.state_dir,
+                    extra.join("state").join("s1").display().to_string()
+                );
+                assert_eq!(
+                    record.project_path,
+                    extra.join("projects").join("s1").display().to_string()
+                );
+
+                harness
+                    .manager
+                    .end_thread("thread-1", EndReason::Idle)
+                    .await;
+                settle().await;
+
+                let outcome = harness
+                    .manager
+                    .resume("thread-1", message("carry on", "m2"))
+                    .await;
+
+                assert!(outcome.is_started());
+                let launched = harness.sandbox.launched.lock().unwrap();
+                assert_eq!(launched.len(), 2);
+                assert!(launched[1].resume);
+                assert_eq!(
+                    launched[1].state_dir,
+                    extra.join("state").join("s1").display().to_string()
+                );
+                assert_eq!(
+                    launched[1].project_path,
+                    extra.join("projects").join("s1").display().to_string()
+                );
+                assert!(!harness.root.path().join("state").join("s1").exists());
+                assert!(!harness.root.path().join("projects").join("s1").exists());
+            })
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resume_uses_the_resolved_project_path() {
+    with_plan(
+        |root| {
+            json!({
+                "sandbox": { "disk": "0" },
+                "storage": {
+                    "roots": [{
+                        "projectRoot": root.join("extra/projects").display().to_string(),
+                        "stateDir": root.join("extra/state").display().to_string(),
+                        "draining": false,
+                    }],
+                },
+            })
+        },
+        |root| {
+            vec![
+                ("/".to_owned(), stat(1, 0)),
+                (
+                    root.join("projects").display().to_string(),
+                    stat(10, PAIR_RESERVE_BYTES + 10),
+                ),
+                (
+                    root.join("state").display().to_string(),
+                    stat(10, SHARED_STATE_RESERVE_BYTES + 10),
+                ),
+                (
+                    root.join("extra/projects").display().to_string(),
+                    stat(2, PAIR_RESERVE_BYTES + 1000),
+                ),
+                (
+                    root.join("extra/state").display().to_string(),
+                    stat(2, PAIR_RESERVE_BYTES + 1000),
+                ),
+            ]
+        },
+        |harness| {
+            Box::pin(async move {
+                let started = harness.manager.start(message("go", "m1")).await;
+                assert!(started.is_started());
+                harness.sandbox.settle_latest();
+                settle().await;
+
+                harness
+                    .manager
+                    .end_thread("thread-1", EndReason::Idle)
+                    .await;
+                settle().await;
+
+                let extra = harness.root.path().join("extra");
+                std::os::unix::fs::symlink(extra.join("projects"), extra.join("link"))
+                    .expect("a symlink");
+
+                let mut record = harness
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .get("thread-1")
+                    .cloned()
+                    .expect("the session was recorded");
+                record.project_path = extra.join("link").join("s1").display().to_string();
+                harness.registry.lock().unwrap().remember(record);
+
+                let outcome = harness
+                    .manager
+                    .resume("thread-1", message("carry on", "m2"))
+                    .await;
+
+                assert!(outcome.is_started());
+                let launched = harness.sandbox.launched.lock().unwrap();
+                assert_eq!(launched.len(), 2);
+                assert!(launched[1].resume);
+                assert_eq!(
+                    launched[1].project_path,
+                    extra.join("projects").join("s1").display().to_string()
+                );
+                assert_eq!(
+                    launched[1].state_dir,
+                    extra.join("state").join("s1").display().to_string()
+                );
+            })
+        },
+    )
+    .await;
+}
+
 /// Somebody invited before a restart must not be silently withdrawn.
 #[tokio::test(start_paused = true)]
 async fn who_was_invited_survives_the_session_ending_and_coming_back() {

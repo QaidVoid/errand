@@ -157,10 +157,6 @@ impl Plan {
     /// Returns a message naming the root and the reason when a root cannot be
     /// probed, is not a directory, or, for an extra pair, is on the root
     /// filesystem or on a different device from the other root.
-    #[allow(
-        dead_code,
-        reason = "called by resume, collection, and cleanup once they use the plan"
-    )]
     pub fn pair_available(&self, pair: &Pair) -> Result<RootStat, String> {
         let project = self.probe_root(&pair.project_root)?;
         let state = self.probe_root(&pair.state_dir)?;
@@ -423,10 +419,6 @@ impl Plan {
     /// not exactly the session's own directory in the state pair; when a
     /// named project is inside a state root; or when a named project outside
     /// every project root does not exist or is not a directory.
-    #[allow(
-        dead_code,
-        reason = "called by resume, collection, and removal once they use the plan"
-    )]
     pub fn validate_record(
         &self,
         record: &ThreadRecord,
