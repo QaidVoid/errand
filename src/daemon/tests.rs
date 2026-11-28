@@ -3079,6 +3079,9 @@ async fn a_session_the_daemon_may_not_delete_is_emptied_as_the_guest_and_collect
                 std::fs::create_dir_all(locked.join(".X11-unix")).unwrap();
                 std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
                 harness.sandbox.guest_owned.lock().unwrap().push(locked);
+                let broker = std::path::PathBuf::from(format!("{}.broker", state.display()));
+                std::fs::create_dir_all(&broker).unwrap();
+                std::fs::write(broker.join("socket"), "x").unwrap();
 
                 let collection = harness.daemon.collect_cold().await;
 
@@ -3092,6 +3095,10 @@ async fn a_session_the_daemon_may_not_delete_is_emptied_as_the_guest_and_collect
                 let asked = harness.sandbox.removed_as_guest.lock().unwrap().clone();
                 assert_eq!(asked.len(), 1);
                 assert!(asked[0].contains(&state));
+                assert!(
+                    !asked[0].contains(&broker),
+                    "the broker belongs to the daemon, not the guest"
+                );
             })
         },
     )

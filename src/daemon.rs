@@ -1767,7 +1767,7 @@ impl SweepParts {
                     session_id: cold.session_id.clone(),
                     bytes,
                     paths: cold
-                        .paths()
+                        .paths_for_guest()
                         .into_iter()
                         .map(std::path::Path::to_path_buf)
                         .collect(),

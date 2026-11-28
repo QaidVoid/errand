@@ -7,7 +7,7 @@
 //! is never collected, a live session never, and nothing is deleted through a
 //! link or outside a root it belongs under. Every path a record names comes
 //! from the index and is checked against the plan before anything is removed;
-//! unindexed state is found under a state root.
+//! unindexed state is found under each available state root.
 
 use std::path::{Path, PathBuf};
 
@@ -46,14 +46,26 @@ pub struct Cold {
     pub project_path: Option<PathBuf>,
     /// The transcript record that sits beside the state directory.
     pub record_dir: PathBuf,
+    /// The broker socket directory the daemon owns beside the state.
+    pub broker_dir: PathBuf,
     /// How much the existing paths hold.
     pub bytes: u64,
 }
 
 impl Cold {
-    /// The state, record, and project paths that exist, which is what
-    /// collection deletes.
+    /// The state, record, broker, and project paths that exist, which is
+    /// what collection deletes.
     pub fn paths(&self) -> Vec<&Path> {
+        let mut paths = self.paths_for_guest();
+        paths.push(self.broker_dir.as_path());
+        paths.retain(|path| std::fs::symlink_metadata(path).is_ok());
+        paths
+    }
+
+    /// The state, record, and project paths that exist, which is what a
+    /// cleanup guest empties. The broker directory is the daemon's, not one
+    /// a guest needs to empty, so it is left out.
+    pub fn paths_for_guest(&self) -> Vec<&Path> {
         let mut paths = vec![self.state_dir.as_path(), self.record_dir.as_path()];
         if let Some(project) = &self.project_path {
             paths.push(project.as_path());
@@ -137,20 +149,20 @@ pub fn cold_sessions(sweep: &Sweep, records: &[ThreadRecord], unindexed: bool) -
     if !unindexed {
         return found;
     }
-    let primary = sweep.plan.primary();
-    for session_id in unindexed_state(&primary.state_dir, records) {
+    for entry in unindexed_state(sweep.plan, records) {
+        let session_id = entry.session_id;
         if (sweep.is_live)(&session_id) {
             continue;
         }
-        let state = Path::new(&primary.state_dir).join(&session_id);
-        let active = modified_ms(&state).max(last_written(&state));
+        let state = &entry.state_dir;
+        let active = modified_ms(state).max(last_written(state));
         if active < cutoff {
-            let project = Path::new(&primary.project_root).join(&session_id);
+            let project = entry.project_root.join(&session_id);
             let project =
                 (is_bare_token(&session_id) && !uses_project(records, &project)).then_some(project);
             found
                 .cold
-                .extend(what_is_held(&state, &session_id, project.as_deref(), None));
+                .extend(what_is_held(state, &session_id, project.as_deref(), None));
         }
     }
     found
@@ -283,12 +295,14 @@ fn what_is_held(
     if !plausible_id(session_id) {
         return None;
     }
+    let broker = crate::sandbox::incus::broker_dir(&state_dir.display().to_string());
     let cold = Cold {
         session_id: session_id.to_owned(),
         thread_id,
         state_dir: state_dir.to_path_buf(),
         project_path: project.map(Path::to_path_buf),
         record_dir: state_dir.with_file_name(format!("{session_id}.record")),
+        broker_dir: PathBuf::from(broker),
         bytes: 0,
     };
     let paths = cold.paths();
@@ -302,23 +316,48 @@ fn what_is_held(
     Some(Cold { bytes, ..cold })
 }
 
-/// State directories the index does not name, by session id.
-fn unindexed_state(state_root: &str, records: &[ThreadRecord]) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(state_root) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
-        .filter(|name| {
-            !NOT_SESSIONS.contains(&name.as_str())
-                && !name.ends_with(".record")
-                && !name.ends_with(".broker")
-                && plausible_id(name)
-                && !records.iter().any(|record| record.session_id == *name)
-        })
-        .collect()
+/// A state directory the index does not name, and the pair it sits under.
+struct Unindexed {
+    /// The session id the directory name gives.
+    session_id: String,
+    /// The state directory itself.
+    state_dir: PathBuf,
+    /// The project root of the pair the state directory sits under.
+    project_root: PathBuf,
+}
+
+/// State directories the index does not name, under each available state
+/// root.
+fn unindexed_state(plan: &Plan, records: &[ThreadRecord]) -> Vec<Unindexed> {
+    let mut found = Vec::new();
+    for pair in plan.pairs() {
+        if plan.has_storage() && plan.pair_available(pair).is_err() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&pair.state_dir) else {
+            continue;
+        };
+        let state_root = Path::new(&pair.state_dir);
+        let names = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            .filter(|name| {
+                !NOT_SESSIONS.contains(&name.as_str())
+                    && !name.ends_with(".record")
+                    && !name.ends_with(".broker")
+                    && plausible_id(name)
+                    && !records.iter().any(|record| record.session_id == *name)
+            });
+        for name in names {
+            found.push(Unindexed {
+                session_id: name.clone(),
+                state_dir: state_root.join(&name),
+                project_root: PathBuf::from(&pair.project_root),
+            });
+        }
+    }
+    found
 }
 
 /// Whether a name could be a session's id: one path segment of letters,

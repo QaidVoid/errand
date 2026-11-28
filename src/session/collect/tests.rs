@@ -244,6 +244,29 @@ fn a_broker_directory_is_not_a_session() {
     assert!(Path::new(&roots.state).join("probe").exists());
 }
 
+/// A session's broker directory is removed with the rest of it.
+#[test]
+fn a_broker_directory_is_removed_with_its_session() {
+    let roots = roots();
+    session(&roots, "abc123", "abc123");
+    let broker = Path::new(&roots.state).join("abc123.broker");
+    std::fs::create_dir_all(&broker).unwrap();
+    std::fs::write(broker.join("socket"), "x").unwrap();
+    let live = |_: &str| false;
+    let plan = plan_for(&roots);
+    let sweep = sweep(&plan, &live);
+
+    let cold = cold_sessions(&sweep, &[record(&roots, "abc123", "abc123", 0)], false).cold;
+
+    assert_eq!(ids(&cold), ["abc123"]);
+    assert_eq!(cold[0].broker_dir, broker);
+    assert_eq!(cold[0].paths().len(), 4);
+    assert_eq!(cold[0].paths_for_guest().len(), 3);
+    assert_eq!(cold[0].bytes, 31);
+    collect(&sweep, &cold[0]).expect("collected");
+    assert!(!broker.exists());
+}
+
 /// Unindexed, a project goes with its state only when the id is a bare token,
 /// as an unnamed session's is, and no entry works in that directory.
 #[test]
@@ -425,6 +448,91 @@ fn an_unnamed_project_on_an_extra_pair_goes() {
     assert!(!Path::new(&extra.projects).join("abc123").exists());
 }
 
+/// Unindexed state is found under every available state root.
+#[test]
+fn unindexed_state_is_found_on_two_roots() {
+    let primary = roots();
+    let extra = roots();
+    session(&primary, "aaa111", "aaa111");
+    session(&extra, "bbb222", "bbb222");
+    let live = |_: &str| false;
+    let plan = plan_with(&primary, Some((&extra, true)));
+    let mut judged = sweep(&plan, &live);
+    judged.now_ms = crate::log::now_ms() + 40 * DAY;
+
+    let mut cold = cold_sessions(&judged, &[], true).cold;
+    cold.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+
+    assert_eq!(ids(&cold), ["aaa111", "bbb222"]);
+    assert_eq!(cold[0].state_dir, Path::new(&primary.state).join("aaa111"));
+    assert_eq!(cold[1].state_dir, Path::new(&extra.state).join("bbb222"));
+    for session in &cold {
+        collect(&judged, session).expect("collected");
+    }
+    assert!(!Path::new(&primary.state).join("aaa111").exists());
+    assert!(!Path::new(&extra.state).join("bbb222").exists());
+}
+
+/// An unavailable state root is not read by the unindexed scan, so what it
+/// holds is left alone.
+#[test]
+fn an_unavailable_root_is_skipped_by_the_unindexed_scan() {
+    let primary = roots();
+    let extra = roots();
+    session(&primary, "aaa111", "aaa111");
+    session(&extra, "bbb222", "bbb222");
+    let live = |_: &str| false;
+    let plan = plan_with(&primary, Some((&extra, false)));
+    let mut judged = sweep(&plan, &live);
+    judged.now_ms = crate::log::now_ms() + 40 * DAY;
+
+    let cold = cold_sessions(&judged, &[], true).cold;
+
+    assert_eq!(ids(&cold), ["aaa111"]);
+    assert!(Path::new(&extra.state).join("bbb222").exists());
+}
+
+/// Without a storage section there is no pair to probe, so the unindexed
+/// scan reads the primary state root directly.
+#[test]
+fn a_single_root_plan_scans_unindexed_state_without_a_probe() {
+    let roots = roots();
+    session(&roots, "abc123", "abc123");
+    let live = |_: &str| false;
+    let plan = single_root_plan(&roots);
+    let mut judged = sweep(&plan, &live);
+    judged.now_ms = crate::log::now_ms() + 40 * DAY;
+
+    let cold = cold_sessions(&judged, &[], true).cold;
+
+    assert_eq!(ids(&cold), ["abc123"]);
+}
+
+/// A bare-token project on an extra pair is looked for under that pair's
+/// project root, not the primary one.
+#[test]
+fn a_bare_token_project_on_an_extra_pair_comes_only_from_that_pair() {
+    let primary = roots();
+    let extra = roots();
+    std::fs::create_dir_all(Path::new(&primary.projects).join("abc123")).unwrap();
+    session(&extra, "abc123", "abc123");
+    let live = |_: &str| false;
+    let plan = plan_with(&primary, Some((&extra, true)));
+    let mut judged = sweep(&plan, &live);
+    judged.now_ms = crate::log::now_ms() + 40 * DAY;
+
+    let cold = cold_sessions(&judged, &[], true).cold;
+
+    assert_eq!(ids(&cold), ["abc123"]);
+    assert_eq!(
+        cold[0].project_path.as_deref(),
+        Some(Path::new(&extra.projects).join("abc123").as_path())
+    );
+    collect(&judged, &cold[0]).expect("collected");
+    assert!(Path::new(&primary.projects).join("abc123").exists());
+    assert!(!Path::new(&extra.projects).join("abc123").exists());
+}
+
 /// A named project is the operator's and stays, whatever the session did.
 #[test]
 fn a_named_project_is_left_alone() {
@@ -592,6 +700,7 @@ fn a_failed_delete_stops_the_collection() {
         state_dir: stuck.clone(),
         project_path: None,
         record_dir: outside.path().join("stuck.record"),
+        broker_dir: outside.path().join("stuck.broker"),
         bytes: 0,
     };
 
