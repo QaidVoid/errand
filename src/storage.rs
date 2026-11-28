@@ -540,7 +540,7 @@ enum Pending {
 /// A path as the filesystem sees it, with every existing symlink followed,
 /// including one whose target is missing, and the missing tail worked out
 /// lexically.
-fn resolved(path: &str) -> Option<PathBuf> {
+pub(crate) fn resolved(path: &str) -> Option<PathBuf> {
     let path = Path::new(path);
     let mut current = if path.is_absolute() {
         PathBuf::from("/")

@@ -17,7 +17,7 @@ use crate::sandbox::broker::receipts::{Outcome, Receipt};
 use crate::session::collect::{Cold, Skipped, Sweep, cold_sessions, collect, owns_project};
 use crate::session::disk::human_size;
 use crate::session::registry::{ThreadRecord, ThreadRegistry};
-use crate::storage::Plan;
+use crate::storage::{Pair, Plan};
 
 /// Where the project a session worked in is read from the policy it kept.
 #[derive(Debug, Clone)]
@@ -59,8 +59,6 @@ pub struct Deps {
     pub size_of: SizeOf,
     /// Deletes a thread's state directory.
     pub remove: Remove,
-    /// Where session state directories live, so a forgotten one can be found.
-    pub state_root: String,
     /// The project a session worked in, read back from disk.
     pub project_of: ProjectOf,
     /// One line of output, wherever the terminal is.
@@ -333,6 +331,19 @@ fn forget(deps: &Deps, wanted: Option<&str>) -> i32 {
     }
 }
 
+/// Validates a record against the plan and, when storage is configured,
+/// checks that the pair it names can be reached.
+fn checked_record<'a>(
+    deps: &'a Deps,
+    record: &ThreadRecord,
+) -> Result<(&'a Pair, Option<String>), String> {
+    let (pair, project) = deps.storage.validate_record(record)?;
+    if deps.storage.has_storage() {
+        deps.storage.pair_available(pair)?;
+    }
+    Ok((pair, project))
+}
+
 async fn remove(deps: &Deps, wanted: Option<&str>, confirmed: bool) -> i32 {
     let Some(wanted) = wanted else {
         (deps.write)("say which thread, as `errand threads remove <thread> --yes`");
@@ -349,11 +360,19 @@ async fn remove(deps: &Deps, wanted: Option<&str>, confirmed: bool) -> i32 {
         Some(Found::One(record)) => record,
     };
 
+    let project = match checked_record(deps, &record) {
+        Ok((_, project)) => project,
+        Err(reason) => {
+            (deps.write)(&format!("cannot remove {}: {reason}", record.thread_id));
+            return 1;
+        }
+    };
+
     // An unnamed session's project is named after it and is the session's
     // own. A named one is the operator's, and outlives every session in it.
     let records = deps.registry.lock().expect("the registry lock").all();
     let unnamed = owns_project(&record, &records);
-    let own_project = record.project_path.clone();
+    let own_project = if unnamed { project } else { None };
 
     // Asked for rather than assumed: this deletes the agent's history, and
     // nothing else keeps a copy of it.
@@ -364,13 +383,12 @@ async fn remove(deps: &Deps, wanted: Option<&str>, confirmed: bool) -> i32 {
             record.state_dir,
             bytes.map_or_else(String::new, |size| format!(" and its {}", human_size(size)))
         ));
-        (deps.write)(&if unnamed {
-            format!("and the session's own project at {own_project}")
-        } else {
-            format!(
+        (deps.write)(&match &own_project {
+            Some(project) => format!("and the session's own project at {project}"),
+            None => format!(
                 "and keeps the project {} at {}",
                 record.project_name, record.project_path
-            )
+            ),
         });
         (deps.write)("run it again with --yes to go ahead");
         return 1;
@@ -406,9 +424,19 @@ async fn remove_held(deps: &Deps, asked: &ThreadRecord) -> i32 {
         (deps.write)(&format!("{} is no longer remembered", asked.thread_id));
         return 1;
     };
-    let unnamed = owns_project(&record, &records);
-    let own_project = record.project_path.clone();
-    if !remove_session(deps, &record, unnamed, &own_project).await {
+    let project = match checked_record(deps, &record) {
+        Ok((_, project)) => project,
+        Err(reason) => {
+            (deps.write)(&format!("cannot remove {}: {reason}", record.thread_id));
+            return 1;
+        }
+    };
+    let own_project = if owns_project(&record, &records) {
+        project
+    } else {
+        None
+    };
+    if !remove_session(deps, &record, own_project.as_deref()).await {
         return 1;
     }
     deps.registry
@@ -419,11 +447,9 @@ async fn remove_held(deps: &Deps, asked: &ThreadRecord) -> i32 {
         "removed {} and deleted {}{}",
         record.thread_id,
         record.state_dir,
-        if unnamed {
-            format!(" and {own_project}")
-        } else {
-            String::new()
-        }
+        own_project
+            .as_ref()
+            .map_or_else(String::new, |project| format!(" and {project}"))
     ));
     if let Err(why) = (deps.forget_receipts)(vec![record.session_id.clone()]) {
         (deps.write)(&format!("its receipts stay: {why}"));
@@ -434,12 +460,17 @@ async fn remove_held(deps: &Deps, asked: &ThreadRecord) -> i32 {
 
 /// Deletes one session's state, and its own project when it has one, saying
 /// what could not be deleted.
-async fn remove_session(deps: &Deps, record: &ThreadRecord, unnamed: bool, project: &str) -> bool {
+async fn remove_session(deps: &Deps, record: &ThreadRecord, project: Option<&str>) -> bool {
     if let Err(error) = (deps.remove)(record.state_dir.clone()).await {
-        (deps.write)(&format!("could not delete {}: {}", record.state_dir, error));
+        (deps.write)(&format!(
+            "could not finish deleting {}: {error}",
+            record.state_dir
+        ));
         return false;
     }
-    if unnamed && let Err(error) = (deps.remove_project)(project.to_owned()) {
+    if let Some(project) = project
+        && let Err(error) = (deps.remove_project)(project.to_owned())
+    {
         (deps.write)(&format!(
             "could not delete the project at {project}: {error}"
         ));
@@ -606,10 +637,16 @@ fn missing_paths(session: &Cold) -> Vec<&std::path::Path> {
 
 async fn prune(deps: &Deps) -> i32 {
     let mut forgotten = 0;
+    let mut kept = 0;
     // The index is read into a value before the loop, so the forget inside
     // cannot wait on the lock the iteration holds.
     let records = deps.registry.lock().expect("the registry lock").all();
     for record in records {
+        if let Err(reason) = checked_record(deps, &record) {
+            (deps.write)(&format!("kept {}: {reason}", record.thread_id));
+            kept += 1;
+            continue;
+        }
         if (deps.size_of)(record.state_dir.clone()).await.is_some() {
             continue;
         }
@@ -629,10 +666,11 @@ async fn prune(deps: &Deps) -> i32 {
             .forget(&record.thread_id);
         forgotten += 1;
     }
-    (deps.write)(&if forgotten == 0 {
-        "every remembered thread still has its data".to_owned()
-    } else {
-        format!("forgot {forgotten}")
+    (deps.write)(&match (forgotten, kept) {
+        (0, 0) => "every remembered thread still has its data".to_owned(),
+        (0, kept) => format!("kept {kept}"),
+        (forgotten, 0) => format!("forgot {forgotten}"),
+        (forgotten, kept) => format!("forgot {forgotten}, kept {kept}"),
     });
     0
 }
@@ -645,12 +683,22 @@ fn flag(args: &[String], name: &str) -> Option<String> {
     (!value.starts_with("--")).then(|| value.clone())
 }
 
+/// Whether a session id is one path segment, so joining it to a root cannot
+/// climb out or name more than one directory.
+fn one_segment(session: &str) -> bool {
+    !session.is_empty() && session != "." && session != ".." && !session.contains('/')
+}
+
 /// Puts a thread back that was forgotten, so its session can be resumed.
 ///
 /// Only the index is rebuilt: the session's own history and the project it
 /// worked in are still on disk, and what was lost is which thread they belong
 /// to and who owns them. Neither can be read back from the session directory,
 /// so both are given here rather than guessed at.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one refusal path for each way a revive can fail"
+)]
 async fn revive(deps: &Deps, session: Option<&str>, args: &[String]) -> i32 {
     let Some(session) = session else {
         (deps.write)(
@@ -658,6 +706,12 @@ async fn revive(deps: &Deps, session: Option<&str>, args: &[String]) -> i32 {
         );
         return 2;
     };
+    if !one_segment(session) {
+        (deps.write)(&format!(
+            "{session:?} is not one path segment, so it cannot name a session directory"
+        ));
+        return 2;
+    }
     let Some(thread_id) = flag(args, "thread") else {
         (deps.write)(
             "both --thread and --owner are needed: neither is recorded in the session itself",
@@ -683,41 +737,86 @@ async fn revive(deps: &Deps, session: Option<&str>, args: &[String]) -> i32 {
         return 1;
     }
 
-    let state_dir = std::path::Path::new(&deps.state_root)
-        .join(session)
-        .display()
-        .to_string();
-    if (deps.size_of)(state_dir.clone()).await.is_none() {
-        (deps.write)(&format!(
-            "there is nothing on disk for {session}, so there is nothing to resume"
-        ));
-        return 1;
+    let mut unavailable = Vec::new();
+    let mut candidates = 0;
+    let mut found = None;
+    for pair in deps.storage.pairs() {
+        candidates += 1;
+        if deps.storage.has_storage()
+            && let Err(reason) = deps.storage.pair_available(pair)
+        {
+            unavailable.push(format!("{}: {reason}", pair.state_dir));
+            continue;
+        }
+        let state_dir = std::path::Path::new(&pair.state_dir)
+            .join(session)
+            .display()
+            .to_string();
+        if (deps.size_of)(state_dir.clone()).await.is_some() {
+            found = Some((pair, state_dir));
+            break;
+        }
     }
+    let Some((selected, state_dir)) = found else {
+        if unavailable.len() == candidates {
+            (deps.write)(&format!(
+                "could not look for {session}, because no state root could be reached: {}",
+                unavailable.join("; ")
+            ));
+        } else if unavailable.is_empty() {
+            (deps.write)(&format!(
+                "there is nothing on disk for {session}, so there is nothing to resume"
+            ));
+        } else {
+            (deps.write)(&format!(
+                "there is nothing on disk for {session} on the roots that could be reached; \
+                 these could not: {}",
+                unavailable.join("; ")
+            ));
+        }
+        return 1;
+    };
     let Some(project) = (deps.project_of)(state_dir.clone()).await else {
         (deps.write)(&format!(
-            "{session} does not name a project inside the configured project root, so it cannot \
-             be put back"
+            "{session} names no project the plan accepts, so it cannot be put back"
         ));
         return 1;
     };
+    if deps.storage.has_storage()
+        && let Some(pair) = deps.storage.pair_for_project(&project.path)
+        && pair != selected
+        && let Err(reason) = deps.storage.pair_available(pair)
+    {
+        (deps.write)(&format!(
+            "the project at {} is on an unavailable root: {reason}",
+            project.path
+        ));
+        return 1;
+    }
+
+    let record = ThreadRecord {
+        thread_id: thread_id.clone(),
+        session_id: session.to_owned(),
+        state_dir: state_dir.clone(),
+        project_name: project.name.clone(),
+        project_path: project.path.clone(),
+        owner_id,
+        guests: Vec::new(),
+        provider: None,
+        model: None,
+        subagent: None,
+        stopped: false,
+        updated_at: (deps.now)(),
+    };
+    if let Err(reason) = deps.storage.validate_record(&record) {
+        (deps.write)(&format!("could not put {session} back: {reason}"));
+        return 1;
+    }
 
     deps.registry
         .lock()
         .expect("the registry lock")
-        .remember(ThreadRecord {
-            thread_id: thread_id.clone(),
-            session_id: session.to_owned(),
-            state_dir: state_dir.clone(),
-            project_name: project.name.clone(),
-            project_path: project.path.clone(),
-            owner_id,
-            guests: Vec::new(),
-            provider: None,
-            model: None,
-            subagent: None,
-            stopped: false,
-            updated_at: (deps.now)(),
-        });
+        .remember(record);
     (deps.write)(&format!(
         "put {session} back on thread {thread_id}, in {} ({})",
         project.name, project.path

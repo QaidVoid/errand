@@ -56,6 +56,24 @@ fn plan_with_pairs(
     Arc::new(Plan::from_pairs(primary, pairs, Arc::new(probe)))
 }
 
+/// A plan whose primary pair and every named extra pair cannot be reached.
+fn plan_all_unavailable(state_dir: &str, project_root: &str, extras: &[(&str, &str)]) -> Arc<Plan> {
+    let primary = crate::storage::Pair {
+        project_root: project_root.to_owned(),
+        state_dir: state_dir.to_owned(),
+        primary: true,
+    };
+    let pairs: Vec<_> = extras
+        .iter()
+        .map(|(extra_state, extra_project)| crate::storage::Pair {
+            project_root: (*extra_project).to_owned(),
+            state_dir: (*extra_state).to_owned(),
+            primary: false,
+        })
+        .collect();
+    Arc::new(Plan::from_pairs(primary, pairs, Arc::new(FakeProbe::new())))
+}
+
 fn record() -> ThreadRecord {
     record_with("thread-aaaa", "s-1", "/state/s-1")
 }
@@ -132,7 +150,6 @@ fn harness(records: Vec<ThreadRecord>) -> Harness {
                 })
             })
         },
-        state_root: "/state".to_owned(),
         project_of: {
             let projects = Arc::clone(&projects);
             Arc::new(move |state_dir: String| {
@@ -489,7 +506,7 @@ async fn a_failed_delete_leaves_the_thread_remembered() {
         1
     );
 
-    assert!(harness.out().contains("could not delete"));
+    assert!(harness.out().contains("could not finish deleting"));
     assert!(
         harness
             .registry
@@ -689,6 +706,9 @@ async fn reviving_onto_a_thread_that_is_already_remembered_changes_nothing() {
 #[tokio::test]
 async fn reviving_reads_the_project_from_what_the_session_left_on_disk() {
     let root = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let project_path = project.path().join("demo");
+    std::fs::create_dir_all(&project_path).unwrap();
     let registry = Arc::new(Mutex::new(ThreadRegistry::new(
         root.path().join("threads.json").display().to_string(),
         Logger::new(LogFields::new(), Arc::new(|_level, _line| {})),
@@ -701,7 +721,6 @@ async fn reviving_reads_the_project_from_what_the_session_left_on_disk() {
             Box::pin(async move { std::fs::metadata(&state_dir).is_ok().then_some(10) })
         }),
         remove: Arc::new(|_state_dir: String| Box::pin(async { Ok(()) })),
-        state_root: state_root.clone(),
         project_of: Arc::new(|state_dir: String| {
             Box::pin(async move {
                 let policy = std::path::Path::new(&state_dir).join("policy.toml");
@@ -733,7 +752,10 @@ async fn reviving_reads_the_project_from_what_the_session_left_on_disk() {
     std::fs::create_dir_all(&session_dir).unwrap();
     std::fs::write(
         session_dir.join("policy.toml"),
-        "grants = [\n  { path = \"/srv/errand/projects/demo\", at = \"/workspace\" },\n]\n",
+        format!(
+            "grants = [\n  {{ path = \"{}\", at = \"/workspace\" }},\n]\n",
+            project_path.display()
+        ),
     )
     .unwrap();
 
@@ -755,7 +777,7 @@ async fn reviving_reads_the_project_from_what_the_session_left_on_disk() {
 
     let put = registry.lock().unwrap().get("thread-zzzz").cloned();
     let put = put.expect("the thread is remembered");
-    assert_eq!(put.project_path, "/srv/errand/projects/demo");
+    assert_eq!(put.project_path, project_path.display().to_string());
     assert_eq!(put.project_name, "demo");
     drop(written);
 }
@@ -786,7 +808,6 @@ fn cold_harness() -> (Harness, tempfile::TempDir, std::path::PathBuf) {
     let state_root = state.display().to_string();
     let project_root = projects.display().to_string();
     harness.deps.storage = plan_for(&state_root, &project_root);
-    harness.deps.state_root = state_root;
     (harness, roots, state)
 }
 
@@ -1106,4 +1127,598 @@ async fn a_sweep_reports_an_absent_state_directory_and_still_collects() {
         .map(|record| record.thread_id)
         .collect();
     assert_eq!(left, ["thread-aaaa"]);
+}
+
+/// A record on an extra pair is removed from that pair's state and project,
+/// not from the primary roots.
+#[tokio::test]
+async fn removing_a_thread_on_an_extra_pair_deletes_from_that_pair() {
+    let mut extra = record_with("thread-extra", "un9", "/extra-state/un9");
+    extra.project_name = "un9".to_owned();
+    extra.project_path = "/extra-projects/un9".to_owned();
+    let mut harness = harness(vec![extra]);
+    harness.deps.storage = plan_with_pairs(
+        "/state",
+        "/projects",
+        &[("/extra-state", "/extra-projects", true)],
+    );
+    let projects_removed = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&projects_removed);
+    harness.deps.remove_project = Arc::new(move |path| {
+        noted.lock().unwrap().push(path);
+        Ok(())
+    });
+    harness.hold("/extra-state/un9", 1024);
+
+    assert_eq!(
+        run_threads(
+            &[
+                "remove".to_owned(),
+                "thread-extra".to_owned(),
+                "--yes".to_owned(),
+            ],
+            &harness.deps,
+        )
+        .await,
+        0
+    );
+
+    assert_eq!(*harness.removed.lock().unwrap(), ["/extra-state/un9"]);
+    assert_eq!(*projects_removed.lock().unwrap(), ["/extra-projects/un9"]);
+    assert!(
+        harness
+            .registry
+            .lock()
+            .unwrap()
+            .get("thread-extra")
+            .is_none()
+    );
+}
+
+/// A root that cannot be reached is refused before anything is deleted.
+#[tokio::test]
+async fn removing_a_thread_on_an_unavailable_extra_root_deletes_nothing() {
+    let mut extra = record_with("thread-extra", "un9", "/extra-state/un9");
+    extra.project_name = "un9".to_owned();
+    extra.project_path = "/extra-projects/un9".to_owned();
+    let mut harness = harness(vec![extra]);
+    harness.deps.storage = plan_with_pairs(
+        "/state",
+        "/projects",
+        &[("/extra-state", "/extra-projects", false)],
+    );
+    harness.hold("/extra-state/un9", 1024);
+
+    assert_eq!(
+        run_threads(
+            &[
+                "remove".to_owned(),
+                "thread-extra".to_owned(),
+                "--yes".to_owned(),
+            ],
+            &harness.deps,
+        )
+        .await,
+        1
+    );
+
+    assert!(harness.removed.lock().unwrap().is_empty());
+    assert!(
+        harness
+            .registry
+            .lock()
+            .unwrap()
+            .get("thread-extra")
+            .is_some()
+    );
+    assert!(
+        harness.out().contains("/extra-projects"),
+        "{}",
+        harness.out()
+    );
+}
+
+/// A thread on a root that cannot be reached is kept rather than forgotten,
+/// since absent data on an unmounted disk looks the same as data that is gone.
+#[tokio::test]
+async fn pruning_keeps_a_thread_on_an_unavailable_root() {
+    let mut extra = record_with("thread-extra", "un9", "/extra-state/un9");
+    extra.project_name = "un9".to_owned();
+    extra.project_path = "/extra-projects/un9".to_owned();
+    let mut harness = harness(vec![extra]);
+    harness.deps.storage = plan_with_pairs(
+        "/state",
+        "/projects",
+        &[("/extra-state", "/extra-projects", false)],
+    );
+
+    assert_eq!(run_threads(&["prune".to_owned()], &harness.deps).await, 0);
+
+    assert!(
+        harness
+            .registry
+            .lock()
+            .unwrap()
+            .get("thread-extra")
+            .is_some()
+    );
+    assert!(
+        harness.out().contains("kept thread-extra"),
+        "{}",
+        harness.out()
+    );
+}
+
+/// A record whose state is outside every configured root is refused rather
+/// than deleted by a path nobody configured.
+#[tokio::test]
+async fn removing_refuses_a_record_outside_every_configured_root() {
+    let mut stale = record_with("thread-stale", "s-1", "/elsewhere/s-1");
+    stale.project_path = "/elsewhere/demo".to_owned();
+    let harness = harness(vec![stale]);
+
+    assert_eq!(
+        run_threads(
+            &[
+                "remove".to_owned(),
+                "thread-stale".to_owned(),
+                "--yes".to_owned(),
+            ],
+            &harness.deps,
+        )
+        .await,
+        1
+    );
+
+    assert!(harness.removed.lock().unwrap().is_empty());
+    assert!(
+        harness
+            .out()
+            .contains("not under any configured state root"),
+        "{}",
+        harness.out()
+    );
+    assert!(
+        harness
+            .registry
+            .lock()
+            .unwrap()
+            .get("thread-stale")
+            .is_some()
+    );
+}
+
+/// An unnamed project linked to another session's project is kept, so
+/// removing one thread cannot take another thread's work with it.
+#[tokio::test]
+async fn removing_an_unnamed_project_linked_to_another_keeps_the_target() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let projects = root.path().join("projects");
+    std::fs::create_dir_all(state.join("a")).unwrap();
+    std::fs::create_dir_all(state.join("b")).unwrap();
+    std::fs::create_dir_all(projects.join("b")).unwrap();
+    std::fs::write(projects.join("b").join("work"), "b").unwrap();
+    std::os::unix::fs::symlink(projects.join("b"), projects.join("a")).unwrap();
+    let state = state.display().to_string();
+    let projects = projects.display().to_string();
+
+    let mut unnamed = record_with("thread-a", "a", &format!("{state}/a"));
+    unnamed.project_name = "a".to_owned();
+    unnamed.project_path = format!("{projects}/a");
+    let mut named = record_with("thread-b", "b", &format!("{state}/b"));
+    named.project_name = "named-b".to_owned();
+    named.project_path = format!("{projects}/b");
+
+    let mut harness = harness(vec![unnamed, named]);
+    harness.deps.storage = plan_for(&state, &projects);
+    let removed_projects = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&removed_projects);
+    harness.deps.remove_project = Arc::new(move |path| {
+        noted.lock().unwrap().push(path.clone());
+        std::fs::remove_dir_all(path).map_err(|error| error.to_string())
+    });
+
+    assert_eq!(
+        run_threads(
+            &[
+                "remove".to_owned(),
+                "thread-a".to_owned(),
+                "--yes".to_owned(),
+            ],
+            &harness.deps,
+        )
+        .await,
+        0
+    );
+
+    assert!(removed_projects.lock().unwrap().is_empty());
+    assert!(std::path::Path::new(&format!("{projects}/b/work")).exists());
+}
+
+/// An unnamed session's project is deleted at the path validation resolved,
+/// not at the link the record happens to carry.
+#[tokio::test]
+async fn removing_an_unnamed_project_deletes_the_validated_path() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let projects = root.path().join("projects");
+    let target = projects.join("target");
+    std::fs::create_dir_all(state.join("a")).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("work"), "a").unwrap();
+    std::os::unix::fs::symlink(&target, projects.join("a")).unwrap();
+    let state = state.display().to_string();
+    let projects = projects.display().to_string();
+    let target = target.display().to_string();
+
+    let mut unnamed = record_with("thread-a", "a", &format!("{state}/a"));
+    unnamed.project_name = "a".to_owned();
+    unnamed.project_path = format!("{projects}/a");
+
+    let mut harness = harness(vec![unnamed]);
+    harness.deps.storage = plan_for(&state, &projects);
+    harness.hold(&format!("{state}/a"), 1024);
+    let removed_projects = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&removed_projects);
+    harness.deps.remove_project = Arc::new(move |path| {
+        noted.lock().unwrap().push(path.clone());
+        std::fs::remove_dir_all(path).map_err(|error| error.to_string())
+    });
+
+    assert_eq!(
+        run_threads(&["remove".to_owned(), "thread-a".to_owned()], &harness.deps).await,
+        1
+    );
+    let preview = harness.out();
+    assert!(
+        preview.contains(&format!("the session's own project at {target}")),
+        "{preview}"
+    );
+    assert!(
+        !preview.contains(&format!("the session's own project at {projects}/a")),
+        "{preview}"
+    );
+    assert!(removed_projects.lock().unwrap().is_empty());
+
+    assert_eq!(
+        run_threads(
+            &[
+                "remove".to_owned(),
+                "thread-a".to_owned(),
+                "--yes".to_owned(),
+            ],
+            &harness.deps,
+        )
+        .await,
+        0
+    );
+
+    assert_eq!(
+        removed_projects.lock().unwrap().as_slice(),
+        std::slice::from_ref(&target)
+    );
+    assert!(!std::path::Path::new(&target).exists());
+}
+
+/// A record outside every configured root is kept by a sweep, since it names
+/// no root the sweep can judge.
+#[tokio::test]
+async fn pruning_keeps_a_record_outside_every_configured_root() {
+    let mut stale = record_with("thread-stale", "s-1", "/elsewhere/s-1");
+    stale.project_path = "/elsewhere/demo".to_owned();
+    let harness = harness(vec![stale]);
+
+    assert_eq!(run_threads(&["prune".to_owned()], &harness.deps).await, 0);
+
+    assert!(
+        harness
+            .registry
+            .lock()
+            .unwrap()
+            .get("thread-stale")
+            .is_some()
+    );
+    assert!(
+        harness.out().contains("kept thread-stale"),
+        "{}",
+        harness.out()
+    );
+}
+
+/// Revive looks under every available state root, not only the primary one.
+#[tokio::test]
+async fn reviving_finds_a_session_on_an_extra_state_root() {
+    let mut harness = harness(Vec::new());
+    harness.deps.storage = plan_with_pairs(
+        "/state",
+        "/projects",
+        &[("/extra-state", "/extra-projects", true)],
+    );
+    harness.hold("/extra-state/s-9", 4096);
+    harness.worked_in("/extra-state/s-9", "demo", "/extra-projects/demo");
+
+    let code = run_threads(
+        &[
+            "revive".to_owned(),
+            "s-9".to_owned(),
+            "--thread".to_owned(),
+            "thread-extra".to_owned(),
+            "--owner".to_owned(),
+            "u-7".to_owned(),
+        ],
+        &harness.deps,
+    )
+    .await;
+
+    assert_eq!(code, 0);
+    let put = harness
+        .registry
+        .lock()
+        .unwrap()
+        .get("thread-extra")
+        .cloned()
+        .expect("the thread is remembered");
+    assert_eq!(put.state_dir, "/extra-state/s-9");
+    assert_eq!(put.project_path, "/extra-projects/demo");
+}
+
+/// An operator's own checkout outside every configured root can be revived.
+#[tokio::test]
+async fn reviving_accepts_a_named_project_outside_the_roots() {
+    let outside = tempfile::tempdir().unwrap();
+    let project = outside.path().join("named");
+    std::fs::create_dir_all(&project).unwrap();
+    let harness = harness(Vec::new());
+    harness.hold("/state/s-9", 4096);
+    harness.worked_in("/state/s-9", "named", &project.display().to_string());
+
+    let code = run_threads(
+        &[
+            "revive".to_owned(),
+            "s-9".to_owned(),
+            "--thread".to_owned(),
+            "thread-outside".to_owned(),
+            "--owner".to_owned(),
+            "u-7".to_owned(),
+        ],
+        &harness.deps,
+    )
+    .await;
+
+    assert_eq!(code, 0);
+    let put = harness
+        .registry
+        .lock()
+        .unwrap()
+        .get("thread-outside")
+        .cloned()
+        .expect("the thread is remembered");
+    assert_eq!(put.project_path, project.display().to_string());
+}
+
+/// A project inside a state root would put the agent's work among the
+/// session state it must not touch.
+#[tokio::test]
+async fn reviving_refuses_a_project_inside_a_state_root() {
+    let harness = harness(Vec::new());
+    harness.hold("/state/s-9", 4096);
+    harness.worked_in("/state/s-9", "named", "/state/s-9/named");
+
+    let code = run_threads(
+        &[
+            "revive".to_owned(),
+            "s-9".to_owned(),
+            "--thread".to_owned(),
+            "thread-inside".to_owned(),
+            "--owner".to_owned(),
+            "u-7".to_owned(),
+        ],
+        &harness.deps,
+    )
+    .await;
+
+    assert_eq!(code, 1);
+    assert!(
+        harness.out().contains("inside a state root"),
+        "{}",
+        harness.out()
+    );
+    assert!(
+        harness
+            .registry
+            .lock()
+            .unwrap()
+            .get("thread-inside")
+            .is_none()
+    );
+}
+
+/// A session id is joined to a root, so it must be one segment and cannot
+/// climb out of it.
+#[tokio::test]
+async fn reviving_refuses_a_session_id_that_is_not_one_path_segment() {
+    for session in ["", ".", "..", "a/b"] {
+        let harness = harness(Vec::new());
+
+        let code = run_threads(
+            &[
+                "revive".to_owned(),
+                session.to_owned(),
+                "--thread".to_owned(),
+                "thread-bad".to_owned(),
+                "--owner".to_owned(),
+                "u-7".to_owned(),
+            ],
+            &harness.deps,
+        )
+        .await;
+
+        assert_eq!(code, 2, "{session:?}");
+        assert!(
+            harness.out().contains("not one path segment"),
+            "{session:?}: {}",
+            harness.out()
+        );
+        assert!(harness.registry.lock().unwrap().get("thread-bad").is_none());
+    }
+}
+
+/// A link at the session name that resolves outside every state root is
+/// refused before the record is remembered.
+#[tokio::test]
+async fn reviving_refuses_a_state_directory_symlinked_outside_the_roots() {
+    let state_root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let escaped = outside.path().join("s-9");
+    std::fs::create_dir_all(&escaped).unwrap();
+    std::os::unix::fs::symlink(&escaped, state_root.path().join("s-9")).unwrap();
+    let state_root = state_root.path().display().to_string();
+    let session_dir = format!("{state_root}/s-9");
+    let mut harness = harness(Vec::new());
+    harness.deps.storage = plan_for(&state_root, "/projects");
+    harness.hold(&session_dir, 4096);
+    harness.worked_in(&session_dir, "demo", "/projects/demo");
+
+    let code = run_threads(
+        &[
+            "revive".to_owned(),
+            "s-9".to_owned(),
+            "--thread".to_owned(),
+            "thread-escape".to_owned(),
+            "--owner".to_owned(),
+            "u-7".to_owned(),
+        ],
+        &harness.deps,
+    )
+    .await;
+
+    assert_eq!(code, 1);
+    assert!(
+        harness
+            .out()
+            .contains("not under any configured state root"),
+        "{}",
+        harness.out()
+    );
+    assert!(
+        harness
+            .registry
+            .lock()
+            .unwrap()
+            .get("thread-escape")
+            .is_none()
+    );
+}
+
+/// When no root can be reached, revive names every root it could not search
+/// rather than claiming the data is gone.
+#[tokio::test]
+async fn reviving_names_every_root_when_none_can_be_searched() {
+    let mut harness = harness(Vec::new());
+    harness.deps.storage = plan_all_unavailable(
+        "/state",
+        "/projects",
+        &[("/extra-state", "/extra-projects")],
+    );
+
+    let code = run_threads(
+        &[
+            "revive".to_owned(),
+            "s-9".to_owned(),
+            "--thread".to_owned(),
+            "thread-extra".to_owned(),
+            "--owner".to_owned(),
+            "u-7".to_owned(),
+        ],
+        &harness.deps,
+    )
+    .await;
+
+    assert_eq!(code, 1);
+    let out = harness.out();
+    assert!(out.contains("could not look for s-9"), "{out}");
+    assert!(out.contains("/state"), "{out}");
+    assert!(out.contains("/extra-state"), "{out}");
+    assert!(!out.contains("nothing on disk"), "{out}");
+    assert!(
+        harness
+            .registry
+            .lock()
+            .unwrap()
+            .get("thread-extra")
+            .is_none()
+    );
+}
+
+/// A root that could not be searched is named even when the roots that could
+/// be reached had nothing, so a missing mount is not reported as lost data.
+#[tokio::test]
+async fn reviving_names_the_roots_it_could_not_search() {
+    let mut harness = harness(Vec::new());
+    harness.deps.storage = plan_with_pairs(
+        "/state",
+        "/projects",
+        &[("/extra-state", "/extra-projects", false)],
+    );
+
+    let code = run_threads(
+        &[
+            "revive".to_owned(),
+            "s-9".to_owned(),
+            "--thread".to_owned(),
+            "thread-extra".to_owned(),
+            "--owner".to_owned(),
+            "u-7".to_owned(),
+        ],
+        &harness.deps,
+    )
+    .await;
+
+    assert_eq!(code, 1);
+    let out = harness.out();
+    assert!(out.contains("these could not"), "{out}");
+    assert!(out.contains("/extra-state"), "{out}");
+    assert!(!out.contains("so there is nothing to resume"), "{out}");
+    assert!(
+        harness
+            .registry
+            .lock()
+            .unwrap()
+            .get("thread-extra")
+            .is_none()
+    );
+}
+
+/// A project on a root that cannot be reached is refused before the thread is
+/// remembered, so a revive never points at a missing project.
+#[tokio::test]
+async fn reviving_refuses_a_project_on_an_unavailable_root() {
+    let mut harness = harness(Vec::new());
+    harness.deps.storage = plan_with_pairs(
+        "/state",
+        "/projects",
+        &[("/extra-state", "/extra-projects", false)],
+    );
+    harness.hold("/state/s-9", 4096);
+    harness.worked_in("/state/s-9", "named", "/extra-projects/named");
+
+    let code = run_threads(
+        &[
+            "revive".to_owned(),
+            "s-9".to_owned(),
+            "--thread".to_owned(),
+            "thread-far".to_owned(),
+            "--owner".to_owned(),
+            "u-7".to_owned(),
+        ],
+        &harness.deps,
+    )
+    .await;
+
+    assert_eq!(code, 1);
+    let out = harness.out();
+    assert!(out.contains("unavailable root"), "{out}");
+    assert!(out.contains("/extra-projects"), "{out}");
+    assert!(harness.registry.lock().unwrap().get("thread-far").is_none());
 }

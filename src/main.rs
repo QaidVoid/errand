@@ -184,6 +184,29 @@ fn project_reader(plan: Arc<Plan>) -> ProjectOf {
     })
 }
 
+/// Deletes a thread's state directory with its record and broker, taking an
+/// absent path as already deleted.
+///
+/// # Errors
+///
+/// Returns the error from the state directory or the broker when either
+/// exists but cannot be deleted. A broker failure names the broker.
+async fn remove_thread_data(state_dir: String) -> Result<(), String> {
+    match tokio::fs::remove_dir_all(&state_dir).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    let _ = tokio::fs::remove_dir_all(record_dir(&state_dir)).await;
+    let broker = crate::sandbox::incus::broker_dir(&state_dir);
+    match tokio::fs::remove_dir_all(&broker).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("the broker at {broker}: {error}")),
+    }
+    Ok(())
+}
+
 async fn threads(args: &[String], env: &Vars, level: LogLevel) -> Result<i32, ConfigError> {
     let log = logger(level);
     let (_path, config, warnings) = load(env)?;
@@ -207,19 +230,7 @@ async fn threads(args: &[String], env: &Vars, level: LogLevel) -> Result<i32, Co
         &Deps {
             registry,
             size_of: Arc::new(|state_dir| Box::pin(async move { tree_bytes(&state_dir) })),
-            remove: Arc::new(|state_dir| {
-                Box::pin(async move {
-                    // The record sits beside the state directory, so removing
-                    // a thread has to take it too or the transcript outlives
-                    // what it describes.
-                    tokio::fs::remove_dir_all(&state_dir)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    let _ = tokio::fs::remove_dir_all(record_dir(&state_dir)).await;
-                    Ok(())
-                })
-            }),
-            state_root: config.state_dir,
+            remove: Arc::new(|state_dir| Box::pin(remove_thread_data(state_dir))),
             project_of: project_reader(Arc::clone(&storage)),
             write: Arc::new(|line| println!("{line}")),
             now: Arc::new(now_ms),
@@ -337,6 +348,7 @@ mod tests {
     use super::grant_pair;
     use super::project_of;
     use super::project_reader;
+    use super::remove_thread_data;
     use super::workspace_grant;
     use crate::config::schema::NetworkMode;
     use crate::config::schema::defaults;
@@ -702,5 +714,60 @@ mod tests {
         let (rest, at) = grant_pair(rest, "at").expect("the at pair is read");
         assert_eq!(at, "/workspace");
         assert!(rest.trim().is_empty());
+    }
+
+    /// Removing a thread takes the record and the broker beside its state
+    /// directory, so what they describe does not outlive the session.
+    #[tokio::test]
+    async fn removing_thread_data_takes_the_state_record_and_broker() {
+        let (_dir, _project, state) = primary_roots();
+        let state_dir = state.join("s-1");
+        std::fs::create_dir_all(&state_dir).expect("the state directory");
+        let state_dir = state_dir.display().to_string();
+        let record = crate::session::record::record_dir(&state_dir);
+        let broker = crate::sandbox::incus::broker_dir(&state_dir);
+        std::fs::create_dir_all(&record).expect("the record directory");
+        std::fs::create_dir_all(&broker).expect("the broker directory");
+
+        remove_thread_data(state_dir.clone())
+            .await
+            .expect("the thread's data is deleted");
+
+        assert!(!Path::new(&state_dir).exists());
+        assert!(!Path::new(&record).exists());
+        assert!(!Path::new(&broker).exists());
+    }
+
+    /// A partial removal is finished by the next one, so an absent state
+    /// directory is not a failure.
+    #[tokio::test]
+    async fn removing_thread_data_ignores_a_missing_state_and_broker() {
+        let (_dir, _project, state) = primary_roots();
+        let state_dir = state.join("gone");
+
+        remove_thread_data(state_dir.display().to_string())
+            .await
+            .expect("an absent thread is already deleted");
+    }
+
+    /// A broker that cannot be deleted is named, since the state directory is
+    /// already gone and naming it would point at the wrong path.
+    #[tokio::test]
+    async fn removing_thread_data_names_the_broker_it_cannot_delete() {
+        let (_dir, _project, state) = primary_roots();
+        let state_dir = state.join("s-1");
+        std::fs::create_dir_all(&state_dir).expect("the state directory");
+        let state_dir = state_dir.display().to_string();
+        let broker = crate::sandbox::incus::broker_dir(&state_dir);
+        std::fs::write(&broker, "not a directory").expect("the broker file");
+
+        let error = remove_thread_data(state_dir.clone())
+            .await
+            .expect_err("the broker is a file");
+
+        assert!(error.contains("broker"), "{error}");
+        assert!(error.contains(&broker), "{error}");
+        assert!(!Path::new(&state_dir).exists());
+        assert!(Path::new(&broker).exists());
     }
 }

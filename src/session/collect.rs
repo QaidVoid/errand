@@ -270,14 +270,27 @@ pub fn owns_project(record: &ThreadRecord, records: &[ThreadRecord]) -> bool {
         && !records
             .iter()
             .filter(|other| other.session_id != record.session_id)
-            .any(|other| Path::new(&other.project_path) == Path::new(&record.project_path))
+            .any(|other| same_project(&other.project_path, &record.project_path))
+}
+
+/// Whether two project paths name the same directory, following symlinks
+/// where both resolve.
+fn same_project(left: &str, right: &str) -> bool {
+    match (
+        crate::storage::resolved(left),
+        crate::storage::resolved(right),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => Path::new(left) == Path::new(right),
+    }
 }
 
 /// Whether any entry works in `project`.
 fn uses_project(records: &[ThreadRecord], project: &Path) -> bool {
+    let project = project.display().to_string();
     records
         .iter()
-        .any(|record| Path::new(&record.project_path) == project)
+        .any(|record| same_project(&record.project_path, &project))
 }
 
 /// Whether an id is a token alone, as an unnamed session's is. A named

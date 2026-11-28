@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use super::{Cold, Sweep, cold_sessions, collect, remove_path};
+use super::{Cold, Sweep, cold_sessions, collect, owns_project, remove_path};
 use crate::session::registry::ThreadRecord;
 use crate::storage::testing::{FakeProbe, stat};
 use crate::storage::{Pair, Plan};
@@ -124,6 +124,22 @@ fn sweep<'a>(plan: &'a Plan, is_live: &'a dyn Fn(&str) -> bool) -> Sweep<'a> {
         older_than_ms: 30 * DAY,
         is_live,
     }
+}
+
+/// An unnamed project that is a link to another session's project is not its
+/// own, so collecting it leaves the other session's directory alone.
+#[test]
+fn an_unnamed_project_linked_to_another_sessions_project_is_not_its_own() {
+    let roots = roots();
+    let other = Path::new(&roots.projects).join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink(&other, Path::new(&roots.projects).join("s-1")).unwrap();
+
+    let unnamed = record(&roots, "s-1", "s-1", NOW);
+    let mut named = record(&roots, "s-2", "named", NOW);
+    named.project_path = other.display().to_string();
+
+    assert!(!owns_project(&unnamed, &[unnamed.clone(), named]));
 }
 
 fn ids(cold: &[Cold]) -> Vec<&str> {
@@ -296,6 +312,34 @@ fn an_unindexed_project_goes_only_when_it_can_only_be_the_sessions() {
         unnamed,
         [("abc123", true), ("def456", false), ("demo-ghi789", false)]
     );
+}
+
+/// An unindexed project another session reaches through a link is that
+/// session's too, so the scan leaves it alone.
+#[test]
+fn an_unindexed_project_linked_from_another_session_stays() {
+    let roots = roots();
+    session(&roots, "abc123", "abc123");
+    session(&roots, "named-x", "other");
+    let link = Path::new(&roots.projects).join("link");
+    std::os::unix::fs::symlink(Path::new(&roots.projects).join("abc123"), &link).unwrap();
+
+    let mut named = record(&roots, "named-x", "other", NOW);
+    named.project_path = link.display().to_string();
+    let live = |_: &str| false;
+    let plan = plan_for(&roots);
+    let mut judged = sweep(&plan, &live);
+    judged.now_ms = crate::log::now_ms() + 40 * DAY;
+
+    let cold = cold_sessions(&judged, &[named], true).cold;
+    let found = cold
+        .iter()
+        .find(|cold| cold.session_id == "abc123")
+        .expect("the unindexed session is cold");
+
+    assert!(found.project_path.is_none());
+    collect(&judged, found).expect("collected");
+    assert!(Path::new(&roots.projects).join("abc123").exists());
 }
 
 /// An unnamed session's directory that a later session took as its named
