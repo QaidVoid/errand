@@ -1348,6 +1348,31 @@ fn provider_forwarding_preserves_authority_path_query_and_replaces_credentials()
     assert!(!forwarded.headers().contains_key("host"));
 }
 
+/// A custom placement puts the real credential in its own header and nowhere
+/// else: neither built-in key header carries it on the forwarded request.
+#[test]
+fn places_key_in_custom_header() {
+    let mut route = provider_route("/provider/custom", "https://api.example.com/v1");
+    route.policy.placement = Placement::Header("cf-aig-authorization".to_owned());
+    let state = provider_state(vec![route.clone()]);
+    let request = http::Request::builder()
+        .uri("/provider/custom/messages")
+        .header("cf-aig-authorization", "session-nonce")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let target = super::provider_target(&route, "/messages", None).unwrap();
+
+    let forwarded = super::build_forwarded(&state, request, &route, &target, &Arc::default())
+        .build()
+        .unwrap();
+
+    let headers = forwarded.headers();
+    let custom: Vec<_> = headers.get_all("cf-aig-authorization").iter().collect();
+    assert_eq!(custom, ["operator-key"]);
+    assert!(!headers.contains_key(http::header::AUTHORIZATION));
+    assert!(!headers.contains_key("x-api-key"));
+}
+
 /// A stand-in sent in a custom key header stops at the broker: the upstream
 /// gets that header once, holding the real key and nothing from the session.
 #[test]
