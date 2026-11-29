@@ -1,14 +1,16 @@
 //! Tests for the Incus backend, with the client and the host facts injected.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
 
 use super::{
-    IncusSandbox, Owner, broker_dir, cpu_allowance, env_file, exec_args, idmap, incus_size,
-    instance_name, stop_timeout,
+    BROKER_SOCKET, IncusSandbox, MAX_UNIX_SOCKET_PATH, Owner, broker_dir, broker_socket_path,
+    cpu_allowance, env_file, exec_args, idmap, incus_size, instance_name, owner_gaps,
+    socket_path_len, stop_timeout,
 };
 use crate::config::schema::defaults;
 use crate::config::schema::{
@@ -16,8 +18,12 @@ use crate::config::schema::{
 };
 use crate::log::{LogFields, Logger};
 use crate::sandbox::backend::{Denials, SandboxLaunch};
+use crate::sandbox::broker::{BrokerTemplate, DIAL_TIMEOUT};
 use crate::sandbox::kage_providers::INSTALLED_JSON;
 use crate::sandbox::{IncusStop, Run, RunResult};
+use crate::session::ids::TOKEN_LENGTH;
+use crate::storage::testing::{FakeProbe, pair};
+use crate::storage::{Pair, Plan};
 
 /// What a scripted command answered.
 type Answer = (i32, String);
@@ -145,17 +151,91 @@ fn host_facts(owner: Owner) -> super::HostFacts {
     }
 }
 
-fn probed(config: SandboxConfig, root: &TempDir, host: super::HostFacts, run: Run) -> IncusSandbox {
+fn plan_for(root: &TempDir, extra: Vec<Pair>) -> Arc<Plan> {
+    let primary = pair(
+        &root.path().join("projects").display().to_string(),
+        &root.path().join("state").display().to_string(),
+        true,
+    );
+    Arc::new(Plan::from_pairs(primary, extra, Arc::new(FakeProbe::new())))
+}
+
+fn with_storage(
+    config: SandboxConfig,
+    storage: Arc<Plan>,
+    host: super::HostFacts,
+    run: Run,
+    broker: Option<BrokerTemplate>,
+) -> IncusSandbox {
     IncusSandbox::new(
         config,
         silent(),
-        root.path().join("projects").display().to_string(),
-        root.path().join("state").display().to_string(),
+        storage,
         host,
         run,
         BTreeMap::new(),
-        None,
+        broker,
     )
+}
+
+fn probed(config: SandboxConfig, root: &TempDir, host: super::HostFacts, run: Run) -> IncusSandbox {
+    with_storage(config, plan_for(root, Vec::new()), host, run, None)
+}
+
+fn existing_pair(root: &TempDir, name: &str) -> Pair {
+    let project = root.path().join(format!("{name}-projects"));
+    let state = root.path().join(format!("{name}-state"));
+    std::fs::create_dir_all(&project).expect("an extra project root");
+    std::fs::create_dir_all(&state).expect("an extra state root");
+    pair(
+        &project.display().to_string(),
+        &state.display().to_string(),
+        false,
+    )
+}
+
+fn roots_of(plan: &Plan) -> String {
+    plan.pairs()
+        .flat_map(|pair| [pair.project_root.as_str(), pair.state_dir.as_str()])
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn broker() -> BrokerTemplate {
+    BrokerTemplate {
+        allow: vec!["*".to_owned()],
+        ports: vec![443],
+        allow_internal: false,
+        log: silent(),
+        providers: Vec::new(),
+        credential_names: BTreeMap::new(),
+        receipts: None,
+        now: Arc::new(|| 0),
+        connect_timeout: DIAL_TIMEOUT,
+    }
+}
+
+fn padded_root(base: &Path, target: usize, tail: usize) -> String {
+    let base = base.display().to_string();
+    let padding = target
+        .checked_sub(tail + base.len() + 1)
+        .expect("the base leaves room for the padding");
+    let path = format!("{base}/{}", "a".repeat(padding));
+    std::fs::create_dir_all(&path).expect("a padded root");
+    path
+}
+
+fn probe_tail() -> usize {
+    1 + TOKEN_LENGTH + ".broker".len() + 1 + BROKER_SOCKET.len()
+}
+
+fn launch_tail() -> usize {
+    ".broker".len() + 1 + BROKER_SOCKET.len()
+}
+
+fn probe_socket(state_root: &str) -> std::path::PathBuf {
+    let session = Path::new(state_root).join("0".repeat(TOKEN_LENGTH));
+    broker_socket_path(&session.to_string_lossy())
 }
 
 fn populated() -> TempDir {
@@ -282,6 +362,304 @@ async fn a_missing_subuid_allocation_is_reported() {
             .any(|gap| gap.contains("/etc/subuid has no allocation")),
         "{:?}",
         report.gaps
+    );
+}
+
+#[tokio::test]
+async fn the_probe_covers_every_root_of_two_pairs() {
+    let root = populated();
+    let storage = plan_for(&root, vec![existing_pair(&root, "extra")]);
+    let allow = roots_of(&storage);
+    let owner = super::owner_of(&root.path().join("projects").display().to_string());
+    let (run, _) = fake_run(probe_answers(
+        project_json(true, &allow),
+        image_json(&contract(1000, 1000)),
+    ));
+    let mut config = config();
+    config.egress.mode = EgressMode::Open;
+    let sandbox = with_storage(config, storage, host_facts(owner), run, None);
+
+    let report = sandbox.probe().await.expect("the host is configured");
+    assert!(report.gaps.is_empty(), "{:?}", report.gaps);
+}
+
+#[tokio::test]
+async fn the_probe_reports_an_extra_root_missing_from_the_allowlist() {
+    let root = populated();
+    let extra = existing_pair(&root, "extra");
+    let storage = plan_for(&root, vec![extra.clone()]);
+    let owner = super::owner_of(&root.path().join("projects").display().to_string());
+    let (run, _) = fake_run(probe_answers(
+        project_json(true, &project_roots(&root)),
+        image_json(&contract(1000, 1000)),
+    ));
+    let mut config = config();
+    config.egress.mode = EgressMode::Open;
+    let sandbox = with_storage(config, storage, host_facts(owner), run, None);
+
+    let report = sandbox.probe().await.expect("the host is reachable");
+    assert!(
+        report
+            .gaps
+            .iter()
+            .any(|gap| gap.contains(&extra.project_root)),
+        "{:?}",
+        report.gaps
+    );
+    assert!(
+        report.gaps.iter().any(|gap| gap.contains(&extra.state_dir)),
+        "{:?}",
+        report.gaps
+    );
+}
+
+#[test]
+fn a_root_with_another_owner_is_a_gap() {
+    let roots = [
+        (
+            "/srv/first",
+            Owner {
+                uid: 1000,
+                gid: 1000,
+            },
+        ),
+        (
+            "/srv/second",
+            Owner {
+                uid: 1001,
+                gid: 1001,
+            },
+        ),
+        (
+            "/srv/third",
+            Owner {
+                uid: 1000,
+                gid: 1000,
+            },
+        ),
+        (
+            "/srv/fourth",
+            Owner {
+                uid: 1002,
+                gid: 1002,
+            },
+        ),
+    ];
+
+    let gaps = owner_gaps(&roots);
+
+    assert_eq!(gaps.len(), 2);
+    assert!(gaps[0].contains("/srv/second"), "{gaps:?}");
+    assert!(gaps[0].contains("1001:1001"), "{gaps:?}");
+    assert!(gaps[0].contains("/srv/first"), "{gaps:?}");
+    assert!(gaps[0].contains("1000:1000"), "{gaps:?}");
+    assert!(gaps[1].contains("/srv/fourth"), "{gaps:?}");
+    assert!(gaps[1].contains("1002:1002"), "{gaps:?}");
+}
+
+#[test]
+fn a_project_and_state_root_across_pairs_with_different_owners_is_a_gap() {
+    let roots = [
+        (
+            "/srv/one/projects",
+            Owner {
+                uid: 1000,
+                gid: 1000,
+            },
+        ),
+        (
+            "/srv/one/state",
+            Owner {
+                uid: 1001,
+                gid: 1001,
+            },
+        ),
+        (
+            "/srv/two/projects",
+            Owner {
+                uid: 1000,
+                gid: 1000,
+            },
+        ),
+        (
+            "/srv/two/state",
+            Owner {
+                uid: 1001,
+                gid: 1001,
+            },
+        ),
+    ];
+
+    let gaps = owner_gaps(&roots);
+
+    assert_eq!(gaps.len(), 2, "{gaps:?}");
+    assert!(
+        gaps.iter().any(|gap| gap.contains("/srv/one/state")),
+        "{gaps:?}"
+    );
+    assert!(
+        gaps.iter().any(|gap| gap.contains("/srv/two/state")),
+        "{gaps:?}"
+    );
+}
+
+#[test]
+fn a_root_that_is_not_mounted_has_no_owner() {
+    assert!(super::owner_of_existing("/nonexistent/errand/root").is_none());
+    assert!(super::owner_of_existing("/").is_some());
+}
+
+async fn probe_gaps_with_extra_state(root: &TempDir, state_root: &str) -> Vec<String> {
+    let project = root.path().join("extra-projects");
+    std::fs::create_dir_all(&project).expect("an extra project root");
+    let extra = pair(&project.display().to_string(), state_root, false);
+    let storage = plan_for(root, vec![extra]);
+    let allow = roots_of(&storage);
+    let owner = super::owner_of(&root.path().join("projects").display().to_string());
+    let (run, _) = fake_run(probe_answers(
+        project_json(true, &allow),
+        image_json(&contract(1000, 1000)),
+    ));
+    let sandbox = with_storage(config(), storage, host_facts(owner), run, Some(broker()));
+    sandbox.probe().await.expect("the host is configured").gaps
+}
+
+#[tokio::test]
+async fn a_probe_accepts_a_broker_socket_path_at_the_limit() {
+    let root = populated();
+    let state = padded_root(root.path(), MAX_UNIX_SOCKET_PATH, probe_tail());
+    assert_eq!(
+        socket_path_len(&probe_socket(&state)),
+        MAX_UNIX_SOCKET_PATH,
+        "the padded state root builds the boundary path"
+    );
+
+    let gaps = probe_gaps_with_extra_state(&root, &state).await;
+    assert!(gaps.is_empty(), "{gaps:?}");
+}
+
+#[tokio::test]
+async fn a_probe_refuses_a_broker_socket_path_over_the_limit() {
+    let root = populated();
+    let state = padded_root(root.path(), MAX_UNIX_SOCKET_PATH + 1, probe_tail());
+    let socket = probe_socket(&state);
+    assert_eq!(socket_path_len(&socket), MAX_UNIX_SOCKET_PATH + 1);
+
+    let gaps = probe_gaps_with_extra_state(&root, &state).await;
+    let gap = gaps
+        .iter()
+        .find(|gap| gap.contains(&state))
+        .expect("the over-long state root is named");
+    assert!(
+        gap.contains(&format!("{} bytes", MAX_UNIX_SOCKET_PATH + 1)),
+        "{gap}"
+    );
+    assert!(
+        gap.contains(&format!("{TOKEN_LENGTH}-byte session id")),
+        "{gap}"
+    );
+    assert!(gap.contains(&socket.display().to_string()), "{gap}");
+}
+
+#[tokio::test]
+async fn a_launch_accepts_a_broker_socket_path_at_the_limit() {
+    let root = populated();
+    let state = padded_root(root.path(), MAX_UNIX_SOCKET_PATH, launch_tail());
+    assert_eq!(
+        socket_path_len(&broker_socket_path(&state)),
+        MAX_UNIX_SOCKET_PATH
+    );
+    let mut launch = launch();
+    launch.state_dir = state;
+    let (run, calls) = fake_run(|_| (1, String::new()));
+    let sandbox = with_storage(
+        config(),
+        plan_for(&root, Vec::new()),
+        host_facts(super::effective_ids()),
+        run,
+        Some(broker()),
+    );
+    sandbox
+        .kage_providers
+        .keep(crate::sandbox::kage_providers::as_installed());
+
+    let error = sandbox
+        .launch(&launch)
+        .await
+        .err()
+        .expect("the create fails after the check");
+
+    assert!(!error.to_string().contains("broker socket path"), "{error}");
+    assert!(
+        !calls.lock().unwrap().is_empty(),
+        "the launch got past the check"
+    );
+}
+
+#[tokio::test]
+async fn a_launch_refuses_a_broker_socket_path_over_the_limit() {
+    let root = populated();
+    let state = padded_root(root.path(), MAX_UNIX_SOCKET_PATH + 1, launch_tail());
+    let socket = broker_socket_path(&state);
+    assert_eq!(socket_path_len(&socket), MAX_UNIX_SOCKET_PATH + 1);
+    let mut launch = launch();
+    launch.state_dir = state;
+    let (run, calls) = fake_run(|_| (0, String::new()));
+    let sandbox = with_storage(
+        config(),
+        plan_for(&root, Vec::new()),
+        host_facts(super::effective_ids()),
+        run,
+        Some(broker()),
+    );
+
+    let error = sandbox
+        .launch(&launch)
+        .await
+        .err()
+        .expect("the path is refused");
+
+    let message = error.to_string();
+    assert!(message.contains(&socket.display().to_string()), "{message}");
+    assert!(
+        message.contains(&format!("{} bytes", MAX_UNIX_SOCKET_PATH + 1)),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("{MAX_UNIX_SOCKET_PATH}-byte limit")),
+        "{message}"
+    );
+    assert!(calls.lock().unwrap().is_empty(), "no command ran");
+}
+
+#[tokio::test]
+async fn a_proxy_launch_without_a_broker_skips_the_socket_check() {
+    let root = populated();
+    let state = padded_root(root.path(), MAX_UNIX_SOCKET_PATH + 20, launch_tail());
+    let mut launch = launch();
+    launch.state_dir = state;
+    let (run, calls) = fake_run(|_| (1, String::new()));
+    let sandbox = with_storage(
+        config(),
+        plan_for(&root, Vec::new()),
+        host_facts(super::effective_ids()),
+        run,
+        None,
+    );
+    sandbox
+        .kage_providers
+        .keep(crate::sandbox::kage_providers::as_installed());
+
+    let error = sandbox
+        .launch(&launch)
+        .await
+        .err()
+        .expect("the create fails after the check");
+
+    assert!(!error.to_string().contains("broker socket path"), "{error}");
+    assert!(
+        !calls.lock().unwrap().is_empty(),
+        "the launch proceeded without the check"
     );
 }
 

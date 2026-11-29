@@ -98,8 +98,8 @@ pub enum StartError {
 /// under `egress.mode = proxy`: a session gets a listener and nonces of its
 /// own at launch, under either backend. `built_in` is the host store's definitions of each
 /// defined provider's models, which either backend writes under an entry
-/// naming one. `storage` is the plan whose primary pair names the roots the
-/// backend is built with.
+/// naming one. `storage` is the plan naming the roots a backend places and
+/// mounts sessions under, with its primary pair used where one root is needed.
 #[expect(clippy::needless_pass_by_value)]
 pub fn create_sandbox(
     config: &Config,
@@ -130,8 +130,7 @@ pub fn create_sandbox(
         SandboxBackend::Incus => Backend::Incus(Arc::new(IncusSandbox::new(
             config.sandbox.clone(),
             log,
-            storage.primary().project_root.clone(),
-            storage.primary().state_dir.clone(),
+            Arc::clone(&storage),
             crate::sandbox::incus::HostFacts::read(),
             run_incus_arc(),
             built_in,

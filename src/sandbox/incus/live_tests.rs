@@ -83,6 +83,18 @@ fn launching(session: &str, project: &str, state: &str) -> SandboxLaunch {
     }
 }
 
+fn plan_for(project_root: &str, state_root: &str) -> Arc<crate::storage::Plan> {
+    Arc::new(crate::storage::Plan::from_pairs(
+        crate::storage::Pair {
+            project_root: project_root.to_owned(),
+            state_dir: state_root.to_owned(),
+            primary: true,
+        },
+        Vec::new(),
+        Arc::new(crate::storage::SystemProbe),
+    ))
+}
+
 fn incus(project: &str, args: &[&str]) -> std::process::Output {
     Command::new("incus")
         .args(["--force-local", "--project", project])
@@ -114,11 +126,11 @@ async fn a_session_is_created_configured_entered_and_stopped() {
         LogFields::new(),
         Arc::new(|level, line| eprintln!("[{level:?}] {line}")),
     );
+    let storage = plan_for(&project_root, &state_root);
     let sandbox = IncusSandbox::new(
         config(project.clone(), image),
         log,
-        project_root.clone(),
-        state_root.clone(),
+        storage,
         HostFacts::read(),
         run_incus_arc(),
         BTreeMap::new(),

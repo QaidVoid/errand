@@ -35,6 +35,8 @@ use crate::sandbox::egress::{
 };
 use crate::sandbox::kage_providers::{KageProviders, Probed};
 use crate::sandbox::spawn::spawn_agent;
+use crate::session::ids::TOKEN_LENGTH;
+use crate::storage::Plan;
 
 /// The property an image and a golden carry, so the backend knows what the
 /// guest provides before it starts.
@@ -48,6 +50,12 @@ pub const BROKER_MOUNT: &str = "/mnt/errand-broker";
 
 /// The socket inside the broker directory.
 pub const BROKER_SOCKET: &str = "broker.sock";
+
+/// The longest Unix socket path the kernel accepts, in bytes.
+///
+/// The address is a fixed 108-byte field including its terminating NUL, so a
+/// path of this many bytes is the last that fits.
+pub const MAX_UNIX_SOCKET_PATH: usize = 107;
 
 /// Where the environment file waits for the wrapper, in the guest's tmpfs.
 ///
@@ -67,7 +75,7 @@ pub const EXEC_WRAPPER: &str = "/usr/local/bin/errand-exec";
 const INSTANCE_NAME_MAX: usize = 63;
 
 /// The guest uid is the uid and gid the agent runs as.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Owner {
     uid: u32,
     gid: u32,
@@ -124,8 +132,7 @@ pub struct IncusCommandPlan {
 pub struct IncusSandbox {
     settings: LiveSettings,
     log: Logger,
-    project_root: String,
-    state_dir: String,
+    storage: Arc<Plan>,
     host: HostFacts,
     run: Run,
     kage_providers: Probed,
@@ -256,6 +263,28 @@ pub fn idmap(host_uid: u32, host_gid: u32, guest_uid: u32) -> String {
 /// it reaches its broker through.
 pub fn broker_dir(state_dir: &str) -> String {
     format!("{state_dir}.broker")
+}
+
+/// The broker socket a session whose state is `session_state` listens on.
+pub fn broker_socket_path(session_state: &str) -> PathBuf {
+    Path::new(&broker_dir(session_state)).join(BROKER_SOCKET)
+}
+
+/// The byte length of a Unix socket path.
+fn socket_path_len(path: &Path) -> usize {
+    use std::os::unix::ffi::OsStrExt;
+
+    path.as_os_str().as_bytes().len()
+}
+
+/// The path and its length when it is too long for a Unix socket.
+fn socket_path_problem(path: &Path) -> Result<(), (PathBuf, usize)> {
+    let length = socket_path_len(path);
+    if length > MAX_UNIX_SOCKET_PATH {
+        Err((path.to_path_buf(), length))
+    } else {
+        Ok(())
+    }
 }
 
 /// The tmpfs mounts a session gets, in the size syntax the kernel reads.
@@ -396,6 +425,34 @@ fn owner_of(path: &str) -> Owner {
         },
         Err(_) => effective_ids(),
     }
+}
+
+/// The owner of a root that exists, or none when it is not mounted.
+fn owner_of_existing(path: &str) -> Option<Owner> {
+    use std::os::unix::fs::MetadataExt;
+
+    std::fs::metadata(path).ok().map(|info| Owner {
+        uid: info.uid(),
+        gid: info.gid(),
+    })
+}
+
+/// A gap for every existing root whose owner differs from the first root's.
+fn owner_gaps(roots: &[(&str, Owner)]) -> Vec<String> {
+    let Some((first, first_owner)) = roots.first() else {
+        return Vec::new();
+    };
+    roots
+        .iter()
+        .skip(1)
+        .filter(|(_, owner)| owner != first_owner)
+        .map(|(root, owner)| {
+            format!(
+                "{root} is owned by {}:{} but {first} by {}:{}, and one idmap cannot map both",
+                owner.uid, owner.gid, first_owner.uid, first_owner.gid
+            )
+        })
+        .collect()
 }
 
 /// The daemon's effective uid and gid, read from the process the kernel
@@ -571,15 +628,10 @@ fn cgroup_gaps(host: &HostFacts) -> Vec<String> {
 
 impl IncusSandbox {
     /// A backend over the installed Incus client.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the backend is built once, with the host facts it reads"
-    )]
     pub fn new(
         config: SandboxConfig,
         log: Logger,
-        project_root: String,
-        state_dir: String,
+        storage: Arc<Plan>,
         host: HostFacts,
         run: Run,
         built_in: BTreeMap<String, Vec<Value>>,
@@ -592,8 +644,7 @@ impl IncusSandbox {
                 built_in,
             }),
             log,
-            project_root,
-            state_dir,
+            storage,
             host,
             run,
             kage_providers: Probed::default(),
@@ -975,8 +1026,20 @@ impl IncusSandbox {
             })?;
         self.kage_providers.keep(kage_providers.clone());
 
-        let owner = owner_of(&self.project_root);
-        let mut gaps = Vec::new();
+        let roots: Vec<&str> = self
+            .storage
+            .pairs()
+            .flat_map(|pair| [pair.project_root.as_str(), pair.state_dir.as_str()])
+            .collect();
+        let existing: Vec<(&str, Owner)> = roots
+            .iter()
+            .filter_map(|root| owner_of_existing(root).map(|owner| (*root, owner)))
+            .collect();
+        let owner = existing.first().map_or_else(
+            || owner_of(&self.storage.primary().project_root),
+            |(_, owner)| *owner,
+        );
+        let mut gaps = owner_gaps(&existing);
         if contract.guest_uid != incus.guest_uid {
             gaps.push(format!(
                 "{source} runs the agent as uid {} but sandbox.incus.guestUid is {}",
@@ -989,18 +1052,23 @@ impl IncusSandbox {
                 contract.docker_gid, incus.guest_uid
             ));
         }
-        gaps.extend(project_gaps(
-            &project_config,
-            owner,
-            &[&self.project_root, &self.state_dir],
-        ));
+        gaps.extend(project_gaps(&project_config, owner, &roots));
         gaps.extend(idmap_gaps(owner, &self.host));
-        let state_owner = owner_of(&self.state_dir);
-        if state_owner.uid != owner.uid || state_owner.gid != owner.gid {
-            gaps.push(format!(
-                "the state directory is owned by {}:{} but the project directory by {}:{}, and one idmap cannot map both",
-                state_owner.uid, state_owner.gid, owner.uid, owner.gid
-            ));
+        if config.egress.mode == EgressMode::Proxy && settings.broker.is_some() {
+            let id = "0".repeat(TOKEN_LENGTH);
+            for pair in self.storage.pairs() {
+                let session_state = Path::new(&pair.state_dir).join(&id);
+                let session_state = session_state.to_string_lossy();
+                let socket = broker_socket_path(&session_state);
+                if let Err((path, length)) = socket_path_problem(&socket) {
+                    gaps.push(format!(
+                        "the broker socket for {} and {} with a {TOKEN_LENGTH}-byte session id is {} at {length} bytes, over the {MAX_UNIX_SOCKET_PATH}-byte limit",
+                        pair.project_root,
+                        pair.state_dir,
+                        path.display()
+                    ));
+                }
+            }
         }
         gaps.extend(cgroup_gaps(&self.host));
 
@@ -1094,7 +1162,16 @@ impl IncusSandbox {
         let project = incus.project.clone();
         let name = instance_name(&launch.session_id);
         let proxy = config.egress.mode == EgressMode::Proxy;
-        let socket = PathBuf::from(broker_dir(&launch.state_dir)).join(BROKER_SOCKET);
+        let socket = broker_socket_path(&launch.state_dir);
+        if proxy
+            && settings.broker.is_some()
+            && let Err((path, length)) = socket_path_problem(&socket)
+        {
+            return Err(SandboxLaunchError(format!(
+                "the broker socket path {} is {length} bytes, over the {MAX_UNIX_SOCKET_PATH}-byte limit",
+                path.display()
+            )));
+        }
         let listen = if proxy {
             BrokerListen::Unix {
                 path: socket,
@@ -1414,7 +1491,8 @@ impl IncusSandbox {
     /// the paths themselves are left, empty, for the daemon to remove. The
     /// guest is deleted whether or not the delete worked.
     pub async fn remove_as_guest(&self, paths: &[PathBuf]) -> Result<(), String> {
-        let inside = in_sweep_guest(paths, &self.state_dir, &self.project_root)?;
+        let primary = self.storage.primary();
+        let inside = in_sweep_guest(paths, &primary.state_dir, &primary.project_root)?;
         if inside.is_empty() {
             return Ok(());
         }
@@ -1423,7 +1501,7 @@ impl IncusSandbox {
         let incus = &settings.sandbox.incus;
         let project = incus.project.as_str();
         let name = sandbox_name("sweep");
-        let owner = owner_of(&self.project_root);
+        let owner = owner_of(&primary.project_root);
         let command = |args: &[&str]| {
             let mut command = base(project);
             command.extend(args.iter().map(|arg| (*arg).to_owned()));
@@ -1433,8 +1511,8 @@ impl IncusSandbox {
         let _ = self.call(&delete).await;
 
         let idmap = idmap(owner.uid, owner.gid, incus.guest_uid);
-        let state_source = format!("source={}", self.state_dir);
-        let projects_source = format!("source={}", self.project_root);
+        let state_source = format!("source={}", primary.state_dir);
+        let projects_source = format!("source={}", primary.project_root);
         let mut find = vec!["exec", name.as_str(), "--", "find"];
         find.extend(inside.iter().map(String::as_str));
         find.extend(["-mindepth", "1", "-ignore_readdir_race", "-delete"]);
