@@ -270,6 +270,10 @@ async fn start_upstream(seen: Arc<Mutex<BTreeMap<String, String>>>, key: &'stati
             let mut seen = seen.lock().unwrap();
             seen.insert(key.to_owned(), header("authorization"));
             seen.insert(format!("{key}/x-api-key"), header("x-api-key"));
+            seen.insert(
+                format!("{key}/cf-aig-authorization"),
+                header("cf-aig-authorization"),
+            );
             (
                 [(axum::http::header::CONTENT_TYPE, "application/json")],
                 "{}",
@@ -2994,6 +2998,73 @@ async fn repeated_calls_without_the_key_are_recorded_once_a_minute() {
         "{}",
         warned[1]
     );
+}
+
+/// A provider declaring `header:cf-aig-authorization`, started through the
+/// session broker template, takes the stand-in in that one header and sends
+/// the real key there alone. The stand-in and any other credential the
+/// session may have sent stay at the broker, and a call keyed elsewhere is
+/// told which header the route takes.
+#[tokio::test]
+async fn custom_header_end_to_end() {
+    let definition = json!({ "placement": "header:cf-aig-authorization" });
+    let policy = RoutePolicy::of("custom", &definition).expect("a custom header route");
+    assert_eq!(
+        policy.placement,
+        Placement::Header("cf-aig-authorization".to_owned())
+    );
+
+    let seen: Arc<Mutex<BTreeMap<String, String>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let upstream_port = start_upstream(Arc::clone(&seen), "custom").await;
+    let mut template = template_for(upstream_port, silent());
+    template.providers[0].policy = policy;
+    let started = template
+        .start("s-custom", None, BrokerListen::Tcp)
+        .await
+        .expect("a broker");
+    let nonce = started.nonces["zai"].clone();
+    let url = format!("http://127.0.0.1:{}/provider/zai/chat", started.port);
+
+    let refused = reqwest::Client::new()
+        .post(&url)
+        .header("authorization", format!("Bearer {nonce}"))
+        .body("{}")
+        .send()
+        .await
+        .expect("answered");
+    assert_eq!(refused.status().as_u16(), 401);
+    assert!(
+        refused
+            .text()
+            .await
+            .expect("a body")
+            .contains("cf-aig-authorization")
+    );
+    assert!(seen.lock().unwrap().is_empty());
+
+    let answered = reqwest::Client::new()
+        .post(&url)
+        .header("cf-aig-authorization", &nonce)
+        .header("authorization", "Bearer another-credential")
+        .header("x-api-key", "another-credential")
+        .body("{}")
+        .send()
+        .await
+        .expect("answered");
+    assert_eq!(answered.status().as_u16(), 200);
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.get("custom").map(String::as_str), Some(""));
+    assert_eq!(seen.get("custom/x-api-key").map(String::as_str), Some(""));
+    assert_eq!(
+        seen.get("custom/cf-aig-authorization").map(String::as_str),
+        Some("the-real-key")
+    );
+    let upstream = format!("{seen:?}");
+    assert!(upstream.contains("the-real-key"), "{upstream}");
+    for leaked in [nonce.as_str(), "another-credential"] {
+        assert!(!upstream.contains(leaked), "{leaked} reached the upstream");
+    }
 }
 
 /// A header value that is not text is forwarded as it was sent, not blanked.
