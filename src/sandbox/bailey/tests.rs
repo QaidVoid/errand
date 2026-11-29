@@ -219,6 +219,95 @@ async fn a_tool_that_refuses_the_generated_policy_is_caught_at_startup() {
     assert!(error.to_string().contains("does not accept the policy"));
 }
 
+/// A build that cannot run the isolated probe is refused once at startup,
+/// through the error the daemon turns into a refusal, rather than failing
+/// every session at launch.
+#[tokio::test]
+async fn startup_probe_refuses_bad_build() {
+    let root = TempDir::new().expect("a temporary directory");
+    let mut answers = BTreeMap::new();
+    answers.insert(
+        "run".to_owned(),
+        (
+            Some(1),
+            None,
+            Some("the isolated build cannot apply a policy".to_owned()),
+        ),
+    );
+    let (run, calls) = fake_run(answers);
+    let sandbox = bailey_with(
+        &config(),
+        &root.path().to_string_lossy(),
+        run,
+        BaileyOptions {
+            lookup: Some(Arc::new(fake_agent)),
+            kage: Some(fake_kage(0, INSTALLED_JSON).0),
+            ..BaileyOptions::default()
+        },
+    );
+
+    let error = sandbox
+        .probe()
+        .await
+        .expect_err("a bad isolated build is refused at startup");
+    assert!(
+        error.to_string().contains("does not accept the policy"),
+        "{error}"
+    );
+
+    let policy = root
+        .path()
+        .join("probe/shape.toml")
+        .to_string_lossy()
+        .into_owned();
+    let expected: Vec<String> = [
+        "run",
+        "--isolate",
+        "--config",
+        policy.as_str(),
+        "--profile",
+        "ai-agent",
+        "--quiet",
+        "--",
+        "true",
+    ]
+    .iter()
+    .map(|part| (*part).to_owned())
+    .collect();
+    assert!(
+        calls.lock().unwrap().contains(&expected),
+        "the failed call was not the isolated probe"
+    );
+
+    let backend = crate::sandbox::Backend::Bailey(Arc::new(sandbox));
+    let daemon_config = crate::config::validate::validate_config(&serde_json::json!({
+        "chat": {
+            "token": "a.token.value",
+            "channelId": "chan",
+            "allowedUserIds": ["owner"],
+        },
+        "agent": {
+            "provider": "anthropic",
+            "providers": {
+                "anthropic": {
+                    "credentialName": "ANTHROPIC_API_KEY",
+                    "credential": "secret",
+                },
+            },
+        },
+        "projectRoot": root.path().join("projects").to_string_lossy().into_owned(),
+        "stateDir": root.path().join("state").to_string_lossy().into_owned(),
+    }))
+    .expect("a valid daemon configuration");
+    let refused = crate::daemon::probe_sandbox(&backend, &daemon_config, &silent())
+        .await
+        .expect_err("the daemon refuses to start");
+    assert!(
+        matches!(refused, crate::daemon::StartError::Unavailable(_)),
+        "{refused}"
+    );
+}
+
 #[tokio::test]
 async fn the_probe_writes_its_policy_under_the_daemons_state_not_the_project() {
     let root = TempDir::new().expect("a temporary directory");
