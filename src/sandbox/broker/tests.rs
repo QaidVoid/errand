@@ -357,37 +357,37 @@ fn a_nonce_in_either_key_header_is_this_session() {
     assert!(carries_nonce(
         &keyed("authorization", "Bearer n"),
         "n",
-        Placement::Either
+        &Placement::Either
     ));
     assert!(carries_nonce(
         &keyed("authorization", "n"),
         "n",
-        Placement::Either
+        &Placement::Either
     ));
     assert!(carries_nonce(
         &keyed("x-api-key", "n"),
         "n",
-        Placement::Either
+        &Placement::Either
     ));
     assert!(carries_nonce(
         &keyed("x-api-key", "Bearer n"),
         "n",
-        Placement::Either
+        &Placement::Either
     ));
     assert!(!carries_nonce(
         &keyed("authorization", "Bearer x"),
         "n",
-        Placement::Either
+        &Placement::Either
     ));
     assert!(!carries_nonce(
         &keyed("x-api-key", "x"),
         "n",
-        Placement::Either
+        &Placement::Either
     ));
     assert!(!carries_nonce(
         &axum::http::HeaderMap::new(),
         "n",
-        Placement::Either
+        &Placement::Either
     ));
 }
 
@@ -1294,6 +1294,39 @@ fn provider_forwarding_preserves_authority_path_query_and_replaces_credentials()
     assert_eq!(forwarded.headers()["authorization"], "Bearer operator-key");
     assert_eq!(forwarded.headers()["x-api-key"], "operator-key");
     assert!(!forwarded.headers().contains_key("host"));
+}
+
+/// A stand-in sent in a custom key header stops at the broker: the upstream
+/// gets that header once, holding the real key and nothing from the session.
+#[test]
+fn custom_header_stand_in_is_not_forwarded() {
+    let mut route = provider_route("/provider/custom", "https://api.example.com/v1");
+    route.policy.placement = Placement::Header("x-provider-key".to_owned());
+    let state = provider_state(vec![route.clone()]);
+    let request = http::Request::builder()
+        .uri("/provider/custom/messages")
+        .header("x-provider-key", "session-nonce")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let target = super::provider_target(&route, "/messages", None).unwrap();
+
+    let forwarded = super::build_forwarded(&state, request, &route, &target, &Arc::default())
+        .build()
+        .unwrap();
+
+    let values: Vec<_> = forwarded
+        .headers()
+        .get_all("x-provider-key")
+        .iter()
+        .collect();
+    assert_eq!(values, ["operator-key"]);
+    let stand_in = b"session-nonce";
+    assert!(!forwarded.headers().values().any(|value| {
+        value
+            .as_bytes()
+            .windows(stand_in.len())
+            .any(|window| window == stand_in)
+    }));
 }
 
 /// The upstream is asked for an answer it has not compressed, whatever the
@@ -2461,7 +2494,7 @@ async fn a_declared_placement_is_the_only_header_either_way() {
         (Placement::Bearer, "authorization", "x-api-key"),
     ] {
         let (mut broker, port, seen, _) = policed(RoutePolicy {
-            placement,
+            placement: placement.clone(),
             capabilities: Capabilities::Any,
             strict: false,
         })

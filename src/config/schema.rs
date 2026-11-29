@@ -264,12 +264,14 @@ pub struct AgentConfig {
     /// `POST /music/generations`, in the same three shapes. It needs a kage
     /// newer than 0.5.1.
     ///
-    /// On a brokered provider, `placement` (`bearer` or `x-api-key`) says
-    /// which header its key travels in, following an explicit `kind` when
-    /// left out, and `capabilities`, a list of `method` and `path` or `"*"`,
-    /// says which calls the key may make. A list only warns until
-    /// `strictCapabilities` is `true`; the sandboxing page describes both. A
-    /// key that reads as a misspelling of one of these three is refused.
+    /// On a brokered provider, `placement` (`bearer`, `x-api-key`, or
+    /// `header:<name>`) says which header its key travels in, following an
+    /// explicit `kind` when left out, and `capabilities`, a list of `method`
+    /// and `path` or `"*"`, says which calls the key may make. A custom name
+    /// must be a valid header name and must not be one the broker uses for its
+    /// own, such as `authorization` or a hop-by-hop header. A list only warns
+    /// until `strictCapabilities` is `true`; the sandboxing page describes
+    /// both. A key that reads as a misspelling of one of these is refused.
     /// Any other key errand does not read is ignored.
     ///
     /// A provider entry may instead be marked `extension: true`, which means
