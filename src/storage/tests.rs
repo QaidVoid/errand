@@ -463,7 +463,7 @@ fn a_plan_without_storage_ignores_live_storage_and_probes_nothing() {
     let live = configuration_with(
         PRIMARY_PROJECT,
         PRIMARY_STATE,
-        false,
+        true,
         &[(EXTRA_PROJECT, EXTRA_STATE, false)],
     );
     let (plan, probe) = plan_logged(&config, &[]);
@@ -1273,6 +1273,23 @@ fn a_pair_added_on_reload_is_ignored() {
 
     let placed = plan.place(&live, 0).expect("the startup extra has room");
     assert_eq!(placed.project_root, EXTRA_PROJECT);
+
+    let live_plan = plan_with(
+        &live,
+        &[
+            ("/", stat(ROOT_DEVICE, 0)),
+            (PRIMARY_PROJECT, stat(10, PAIR_RESERVE_BYTES + 10)),
+            (PRIMARY_STATE, stat(10, SHARED_STATE_RESERVE_BYTES + 10)),
+            (EXTRA_PROJECT, stat(2, PAIR_RESERVE_BYTES + 100)),
+            (EXTRA_STATE, stat(2, PAIR_RESERVE_BYTES + 100)),
+            (OTHER_PROJECT, stat(3, PAIR_RESERVE_BYTES + 100_000)),
+            (OTHER_STATE, stat(3, PAIR_RESERVE_BYTES + 100_000)),
+        ],
+    );
+    let placed = live_plan
+        .place(&live, 0)
+        .expect("the pair added on reload has room once a plan includes it");
+    assert_eq!(placed.project_root, OTHER_PROJECT);
 }
 
 #[test]

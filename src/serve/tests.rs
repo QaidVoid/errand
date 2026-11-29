@@ -784,3 +784,144 @@ fn forge_changes_are_reported_as_affecting_startup_components() {
     assert_eq!(fixed_until_restart(&with_forge, &now), ["forge"]);
     assert!(fixed_until_restart(&started, &now).is_empty());
 }
+
+/// The configuration a root reload test starts from, with one provider.
+fn rooted(state: &std::path::Path) -> crate::config::schema::Config {
+    reloadable(
+        state,
+        &json!({ "first": { "baseUrl": "http://127.0.0.1:8080", "credential": "k" } }),
+    )
+}
+
+/// A storage section with the named roots and their draining flags.
+fn storage(
+    primary_draining: bool,
+    roots: &[(&str, &str, bool)],
+) -> crate::config::schema::StorageConfig {
+    crate::config::schema::StorageConfig {
+        primary_draining,
+        roots: roots
+            .iter()
+            .map(
+                |(project_root, state_dir, draining)| crate::config::schema::StorageRoot {
+                    project_root: (*project_root).to_owned(),
+                    state_dir: (*state_dir).to_owned(),
+                    draining: *draining,
+                },
+            )
+            .collect(),
+    }
+}
+
+#[test]
+fn a_project_root_change_is_reported_as_a_restart_change() {
+    let state = tempfile::tempdir().expect("a temporary directory");
+    let started = rooted(state.path());
+    let mut now = started.clone();
+    now.project_root = "/tmp/another-project-root".to_owned();
+
+    assert_eq!(fixed_until_restart(&started, &now), ["projectRoot"]);
+}
+
+#[test]
+fn adding_or_removing_storage_is_reported_as_a_restart_change() {
+    let state = tempfile::tempdir().expect("a temporary directory");
+    let started = rooted(state.path());
+    let mut added = started.clone();
+    added.storage = Some(storage(false, &[]));
+
+    assert_eq!(fixed_until_restart(&started, &added), ["storage.roots"]);
+    assert_eq!(fixed_until_restart(&added, &started), ["storage.roots"]);
+}
+
+#[test]
+fn changing_the_root_set_is_reported_as_a_restart_change() {
+    let state = tempfile::tempdir().expect("a temporary directory");
+    let mut started = rooted(state.path());
+    started.storage = Some(storage(
+        false,
+        &[
+            ("/srv/a/projects", "/srv/a/state", false),
+            ("/srv/b/projects", "/srv/b/state", false),
+        ],
+    ));
+
+    let mut removed = started.clone();
+    removed.storage = Some(storage(
+        false,
+        &[("/srv/a/projects", "/srv/a/state", false)],
+    ));
+    assert_eq!(fixed_until_restart(&started, &removed), ["storage.roots"]);
+
+    let mut added = started.clone();
+    added.storage = Some(storage(
+        false,
+        &[
+            ("/srv/a/projects", "/srv/a/state", false),
+            ("/srv/b/projects", "/srv/b/state", false),
+            ("/srv/c/projects", "/srv/c/state", false),
+        ],
+    ));
+    assert_eq!(fixed_until_restart(&started, &added), ["storage.roots"]);
+
+    let mut reordered = started.clone();
+    reordered.storage = Some(storage(
+        false,
+        &[
+            ("/srv/b/projects", "/srv/b/state", false),
+            ("/srv/a/projects", "/srv/a/state", false),
+        ],
+    ));
+    assert_eq!(fixed_until_restart(&started, &reordered), ["storage.roots"]);
+
+    let mut moved = started.clone();
+    moved.storage = Some(storage(
+        false,
+        &[
+            ("/srv/a/projects", "/srv/a/state", false),
+            ("/srv/b/projects", "/srv/b/state-moved", false),
+        ],
+    ));
+    assert_eq!(fixed_until_restart(&started, &moved), ["storage.roots"]);
+
+    let mut project_moved = started.clone();
+    project_moved.storage = Some(storage(
+        false,
+        &[
+            ("/srv/a/projects", "/srv/a/state", false),
+            ("/srv/b/projects-moved", "/srv/b/state", false),
+        ],
+    ));
+    assert_eq!(
+        fixed_until_restart(&started, &project_moved),
+        ["storage.roots"]
+    );
+}
+
+#[test]
+fn changing_only_a_roots_draining_flag_is_not_a_restart_change() {
+    let state = tempfile::tempdir().expect("a temporary directory");
+    let mut started = rooted(state.path());
+    started.storage = Some(storage(
+        false,
+        &[("/srv/a/projects", "/srv/a/state", false)],
+    ));
+    let mut now = started.clone();
+    now.storage = Some(storage(false, &[("/srv/a/projects", "/srv/a/state", true)]));
+
+    assert!(fixed_until_restart(&started, &now).is_empty());
+}
+
+#[test]
+fn changing_only_primary_draining_is_not_a_restart_change() {
+    let state = tempfile::tempdir().expect("a temporary directory");
+    let mut started = rooted(state.path());
+    started.storage = Some(storage(
+        false,
+        &[("/srv/a/projects", "/srv/a/state", false)],
+    ));
+    let mut now = started.clone();
+    now.storage = Some(storage(true, &[("/srv/a/projects", "/srv/a/state", false)]));
+
+    assert!(fixed_until_restart(&started, &now).is_empty());
+}

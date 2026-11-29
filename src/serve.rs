@@ -608,6 +608,8 @@ fn fixed_until_restart(started: &Config, now: &Config) -> Vec<&'static str> {
         ("web", started.web != now.web),
         ("forge", started.forge != now.forge),
         ("stateDir", started.state_dir != now.state_dir),
+        ("projectRoot", started.project_root != now.project_root),
+        ("storage.roots", roots_changed(started, now)),
         (
             "sandbox.backend",
             started.sandbox.backend != now.sandbox.backend,
@@ -618,6 +620,25 @@ fn fixed_until_restart(started: &Config, now: &Config) -> Vec<&'static str> {
     .filter(|(_, changed)| *changed)
     .map(|(name, _)| name)
     .collect()
+}
+
+/// Whether a reload changes the set of roots the daemon placed its plan on.
+///
+/// Draining is live and is not part of this: a root that starts or stops
+/// draining keeps its place. Adding or removing the storage section is a
+/// change even with no roots, because it changes whether placement probes
+/// and applies the shared reserve.
+fn roots_changed(started: &Config, now: &Config) -> bool {
+    match (&started.storage, &now.storage) {
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+        (Some(started), Some(now)) => {
+            started.roots.len() != now.roots.len()
+                || started.roots.iter().zip(&now.roots).any(|(started, now)| {
+                    started.project_root != now.project_root || started.state_dir != now.state_dir
+                })
+        }
+    }
 }
 
 /// Puts the reloaded file's sandbox section, broker routes, and store models
