@@ -216,7 +216,18 @@ async fn a_tool_that_refuses_the_generated_policy_is_caught_at_startup() {
     );
 
     let error = sandbox.probe().await.expect_err("refused");
-    assert!(error.to_string().contains("does not accept the policy"));
+    assert!(
+        error
+            .to_string()
+            .contains("failed the --isolate policy probe"),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("unknown key: resources.file_max"),
+        "{error}"
+    );
 }
 
 /// A build that cannot run the isolated probe is refused once at startup,
@@ -251,7 +262,9 @@ async fn startup_probe_refuses_bad_build() {
         .await
         .expect_err("a bad isolated build is refused at startup");
     assert!(
-        error.to_string().contains("does not accept the policy"),
+        error
+            .to_string()
+            .contains("failed the --isolate policy probe"),
         "{error}"
     );
 
@@ -430,6 +443,126 @@ async fn the_startup_probe_uses_the_offline_profile_when_the_network_is_off() {
 
     let written = std::fs::read_to_string(&policy).expect("the probe policy");
     assert!(!written.contains("egress_allow"), "{written}");
+}
+
+/// A failed isolated probe names the program on its own, the path PATH
+/// resolved it to, the first version line and the first error line. Doctor
+/// passed, so the refusal must not call the tool missing or blame doctor,
+/// and a libc hint must wait for the version output to name one.
+#[tokio::test]
+async fn refusal_names_binary_and_error() {
+    let root = TempDir::new().expect("a temporary directory");
+    let mut answers = BTreeMap::new();
+    answers.insert(
+        "--version".to_owned(),
+        (
+            Some(0),
+            Some(
+                "bailey 0.2.3, built for x86_64-unknown-linux-gnu\n\
+                 a trailing line from the build metadata"
+                    .to_owned(),
+            ),
+            None,
+        ),
+    );
+    answers.insert(
+        "run".to_owned(),
+        (
+            Some(3),
+            None,
+            Some("error: isolation unavailable\nsecond line".to_owned()),
+        ),
+    );
+    let (run, calls) = fake_run(answers);
+    let lookup: crate::sandbox::runtime::Lookup =
+        Arc::new(|name| (name == "bailey").then(|| "/usr/local/bin/bailey".to_owned()));
+    let sandbox = bailey_with(
+        &config(),
+        &root.path().to_string_lossy(),
+        run,
+        BaileyOptions {
+            lookup: Some(lookup),
+            ..BaileyOptions::default()
+        },
+    );
+
+    let error = sandbox
+        .probe()
+        .await
+        .expect_err("a bad isolated build is refused at startup")
+        .to_string();
+
+    let probe_line = error
+        .lines()
+        .find(|line| line.contains("--isolate"))
+        .expect("the isolated probe refusal");
+    assert!(
+        probe_line.split_whitespace().any(|word| word == "bailey"),
+        "the refusal does not name bailey on its own: {error}"
+    );
+    assert!(probe_line.contains("/usr/local/bin/bailey"), "{error}");
+    assert!(
+        error.contains(
+            "bailey --version answered: bailey 0.2.3, built for x86_64-unknown-linux-gnu"
+        ),
+        "{error}"
+    );
+    assert!(
+        !error.contains("a trailing line from the build metadata"),
+        "{error}"
+    );
+    assert!(error.contains("error: isolation unavailable"), "{error}");
+    assert!(!error.contains("second line"), "{error}");
+    assert!(error.contains("--isolate"), "{error}");
+    assert!(!error.contains("not installed"), "{error}");
+    assert!(!error.contains("doctor failed"), "{error}");
+    assert!(!error.contains("use a glibc build"), "{error}");
+    assert!(!error.contains("musl"), "{error}");
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call[0] == "--version")
+            .count(),
+        1
+    );
+}
+
+/// When the version output names musl itself, the refusal points at a glibc
+/// asset. A version string that only looks old must not trigger that hint.
+#[tokio::test]
+async fn a_libc_hint_waits_for_the_version_output_to_name_it() {
+    let root = TempDir::new().expect("a temporary directory");
+    for (version, named) in [
+        ("bailey 0.2.3 (x86_64-unknown-linux-musl)", true),
+        ("bailey 0.2.3 (x86_64-unknown-linux-gnu)", false),
+    ] {
+        let mut answers = BTreeMap::new();
+        answers.insert(
+            "--version".to_owned(),
+            (Some(0), Some(version.to_owned()), None),
+        );
+        answers.insert(
+            "run".to_owned(),
+            (Some(1), None, Some("bad build".to_owned())),
+        );
+        let (run, _calls) = fake_run(answers);
+        let sandbox = bailey_with(
+            &config(),
+            &root.path().to_string_lossy(),
+            run,
+            BaileyOptions::default(),
+        );
+
+        let error = sandbox
+            .probe()
+            .await
+            .expect_err("a bad isolated build is refused at startup")
+            .to_string();
+
+        assert_eq!(error.contains("glibc"), named, "{error}");
+    }
 }
 
 /// The probe grants the installed agent, not an empty runtime. A build that
