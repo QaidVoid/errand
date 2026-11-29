@@ -35,7 +35,7 @@ use crate::sandbox::policy::{
     TARGET_ONLY_VARIABLES, policy_contents, policy_path,
 };
 use crate::sandbox::runtime::which;
-use crate::sandbox::runtime::{AgentRuntime, Lookup, agent_runtime};
+use crate::sandbox::runtime::{Lookup, agent_runtime};
 use crate::sandbox::spawn::spawn_agent;
 
 /// What the tool prints when it read a policy and then ignored it.
@@ -292,6 +292,28 @@ pub fn bailey_args(
             .map(|_| agent_memory_path()),
     }));
     args
+}
+
+/// The confined command run by both the startup probe and the per-launch
+/// check. Sharing the argv keeps the build accepted at startup the same build
+/// every launch relies on.
+fn probe_args(network: NetworkMode, policy: &str) -> Vec<&str> {
+    let profile = if network == NetworkMode::None {
+        OFFLINE_PROFILE
+    } else {
+        AGENT_PROFILE
+    };
+    vec![
+        "run",
+        "--isolate",
+        "--config",
+        policy,
+        "--profile",
+        profile,
+        "--quiet",
+        "--",
+        "true",
+    ]
 }
 
 /// Confines sessions as host processes.
@@ -716,24 +738,23 @@ impl BaileySandbox {
             provider: "probe".to_owned(),
             ..SandboxLaunch::default()
         };
+        let runtime = agent_runtime(&self.lookup()).unwrap_or_default();
         let resolver = join_resolv(&probe);
         tokio::fs::write(
             &policy,
             policy_contents(&PolicyOptions {
                 launch: &launch,
                 network: config.network,
-                egress_ports: None,
-                // The probe runs `true`, so it needs nothing of the agent
-                // granted.
-                runtime: &AgentRuntime::default(),
+                egress_ports: Some(&config.egress_ports),
+                runtime: &runtime,
                 file_max: &config.file_max,
                 tmp_size: &config.tmp_size,
                 shm_size: &config.shm_size,
                 disk_tmp: config.disk_tmp,
                 resolv_conf: &resolver,
-                extra: None,
-                env: None,
-                path_extra: None,
+                extra: config.policy_extra.as_ref(),
+                env: Self::egress_env(config, None).as_ref(),
+                path_extra: config.path_extra.as_deref(),
             }),
         )
         .await
@@ -743,12 +764,8 @@ impl BaileySandbox {
             .expect("the probe resolver is writable");
 
         let _ = self.call(&["trust", &policy]).await;
-        let result = self
-            .call_in(
-                &["run", "--config", &policy, "--quiet", "--", "true"],
-                Some(&probe),
-            )
-            .await;
+        let args = probe_args(config.network, &policy);
+        let result = self.call_in(&args, Some(&probe)).await;
         let _ = self.call(&["untrust", &policy]).await;
         result.code == 0
     }
@@ -767,24 +784,7 @@ impl BaileySandbox {
         network: NetworkMode,
         policy: &str,
     ) -> Result<(), SandboxLaunchError> {
-        let profile = if network == NetworkMode::None {
-            OFFLINE_PROFILE
-        } else {
-            AGENT_PROFILE
-        };
-        let check = self
-            .call(&[
-                "run",
-                "--isolate",
-                "--config",
-                policy,
-                "--profile",
-                profile,
-                "--quiet",
-                "--",
-                "true",
-            ])
-            .await;
+        let check = self.call(&probe_args(network, policy)).await;
         if check.stderr.contains(NOT_APPLYING) {
             return Err(SandboxLaunchError(format!(
                 "bailey declined to apply the generated policy at {policy}, which would leave \
