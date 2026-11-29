@@ -410,14 +410,11 @@ impl BaileySandbox {
         // Without this, a version too old for the generated policy surfaces as
         // every session failing to launch rather than once at startup, where
         // it is actionable.
-        if !self.accepts_generated_policy(config).await {
+        if let Err(probe) = self.accepts_generated_policy(config).await {
+            let reasons = self.failed_probe_refusal(&probe).await;
             return Err(SandboxUnavailableError {
                 backend: SandboxBackend::Bailey,
-                reasons: vec![
-                    "the installed bailey does not accept the policy this backend writes, which \
-                     needs resources.file_max and relocatable grants; update bailey"
-                        .to_owned(),
-                ],
+                reasons,
             });
         }
 
@@ -723,7 +720,9 @@ impl BaileySandbox {
     /// It rejects a config holding a key it does not know, so a version older
     /// than a feature used here fails every launch. Checking the shape rather
     /// than one key means a later addition is covered by the same check.
-    async fn accepts_generated_policy(&self, config: &SandboxConfig) -> bool {
+    /// A failed run carries the first error line so a refusal can name what
+    /// the tool actually said.
+    async fn accepts_generated_policy(&self, config: &SandboxConfig) -> Result<(), String> {
         let probe_dir = std::path::Path::new(&self.state_root).join("probe");
         let probe = probe_dir.to_string_lossy().into_owned();
         tokio::fs::create_dir_all(&probe_dir)
@@ -767,7 +766,41 @@ impl BaileySandbox {
         let args = probe_args(config.network, &policy);
         let result = self.call_in(&args, Some(&probe)).await;
         let _ = self.call(&["untrust", &policy]).await;
-        result.code == 0
+        if result.code == 0 {
+            Ok(())
+        } else {
+            Err(first_line(&format!("{}\n{}", result.stderr, result.stdout))
+                .unwrap_or_else(|| format!("exited with code {}", result.code)))
+        }
+    }
+
+    /// Builds the startup refusal for a failed isolated probe.
+    ///
+    /// Asks the tool for its version once, then names the program, the path
+    /// PATH resolved it to, the first version line when it answers and the
+    /// first error line from the probe. The doctor already passed, so the
+    /// refusal never calls the tool missing or blames doctor. A musl build is
+    /// named only when the version output names the libc itself.
+    async fn failed_probe_refusal(&self, probe_error: &str) -> Vec<String> {
+        let version = self.call(&["--version"]).await;
+        let combined = format!("{}\n{}", version.stdout, version.stderr);
+        let invocation = self.lookup()("bailey").unwrap_or_else(|| "bailey".to_owned());
+        let mut reasons = vec![format!(
+            "bailey ({invocation}) failed the --isolate policy probe: {probe_error}"
+        )];
+        if let Some(line) = first_line(&combined) {
+            reasons.push(format!("bailey --version answered: {line}"));
+        }
+        let names_libc = combined.to_ascii_lowercase().contains("musl")
+            || combined.to_ascii_lowercase().contains("glibc");
+        if names_libc {
+            reasons.push(
+                "the version output names its libc: use a glibc build of bailey, since a musl \
+                 build cannot apply the generated policy"
+                    .to_owned(),
+            );
+        }
+        reasons
     }
 
     /// Confirms the policy will be applied before a session is started.
@@ -819,6 +852,14 @@ fn join_resolv(root: &str) -> String {
         .join(RESOLV_FILENAME)
         .to_string_lossy()
         .into_owned()
+}
+
+/// The first line a tool answered with, trimmed, when it answered at all.
+fn first_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
