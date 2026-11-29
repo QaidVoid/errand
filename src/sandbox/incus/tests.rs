@@ -17,7 +17,7 @@ use crate::config::schema::{
     EgressConfig, EgressMode, IncusConfig, NetworkMode, SandboxBackend, SandboxConfig,
 };
 use crate::log::{LogFields, Logger};
-use crate::sandbox::backend::{Denials, SandboxLaunch};
+use crate::sandbox::backend::{Denials, SandboxLaunch, disk_tmp_dir};
 use crate::sandbox::broker::{BrokerTemplate, DIAL_TIMEOUT};
 use crate::sandbox::kage_providers::INSTALLED_JSON;
 use crate::sandbox::{IncusStop, Run, RunResult};
@@ -1091,6 +1091,136 @@ fn disk_tmp_mounts_a_disk_at_tmp() {
         devices.contains("source=/state/s-1/tmp path=/tmp"),
         "{devices}"
     );
+}
+
+#[test]
+fn a_second_pair_launch_mounts_the_selected_pair_roots() {
+    let root = populated();
+    let storage = plan_for(&root, vec![existing_pair(&root, "extra")]);
+    let primary = storage.primary().clone();
+    let second = storage.pairs().nth(1).expect("a second pair").clone();
+    let mut launch = launch();
+    launch.project_path = format!("{}/demo", second.project_root);
+    launch.state_dir = format!("{}/s-1", second.state_dir);
+    let mut config = config();
+    config.disk_tmp = true;
+
+    let plan = IncusSandbox::command_plan(
+        &config,
+        &launch,
+        Owner {
+            uid: 1000,
+            gid: 1000,
+        },
+    );
+    let devices = plan
+        .devices
+        .iter()
+        .map(|device| device.join(" "))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    assert!(
+        devices.contains(&format!("source={} path=/workspace", launch.project_path)),
+        "{devices}"
+    );
+    assert!(
+        devices.contains(&format!("source={} path=/state", launch.state_dir)),
+        "{devices}"
+    );
+    assert!(
+        devices.contains(&format!(
+            "source={} path=/mnt/errand-broker",
+            broker_dir(&launch.state_dir)
+        )),
+        "{devices}"
+    );
+    assert!(
+        devices.contains(&format!(
+            "source={} path=/tmp",
+            disk_tmp_dir(&launch.state_dir)
+        )),
+        "{devices}"
+    );
+    assert!(!devices.contains(&primary.project_root), "{devices}");
+    assert!(!devices.contains(&primary.state_dir), "{devices}");
+}
+
+#[tokio::test]
+async fn a_second_pair_launch_passes_the_broker_socket_check() {
+    let root = populated();
+    let storage = plan_for(&root, vec![existing_pair(&root, "extra")]);
+    let second = storage.pairs().nth(1).expect("a second pair").clone();
+    let mut launch = launch();
+    launch.project_path = format!("{}/demo", second.project_root);
+    launch.state_dir = format!("{}/s-1", second.state_dir);
+    assert!(
+        socket_path_len(&broker_socket_path(&launch.state_dir)) <= MAX_UNIX_SOCKET_PATH,
+        "the second state root builds a path the check accepts"
+    );
+    let (run, calls) = fake_run(|_| (1, String::new()));
+    let sandbox = with_storage(
+        config(),
+        storage,
+        host_facts(super::effective_ids()),
+        run,
+        Some(broker()),
+    );
+    sandbox
+        .kage_providers
+        .keep(crate::sandbox::kage_providers::as_installed());
+
+    let error = sandbox
+        .launch(&launch)
+        .await
+        .err()
+        .expect("the create fails after the check");
+
+    assert!(!error.to_string().contains("broker socket path"), "{error}");
+    assert!(
+        !calls.lock().unwrap().is_empty(),
+        "the launch got past the socket check"
+    );
+}
+
+#[test]
+fn the_broker_device_needs_proxy_mode() {
+    let plan = IncusSandbox::command_plan(
+        &config(),
+        &launch(),
+        Owner {
+            uid: 1000,
+            gid: 1000,
+        },
+    );
+    let devices = plan
+        .devices
+        .iter()
+        .map(|device| device.join(" "))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        devices.contains("source=/state/s-1.broker path=/mnt/errand-broker"),
+        "{devices}"
+    );
+
+    let mut open = config();
+    open.egress.mode = EgressMode::Open;
+    let plan = IncusSandbox::command_plan(
+        &open,
+        &launch(),
+        Owner {
+            uid: 1000,
+            gid: 1000,
+        },
+    );
+    let devices = plan
+        .devices
+        .iter()
+        .map(|device| device.join(" "))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!devices.contains("errand-broker"), "{devices}");
 }
 
 #[test]
