@@ -2565,6 +2565,95 @@ async fn no_capabilities_logs_the_entry_and_a_wildcard_is_quiet() {
     broker.close();
 }
 
+/// A placement derived from an explicit `kind` behaves exactly as the
+/// matching declared placement: `openai` as bearer, `anthropic` as x-api-key,
+/// and neither kind as either header.
+#[tokio::test]
+async fn a_derived_placement_matches_its_declared_counterpart() {
+    for (kind, declared, header, other) in [
+        ("openai", "bearer", "authorization", "x-api-key"),
+        ("anthropic", "x-api-key", "x-api-key", "authorization"),
+        ("", "", "authorization", "x-api-key"),
+    ] {
+        let derived = RoutePolicy::of("derived", &json!({ "kind": kind }))
+            .expect("a derived placement")
+            .placement;
+        let explicit = if declared.is_empty() {
+            Placement::Either
+        } else {
+            RoutePolicy::of("explicit", &json!({ "placement": declared }))
+                .expect("a declared placement")
+                .placement
+        };
+        assert_eq!(derived, explicit, "{kind}");
+        if declared.is_empty() {
+            assert_eq!(derived, Placement::Either);
+            continue;
+        }
+
+        let keyed = |name: &str, value: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                name.parse::<axum::http::header::HeaderName>()
+                    .expect("a header name"),
+                value
+                    .parse::<axum::http::header::HeaderValue>()
+                    .expect("a value"),
+            );
+            headers
+        };
+        assert!(
+            carries_nonce(
+                &keyed(header, "the-session-nonce"),
+                "the-session-nonce",
+                &derived
+            ),
+            "{kind}"
+        );
+        assert!(
+            !carries_nonce(
+                &keyed(other, "the-session-nonce"),
+                "the-session-nonce",
+                &derived
+            ),
+            "{kind} accepted the nonce in {other}"
+        );
+
+        let mut route = provider_route("/provider/derived", "https://api.example.com/v1");
+        route.policy.placement = derived.clone();
+        let request = http::Request::builder()
+            .uri("/provider/derived/messages")
+            .header(
+                header,
+                if header == "authorization" {
+                    "Bearer the-session-nonce"
+                } else {
+                    "the-session-nonce"
+                },
+            )
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let target = super::provider_target(&route, "/messages", None).unwrap();
+        let forwarded = super::build_forwarded(
+            &provider_state(vec![route.clone()]),
+            request,
+            &route,
+            &target,
+            &Arc::default(),
+        )
+        .build()
+        .unwrap();
+        let headers = forwarded.headers();
+        if header == "authorization" {
+            assert_eq!(headers["authorization"], "Bearer operator-key");
+            assert!(!headers.contains_key("x-api-key"));
+        } else {
+            assert_eq!(headers["x-api-key"], "operator-key");
+            assert!(!headers.contains_key("authorization"));
+        }
+    }
+}
+
 /// A declared placement takes the nonce only in its own header, says which
 /// when it is elsewhere, and puts the real key only there, whatever else the
 /// session sent.
