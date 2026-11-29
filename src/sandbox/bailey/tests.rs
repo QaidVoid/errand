@@ -241,6 +241,171 @@ async fn the_probe_writes_its_policy_under_the_daemons_state_not_the_project() {
     assert!(trusted.contains(&root.path().to_string_lossy().to_string()));
 }
 
+/// The startup probe must answer for the same isolated build every launch
+/// relies on, rather than a looser run that a broken build could pass.
+#[tokio::test]
+async fn the_startup_probe_uses_the_isolated_launch_argv() {
+    let root = TempDir::new().expect("a temporary directory");
+    let mut config = config();
+    config.egress_ports = vec![8443];
+    let (run, calls) = fake_run(BTreeMap::new());
+    let sandbox = bailey_with(
+        &config,
+        &root.path().to_string_lossy(),
+        run,
+        BaileyOptions::default(),
+    );
+
+    let _ = sandbox.probe().await;
+
+    let policy = root
+        .path()
+        .join("probe")
+        .join("shape.toml")
+        .to_string_lossy()
+        .into_owned();
+    let expected = vec![
+        "run".to_owned(),
+        "--isolate".to_owned(),
+        "--config".to_owned(),
+        policy.clone(),
+        "--profile".to_owned(),
+        "ai-agent".to_owned(),
+        "--quiet".to_owned(),
+        "--".to_owned(),
+        "true".to_owned(),
+    ];
+    let taken = calls.lock().unwrap();
+    assert!(
+        taken.contains(&expected),
+        "the isolated probe argv was not run: {taken:?}"
+    );
+
+    let written = std::fs::read_to_string(&policy).expect("the probe policy");
+    assert!(
+        written.contains("egress_allow = [{ host = \"*\", port = 8443 }]"),
+        "{written}"
+    );
+    assert!(
+        !written.contains("egress_allow = [{ host = \"*\", port = 443 }]"),
+        "{written}"
+    );
+    assert!(
+        written.contains(&format!("file_max = \"{}\"", defaults::FILE_MAX)),
+        "{written}"
+    );
+    assert!(written.contains("tmp_size = \"2g\""), "{written}");
+    assert!(written.contains("shm_size = \"1g\""), "{written}");
+}
+
+/// An offline session reaches no provider, so the probe cannot use the agent
+/// profile that opens egress. A looser probe would accept a build the session
+/// cannot actually run.
+#[tokio::test]
+async fn the_startup_probe_uses_the_offline_profile_when_the_network_is_off() {
+    let root = TempDir::new().expect("a temporary directory");
+    let mut config = config();
+    config.network = NetworkMode::None;
+    let (run, calls) = fake_run(BTreeMap::new());
+    let sandbox = bailey_with(
+        &config,
+        &root.path().to_string_lossy(),
+        run,
+        BaileyOptions::default(),
+    );
+
+    let _ = sandbox.probe().await;
+
+    let policy = root
+        .path()
+        .join("probe")
+        .join("shape.toml")
+        .to_string_lossy()
+        .into_owned();
+    let expected = vec![
+        "run".to_owned(),
+        "--isolate".to_owned(),
+        "--config".to_owned(),
+        policy.clone(),
+        "--profile".to_owned(),
+        "untrusted".to_owned(),
+        "--quiet".to_owned(),
+        "--".to_owned(),
+        "true".to_owned(),
+    ];
+    let taken = calls.lock().unwrap();
+    assert!(
+        taken.contains(&expected),
+        "the offline probe argv was not run: {taken:?}"
+    );
+
+    let written = std::fs::read_to_string(&policy).expect("the probe policy");
+    assert!(!written.contains("egress_allow"), "{written}");
+}
+
+/// The probe grants the installed agent, not an empty runtime. A build that
+/// cannot grant it would otherwise pass startup and fail every launch.
+#[tokio::test]
+async fn the_probe_policy_grants_the_real_agent_runtime() {
+    let root = TempDir::new().expect("a temporary directory");
+    let (run, _calls) = fake_run(BTreeMap::new());
+    let sandbox = bailey_with(
+        &config(),
+        &root.path().to_string_lossy(),
+        run,
+        BaileyOptions {
+            lookup: Some(Arc::new(fake_agent)),
+            ..BaileyOptions::default()
+        },
+    );
+
+    let _ = sandbox.probe().await;
+
+    let written =
+        std::fs::read_to_string(root.path().join("probe/shape.toml")).expect("the probe policy");
+    let read = written
+        .lines()
+        .find(|line| line.starts_with("read = ["))
+        .expect("a read grant");
+    assert!(
+        read.contains("\"/usr/local/bin\""),
+        "the resolved agent directory is not granted: {read}"
+    );
+    let execute = written
+        .lines()
+        .find(|line| line.starts_with("execute = ["))
+        .expect("an execute grant");
+    assert!(
+        execute.contains("\"/usr/local/bin\""),
+        "the resolved agent directory cannot be executed: {execute}"
+    );
+}
+
+/// The per-launch check runs the same isolated command as the startup probe.
+#[tokio::test]
+async fn the_per_launch_check_uses_the_same_isolated_argv() {
+    let (run, calls) = fake_run(BTreeMap::new());
+    let sandbox = bailey_with(&config(), "/state", run, BaileyOptions::default());
+
+    sandbox
+        .verify_policy_applies(NetworkMode::Restricted, "/state/s-1/policy.toml")
+        .await
+        .expect("an applying policy");
+
+    let expected = vec![
+        "run".to_owned(),
+        "--isolate".to_owned(),
+        "--config".to_owned(),
+        "/state/s-1/policy.toml".to_owned(),
+        "--profile".to_owned(),
+        "ai-agent".to_owned(),
+        "--quiet".to_owned(),
+        "--".to_owned(),
+        "true".to_owned(),
+    ];
+    assert_eq!(*calls.lock().unwrap(), [expected]);
+}
+
 #[test]
 fn the_agent_args_lead_with_the_run_and_the_config() {
     let args = bailey_args(&config(), &launch(), "/state/s-1/policy.toml", None);
