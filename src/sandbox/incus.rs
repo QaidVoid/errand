@@ -36,7 +36,7 @@ use crate::sandbox::egress::{
 use crate::sandbox::kage_providers::{KageProviders, Probed};
 use crate::sandbox::spawn::spawn_agent;
 use crate::session::ids::TOKEN_LENGTH;
-use crate::storage::Plan;
+use crate::storage::{Pair, Plan};
 
 /// The property an image and a golden carry, so the backend knows what the
 /// guest provides before it starts.
@@ -363,40 +363,120 @@ fn create_command(incus: &IncusConfig, name: &str) -> Vec<String> {
     command
 }
 
-/// Where each of `paths` sits inside the cleanup guest, which mounts the
-/// state root at `/sweep/state` and the project root at `/sweep/projects`.
+/// Where each of `paths` sits inside the cleanup guest.
 ///
-/// A path under neither, or one that climbs out of its root, is refused
-/// rather than mounted.
-fn in_sweep_guest(
-    paths: &[PathBuf],
-    state_root: &str,
-    project_root: &str,
-) -> Result<Vec<String>, String> {
-    let roots = [
-        ("/sweep/state", state_root),
-        ("/sweep/projects", project_root),
-    ];
+/// Pair `i` mounts its project root at `/sweep/<i>/projects` and its state
+/// root at `/sweep/<i>/state`. A path under none of the available roots, one
+/// that climbs out of its root, or one equal to a root is refused rather than
+/// mounted.
+fn in_sweep_guest(paths: &[PathBuf], pairs: &[&Pair]) -> Result<Vec<String>, String> {
+    let roots: Vec<(String, &str)> = pairs
+        .iter()
+        .enumerate()
+        .flat_map(|(index, pair)| {
+            [
+                (
+                    format!("/sweep/{index}/projects"),
+                    pair.project_root.as_str(),
+                ),
+                (format!("/sweep/{index}/state"), pair.state_dir.as_str()),
+            ]
+        })
+        .collect();
     paths
         .iter()
         .map(|path| {
             roots
                 .iter()
-                .find_map(|(mount, root)| {
+                .filter_map(|(mount, root)| {
                     let below = path.strip_prefix(root).ok()?;
-                    below
-                        .components()
+                    Some((root, mount, below))
+                })
+                .max_by_key(|(root, _, _)| root.len())
+                .and_then(|(_, mount, below)| {
+                    let mut parts = below.components();
+                    let first = parts.next()?;
+                    std::iter::once(first)
+                        .chain(parts)
                         .all(|part| matches!(part, std::path::Component::Normal(_)))
                         .then(|| Path::new(mount).join(below).display().to_string())
                 })
-                .ok_or_else(|| {
-                    format!(
-                        "{} is not inside the state or the project root",
-                        path.display()
-                    )
-                })
+                .ok_or_else(|| format!("{} is under no available configured root", path.display()))
         })
         .collect()
+}
+
+/// The commands that mount every available pair in the cleanup guest and
+/// empty the paths inside it, in the order they run.
+fn sweep_steps(
+    incus: &IncusConfig,
+    project: &str,
+    name: &str,
+    owner: Owner,
+    available: &[&Pair],
+    inside: &[String],
+) -> Vec<(&'static str, Vec<String>)> {
+    let command = |args: &[&str]| {
+        let mut command = base(project);
+        command.extend(args.iter().map(|arg| (*arg).to_owned()));
+        command
+    };
+    let device = |device: &str, source: &str, mount: &str| {
+        let mut command = base(project);
+        command.extend([
+            "config".to_owned(),
+            "device".to_owned(),
+            "add".to_owned(),
+            name.to_owned(),
+            device.to_owned(),
+            "disk".to_owned(),
+            format!("source={source}"),
+            format!("path={mount}"),
+        ]);
+        command
+    };
+    let idmap = idmap(owner.uid, owner.gid, incus.guest_uid);
+    let mut find = vec!["exec", name, "--", "find"];
+    find.extend(inside.iter().map(String::as_str));
+    find.extend(["-mindepth", "1", "-ignore_readdir_race", "-delete"]);
+    let mut steps: Vec<(&'static str, Vec<String>)> = vec![
+        ("created", create_command(incus, name)),
+        (
+            "configured",
+            command(&[
+                "config",
+                "set",
+                name,
+                "user.errand.system=true",
+                &format!("raw.idmap={idmap}"),
+            ]),
+        ),
+        (
+            "given no network",
+            command(&["config", "device", "add", name, "eth0", "none"]),
+        ),
+    ];
+    for (index, pair) in available.iter().enumerate() {
+        steps.push((
+            "given a project root",
+            device(
+                &format!("sweep-{index}-projects"),
+                &pair.project_root,
+                &format!("/sweep/{index}/projects"),
+            ),
+        ));
+        steps.push((
+            "given a state root",
+            device(
+                &format!("sweep-{index}-state"),
+                &pair.state_dir,
+                &format!("/sweep/{index}/state"),
+            ),
+        ));
+    }
+    steps.push(("started", command(&["start", name])));
+    steps.push(("emptied", command(&find)));
+    steps
 }
 
 /// The first line of a tool's complaint, for a message a person reads.
@@ -1486,81 +1566,47 @@ impl IncusSandbox {
     ///
     /// What a guest's root or its rootless podman wrote lands under host ids
     /// the daemon's own uid may not delete, so a plain delete of a session's
-    /// state or project is refused. Guest root may. The roots the paths lie
-    /// under are mounted whole, so one guest serves any number of them, and
-    /// the paths themselves are left, empty, for the daemon to remove. The
-    /// guest is deleted whether or not the delete worked.
+    /// state or project is refused. Guest root may. Every available pair is
+    /// mounted whole, so one guest serves any number of them, and the paths
+    /// themselves are left, empty, for the daemon to remove. A pair whose
+    /// roots are unavailable is not mounted, and a path under it is refused.
+    /// The guest is deleted whether or not the delete worked.
     pub async fn remove_as_guest(&self, paths: &[PathBuf]) -> Result<(), String> {
-        let primary = self.storage.primary();
-        let inside = in_sweep_guest(paths, &primary.state_dir, &primary.project_root)?;
-        if inside.is_empty() {
+        if paths.is_empty() {
             return Ok(());
         }
+        let available: Vec<&Pair> = self
+            .storage
+            .pairs()
+            .filter(|pair| self.storage.pair_available(pair).is_ok())
+            .collect();
+        if available.is_empty() {
+            return Err(format!(
+                "no configured root is available to clean {}",
+                paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        let inside = in_sweep_guest(paths, &available)?;
 
         let settings = self.settings.get();
         let incus = &settings.sandbox.incus;
         let project = incus.project.as_str();
         let name = sandbox_name("sweep");
-        let owner = owner_of(&primary.project_root);
-        let command = |args: &[&str]| {
-            let mut command = base(project);
-            command.extend(args.iter().map(|arg| (*arg).to_owned()));
-            command
-        };
-        let delete = command(&["delete", "--force", &name]);
+        let owner = owner_of(
+            &available
+                .first()
+                .expect("a path to clean has an available pair")
+                .project_root,
+        );
+        let mut delete = base(project);
+        delete.extend(["delete".to_owned(), "--force".to_owned(), name.clone()]);
         let _ = self.call(&delete).await;
 
-        let idmap = idmap(owner.uid, owner.gid, incus.guest_uid);
-        let state_source = format!("source={}", primary.state_dir);
-        let projects_source = format!("source={}", primary.project_root);
-        let mut find = vec!["exec", name.as_str(), "--", "find"];
-        find.extend(inside.iter().map(String::as_str));
-        find.extend(["-mindepth", "1", "-ignore_readdir_race", "-delete"]);
-        let steps = [
-            ("created", create_command(incus, &name)),
-            (
-                "configured",
-                command(&[
-                    "config",
-                    "set",
-                    &name,
-                    "user.errand.system=true",
-                    &format!("raw.idmap={idmap}"),
-                ]),
-            ),
-            (
-                "given no network",
-                command(&["config", "device", "add", &name, "eth0", "none"]),
-            ),
-            (
-                "given the state root",
-                command(&[
-                    "config",
-                    "device",
-                    "add",
-                    &name,
-                    "sweep-state",
-                    "disk",
-                    &state_source,
-                    "path=/sweep/state",
-                ]),
-            ),
-            (
-                "given the project root",
-                command(&[
-                    "config",
-                    "device",
-                    "add",
-                    &name,
-                    "sweep-projects",
-                    "disk",
-                    &projects_source,
-                    "path=/sweep/projects",
-                ]),
-            ),
-            ("started", command(&["start", &name])),
-            ("emptied", command(&find)),
-        ];
+        let steps = sweep_steps(incus, project, &name, owner, &available, &inside);
         let mut outcome = Ok(());
         for (done, step) in steps {
             let result = self.call(&step).await;

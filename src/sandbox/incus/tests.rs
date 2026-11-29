@@ -1,7 +1,7 @@
 //! Tests for the Incus backend, with the client and the host facts injected.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -9,8 +9,8 @@ use tempfile::TempDir;
 
 use super::{
     BROKER_SOCKET, IncusSandbox, MAX_UNIX_SOCKET_PATH, Owner, broker_dir, broker_socket_path,
-    cpu_allowance, env_file, exec_args, idmap, incus_size, instance_name, owner_gaps,
-    socket_path_len, stop_timeout,
+    cpu_allowance, env_file, exec_args, idmap, in_sweep_guest, incus_size, instance_name,
+    owner_gaps, socket_path_len, stop_timeout,
 };
 use crate::config::schema::defaults;
 use crate::config::schema::{
@@ -22,7 +22,7 @@ use crate::sandbox::broker::{BrokerTemplate, DIAL_TIMEOUT};
 use crate::sandbox::kage_providers::INSTALLED_JSON;
 use crate::sandbox::{IncusStop, Run, RunResult};
 use crate::session::ids::TOKEN_LENGTH;
-use crate::storage::testing::{FakeProbe, pair};
+use crate::storage::testing::{FakeProbe, pair, stat};
 use crate::storage::{Pair, Plan};
 
 /// What a scripted command answered.
@@ -151,13 +151,36 @@ fn host_facts(owner: Owner) -> super::HostFacts {
     }
 }
 
-fn plan_for(root: &TempDir, extra: Vec<Pair>) -> Arc<Plan> {
+fn probe_for(root: &TempDir) -> FakeProbe {
+    FakeProbe::new()
+        .with("/", stat(1, 1_000_000_000))
+        .with(
+            &root.path().join("projects").display().to_string(),
+            stat(2, 1_000_000_000),
+        )
+        .with(
+            &root.path().join("state").display().to_string(),
+            stat(2, 1_000_000_000),
+        )
+}
+
+fn plan_with_probe(root: &TempDir, extra: Vec<Pair>, probe: FakeProbe) -> Arc<Plan> {
     let primary = pair(
         &root.path().join("projects").display().to_string(),
         &root.path().join("state").display().to_string(),
         true,
     );
-    Arc::new(Plan::from_pairs(primary, extra, Arc::new(FakeProbe::new())))
+    Arc::new(Plan::from_pairs(primary, extra, Arc::new(probe)))
+}
+
+fn plan_for(root: &TempDir, extra: Vec<Pair>) -> Arc<Plan> {
+    let mut probe = probe_for(root);
+    for extra_pair in &extra {
+        probe = probe
+            .with(&extra_pair.project_root, stat(2, 1_000_000_000))
+            .with(&extra_pair.state_dir, stat(2, 1_000_000_000));
+    }
+    plan_with_probe(root, extra, probe)
 }
 
 fn with_storage(
@@ -787,8 +810,8 @@ async fn a_disk_tmp_is_cleared_by_the_guest_before_it_stops() {
     assert!(cleared < stopped, "{joined:?}");
 }
 
-/// The cleanup guest mounts the two roots, empties the paths below them as
-/// guest root, and is deleted afterwards, however the emptying went.
+/// The cleanup guest mounts every available root, empties the paths below
+/// them as guest root, and is deleted afterwards, however the emptying went.
 #[tokio::test]
 async fn deleting_as_the_guest_empties_each_path_under_its_root_mount() {
     let root = populated();
@@ -818,13 +841,22 @@ async fn deleting_as_the_guest_empties_each_path_under_its_root_mount() {
         joined
             .iter()
             .any(|call| call.contains(&format!("source={}", state.display()))
-                && call.contains("path=/sweep/state")),
+                && call.contains("path=/sweep/0/state")
+                && call.contains("sweep-0-state")),
+        "{joined:?}"
+    );
+    assert!(
+        joined.iter().any(
+            |call| call.contains(&format!("source={}", projects.display()))
+                && call.contains("path=/sweep/0/projects")
+                && call.contains("sweep-0-projects")
+        ),
         "{joined:?}"
     );
     assert!(
         joined
             .iter()
-            .any(|call| call.contains("find /sweep/state/s-1 /sweep/projects/s-1 -mindepth 1")),
+            .any(|call| call.contains("find /sweep/0/state/s-1 /sweep/0/projects/s-1 -mindepth 1")),
         "{joined:?}"
     );
     assert!(
@@ -848,9 +880,324 @@ async fn deleting_as_the_guest_refuses_a_path_outside_the_roots() {
         .remove_as_guest(&[std::path::PathBuf::from("/etc")])
         .await;
 
-    assert!(outside.unwrap_err().contains("not inside"));
-    assert!(beside.unwrap_err().contains("not inside"));
+    assert!(
+        outside
+            .unwrap_err()
+            .contains("under no available configured root")
+    );
+    assert!(
+        beside
+            .unwrap_err()
+            .contains("under no available configured root")
+    );
     assert!(calls.lock().unwrap().is_empty(), "no guest is made for it");
+}
+
+#[test]
+fn a_path_under_the_second_pair_maps_into_its_mount() {
+    let pairs = [
+        pair("/srv/one/projects", "/srv/one/state", true),
+        pair("/srv/two/projects", "/srv/two/state", false),
+    ];
+    let available: Vec<&Pair> = pairs.iter().collect();
+
+    let inside = in_sweep_guest(
+        &[
+            PathBuf::from("/srv/two/projects/demo"),
+            PathBuf::from("/srv/two/state/s-1"),
+        ],
+        &available,
+    )
+    .expect("the paths map");
+
+    assert_eq!(
+        inside,
+        vec![
+            "/sweep/1/projects/demo".to_owned(),
+            "/sweep/1/state/s-1".to_owned()
+        ]
+    );
+}
+
+#[test]
+fn a_path_with_a_parent_component_is_refused() {
+    let pairs = [pair("/srv/one/projects", "/srv/one/state", true)];
+    let available: Vec<&Pair> = pairs.iter().collect();
+
+    let error =
+        in_sweep_guest(&[PathBuf::from("/srv/one/state/../elsewhere")], &available).unwrap_err();
+    assert!(
+        error.contains("under no available configured root"),
+        "{error}"
+    );
+
+    let error = in_sweep_guest(
+        &[PathBuf::from("/srv/one/state/inner/../../elsewhere")],
+        &available,
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("under no available configured root"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_path_equal_to_a_root_is_refused() {
+    let pairs = [pair("/srv/one/projects", "/srv/one/state", true)];
+    let available: Vec<&Pair> = pairs.iter().collect();
+
+    let error = in_sweep_guest(&[PathBuf::from("/srv/one/state")], &available).unwrap_err();
+
+    assert!(
+        error.contains("under no available configured root"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_longest_matching_root_wins() {
+    let pairs = [
+        pair("/srv", "/srv-state", true),
+        pair("/srv/one/projects", "/srv/one/state", false),
+    ];
+    let available: Vec<&Pair> = pairs.iter().collect();
+
+    let inside = in_sweep_guest(&[PathBuf::from("/srv/one/projects/demo")], &available)
+        .expect("the path maps");
+
+    assert_eq!(inside, vec!["/sweep/1/projects/demo".to_owned()]);
+}
+
+#[tokio::test]
+async fn the_cleanup_guest_mounts_every_available_pair() {
+    let root = populated();
+    let extra = existing_pair(&root, "extra");
+    let storage = plan_for(&root, vec![extra.clone()]);
+    let primary = storage.primary().clone();
+    let (run, calls) = fake_run(|_| (0, String::new()));
+    let incus = with_storage(
+        config(),
+        storage,
+        host_facts(super::effective_ids()),
+        run,
+        None,
+    );
+
+    incus
+        .remove_as_guest(&[
+            PathBuf::from(&primary.project_root).join("s-1"),
+            PathBuf::from(&extra.project_root).join("demo"),
+            PathBuf::from(&extra.state_dir).join("s-2"),
+        ])
+        .await
+        .expect("the guest empties every root");
+
+    let joined: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|call| call.join(" "))
+        .collect();
+    for (index, pair) in [&primary, &extra].into_iter().enumerate() {
+        assert!(
+            joined
+                .iter()
+                .any(|call| call.contains(&format!("sweep-{index}-projects"))
+                    && call.contains(&format!("source={}", pair.project_root))
+                    && call.contains(&format!("path=/sweep/{index}/projects"))),
+            "{joined:?}"
+        );
+        assert!(
+            joined
+                .iter()
+                .any(|call| call.contains(&format!("sweep-{index}-state"))
+                    && call.contains(&format!("source={}", pair.state_dir))
+                    && call.contains(&format!("path=/sweep/{index}/state"))),
+            "{joined:?}"
+        );
+    }
+    assert!(
+        joined.iter().any(|call| call.contains(
+            "find /sweep/0/projects/s-1 /sweep/1/projects/demo /sweep/1/state/s-2 -mindepth 1"
+        )),
+        "{joined:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_path_under_an_unavailable_pair_is_refused() {
+    let root = populated();
+    let extra = pair("/srv/unavailable/projects", "/srv/unavailable/state", false);
+    let storage = plan_with_probe(&root, vec![extra.clone()], probe_for(&root));
+    let (run, calls) = fake_run(|_| (0, String::new()));
+    let incus = with_storage(
+        config(),
+        storage,
+        host_facts(super::effective_ids()),
+        run,
+        None,
+    );
+
+    let error = incus
+        .remove_as_guest(&[PathBuf::from(&extra.project_root).join("demo")])
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.contains("under no available configured root"),
+        "{error}"
+    );
+    assert!(calls.lock().unwrap().is_empty(), "no guest is made for it");
+}
+
+#[tokio::test]
+async fn an_unavailable_pair_gets_no_device() {
+    let root = populated();
+    let extra = pair("/srv/unavailable/projects", "/srv/unavailable/state", false);
+    let storage = plan_with_probe(&root, vec![extra.clone()], probe_for(&root));
+    let primary = storage.primary().clone();
+    let (run, calls) = fake_run(|_| (0, String::new()));
+    let incus = with_storage(
+        config(),
+        storage,
+        host_facts(super::effective_ids()),
+        run,
+        None,
+    );
+
+    incus
+        .remove_as_guest(&[PathBuf::from(&primary.project_root).join("s-1")])
+        .await
+        .expect("the available pair is cleaned");
+
+    let joined: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|call| call.join(" "))
+        .collect();
+    assert!(
+        joined.iter().any(|call| call.contains("sweep-0-projects")),
+        "{joined:?}"
+    );
+    assert!(
+        !joined.iter().any(|call| call.contains("sweep-1")),
+        "{joined:?}"
+    );
+    assert!(
+        !joined.iter().any(|call| call.contains(&extra.project_root)),
+        "{joined:?}"
+    );
+    assert!(
+        !joined.iter().any(|call| call.contains(&extra.state_dir)),
+        "{joined:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_cleanup_guest_is_deleted_before_it_is_created() {
+    let root = populated();
+    let (run, calls) = fake_run(|_| (0, String::new()));
+    let incus = probed(config(), &root, host_facts(super::effective_ids()), run);
+    let state = root.path().join("state");
+
+    incus
+        .remove_as_guest(&[state.join("s-1")])
+        .await
+        .expect("the guest empties the root");
+
+    let calls = calls.lock().unwrap();
+    assert!(
+        calls
+            .first()
+            .is_some_and(|call| call.join(" ").contains("delete --force errand-sweep")),
+        "{calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.join(" ").contains("init errand-agent errand-sweep")),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn no_paths_makes_no_guest() {
+    let root = populated();
+    let (run, calls) = fake_run(|_| (0, String::new()));
+    let incus = probed(config(), &root, host_facts(super::effective_ids()), run);
+
+    incus.remove_as_guest(&[]).await.expect("nothing to clean");
+
+    assert!(calls.lock().unwrap().is_empty(), "no guest is made");
+}
+
+#[tokio::test]
+async fn the_idmap_comes_from_the_first_available_pair() {
+    if super::effective_ids().uid == 0 {
+        return;
+    }
+    let root = populated();
+    let extra = pair("/etc", "/etc", false);
+    let probe = FakeProbe::new()
+        .with("/", stat(1, 1_000_000_000))
+        .with("/etc", stat(2, 1_000_000_000));
+    let storage = plan_with_probe(&root, vec![extra], probe);
+    let (run, calls) = fake_run(|_| (0, String::new()));
+    let incus = with_storage(
+        config(),
+        storage,
+        host_facts(super::effective_ids()),
+        run,
+        None,
+    );
+
+    incus
+        .remove_as_guest(&[PathBuf::from("/etc/hosts")])
+        .await
+        .expect("the available pair is cleaned");
+
+    let owner = super::owner_of("/etc");
+    let guest = config().incus.guest_uid;
+    let expected = format!(
+        "raw.idmap=uid {} {}\ngid {} {}",
+        owner.uid, guest, owner.gid, guest
+    );
+    let joined: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|call| call.join(" "))
+        .collect();
+    assert!(
+        joined.iter().any(|call| call.contains(&expected)),
+        "{joined:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cleanup_with_no_available_root_names_the_paths() {
+    let root = populated();
+    let storage = plan_with_probe(&root, Vec::new(), FakeProbe::new());
+    let path = root.path().join("state").join("s-1");
+    let (run, calls) = fake_run(|_| (0, String::new()));
+    let incus = with_storage(
+        config(),
+        storage,
+        host_facts(super::effective_ids()),
+        run,
+        None,
+    );
+
+    let error = incus
+        .remove_as_guest(std::slice::from_ref(&path))
+        .await
+        .unwrap_err();
+
+    assert!(error.contains(&path.display().to_string()), "{error}");
+    assert!(error.contains("no configured root is available"), "{error}");
+    assert!(calls.lock().unwrap().is_empty(), "no guest is made");
 }
 
 #[tokio::test]
