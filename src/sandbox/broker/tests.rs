@@ -391,6 +391,58 @@ fn a_nonce_in_either_key_header_is_this_session() {
     ));
 }
 
+/// A route can name its own header for the stand-in, and the name is compared
+/// without regard to case: the definition folds it to lower case, while a
+/// session sends it as the client wrote it.
+#[test]
+fn accepts_custom_header() {
+    let keyed = |name: &str, value: &str| {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            name.parse::<axum::http::header::HeaderName>()
+                .expect("a header name"),
+            value
+                .parse::<axum::http::header::HeaderValue>()
+                .expect("a value"),
+        );
+        headers
+    };
+
+    let placement = Placement::Header("cf-aig-authorization".to_owned());
+    for name in [
+        "cf-aig-authorization",
+        "CF-AIG-Authorization",
+        "Cf-Aig-Authorization",
+    ] {
+        let headers = keyed(name, "the-session-nonce");
+        assert!(
+            carries_nonce(&headers, "the-session-nonce", &placement),
+            "{name} was not accepted"
+        );
+        assert!(
+            !carries_nonce(&headers, "not-the-nonce", &placement),
+            "{name} accepted a foreign nonce"
+        );
+    }
+
+    let capitalised = Placement::Header("CF-AIG-Authorization".to_owned());
+    assert!(carries_nonce(
+        &keyed("CF-AIG-Authorization", "the-session-nonce"),
+        "the-session-nonce",
+        &capitalised
+    ));
+
+    // The built-in key headers and an empty head are not enough on a route
+    // that takes its key in its own header.
+    for headers in [
+        keyed("authorization", "Bearer the-session-nonce"),
+        keyed("x-api-key", "the-session-nonce"),
+        axum::http::HeaderMap::new(),
+    ] {
+        assert!(!carries_nonce(&headers, "the-session-nonce", &placement));
+    }
+}
+
 /// A session addressing an Anthropic-shaped provider sends its key in
 /// `x-api-key`. The broker accepts the nonce there too, and the provider
 /// receives the real key under both headers: its own in `x-api-key`, and the
