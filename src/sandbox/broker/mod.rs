@@ -298,6 +298,11 @@ fn carries_nonce(headers: &http::header::HeaderMap, nonce: &str, placement: &Pla
 }
 
 /// What a session is told when its key is not where the route takes it.
+///
+/// The text names the lower-case header a chosen placement requires, so the
+/// session can put its key there on the next call. A placement that accepts
+/// either header needs no name and no allocation. A custom one is formatted
+/// with the name kept from the provider definition.
 fn unauthorized(placement: &Placement) -> Cow<'static, str> {
     match placement {
         Placement::Either => Cow::Borrowed("not this session\n"),

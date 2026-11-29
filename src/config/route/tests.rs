@@ -100,6 +100,35 @@ fn an_invalid_or_reserved_header_name_is_refused() {
     }
 }
 
+/// A custom header name is case-insensitive: a definition written with
+/// capitals names the same header as one written in lower case. A name the
+/// broker owns is refused with the provider's configuration path, whichever
+/// case it was written in.
+#[test]
+fn a_custom_header_name_is_case_insensitive_and_a_refusal_names_the_provider() {
+    let lower = RoutePolicy::of(
+        "gateway",
+        &json!({ "placement": "header:cf-aig-authorization" }),
+    )
+    .expect("valid")
+    .placement;
+    let upper = RoutePolicy::of(
+        "gateway",
+        &json!({ "placement": "header:CF-AIG-Authorization" }),
+    )
+    .expect("valid")
+    .placement;
+    assert_eq!(lower, upper);
+
+    let problem = RoutePolicy::of("gateway", &json!({ "placement": "header:Authorization" }))
+        .expect_err("refused")
+        .join("\n");
+    assert!(
+        problem.contains("agent.providers.gateway.placement"),
+        "{problem}"
+    );
+}
+
 /// A refusal says which provider and which field carried the bad placement.
 #[test]
 fn a_bad_header_name_is_refused_with_the_provider_named() {

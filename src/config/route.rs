@@ -26,6 +26,13 @@ pub enum Placement {
     /// `x-api-key`, as an Anthropic-shaped provider reads it.
     ApiKey,
     /// A header named by the provider definition as `header:<name>`.
+    ///
+    /// Header names are case-insensitive, so a name written with capitals
+    /// names the same header as one written in lower case. The name is folded
+    /// to lower case when the definition is read and must not be one the
+    /// broker uses for its own, such as `authorization` or a hop-by-hop
+    /// header. A session that sends its key in another header is told which
+    /// one this route takes it in.
     Header(String),
 }
 
