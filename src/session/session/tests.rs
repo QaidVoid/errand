@@ -1269,6 +1269,47 @@ async fn a_turn_that_failed_after_speaking_says_why() {
     .await;
 }
 
+/// A spent provider is reported once, by name, with the reset the agent
+/// named and the action to take. It neither retries nor runs another prompt.
+#[tokio::test(start_paused = true)]
+async fn a_spent_provider_is_reported_once_with_its_reset_and_billing_action() {
+    with_session(SessionTestCase::default(), |harness| {
+        Box::pin(async move {
+            let controls = harness.controls();
+            let prompt = controls
+                .written()
+                .iter()
+                .rev()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|frame| frame.get("method").and_then(Value::as_str) == Some("session/prompt"))
+                .expect("the first prompt");
+            controls.send(&json!({
+                "jsonrpc": "2.0", "id": prompt["id"],
+                "error": {
+                    "code": -32603,
+                    "message": "rate limited: 429 insufficient_quota; resets in 2 hours",
+                },
+            }));
+            settle().await;
+
+            let said = harness.thread.everything();
+            let lines: Vec<&str> = said
+                .lines()
+                .filter(|line| line.contains("check billing"))
+                .collect();
+            assert_eq!(lines.len(), 1, "{said}");
+            let line = lines[0];
+            assert!(line.contains("anthropic"), "{line}");
+            assert!(line.contains("resets in 2 hours"), "{line}");
+            assert_eq!(harness.scheduler.turns_in_flight(), 0);
+            let before = harness.controls().prompts().len();
+            settle().await;
+            assert_eq!(harness.controls().prompts().len(), before);
+        })
+    })
+    .await;
+}
+
 /// A provider failure the agent gives up on fails the turn; it is not
 /// reported as the agent refusing the prompt.
 #[tokio::test(start_paused = true)]
