@@ -22,6 +22,7 @@ use crate::chat::budget::BudgetClass;
 use crate::chat::commands::TranslatedCommand;
 use crate::chat::commands::register_commands;
 use crate::chat::gateway::{GIVE_UP_AFTER_MS, GIVE_UP_POLL_MS, Gateway, GatewayHandlers};
+use crate::chat::gateway_budget::{HttpGatewayFetch, check as check_gateway_budget};
 use crate::chat::pager::Pager;
 use crate::chat::render::{
     MESSAGE_LIMIT, models_refreshed, split_message, usage_card, when_relative, when_relative_plain,
@@ -1246,6 +1247,10 @@ async fn run(
         }
     };
     let http = Arc::clone(&client.http);
+    // Asked before the socket opens, so the budget is logged once while the
+    // daemon can still act on it. A failed reading is a warning and does not
+    // keep the library from connecting.
+    let _ = check_gateway_budget(&HttpGatewayFetch(Arc::clone(&http)), log).await;
     let stopped_for_connection = stopped_tx.clone();
     let connection_log = log.clone();
     tokio::spawn(async move {
