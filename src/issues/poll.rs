@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -20,6 +21,7 @@ use crate::forge;
 use crate::log::{LogValue, Logger, fields};
 use crate::session::pr::{Api, ApiCall, ApiReply};
 
+use self::timing::{Clock, Delay, RandomSource, next_delay};
 use super::cursor::{Cursor, Save};
 
 /// What the last notification list answered, for logging state changes once.
@@ -94,6 +96,12 @@ pub struct Poller {
     /// The last status reported to the log, so a run of identical polls says
     /// nothing and a change says one line.
     pub last_status: Option<PollStatus>,
+    /// The configured floor for the wait between polls, in seconds.
+    pub base_interval: u64,
+    /// Where the current time comes from, for the next poll's schedule.
+    pub clock: Arc<dyn Clock>,
+    /// Where each poll's jitter comes from, so two daemons can be spread.
+    pub random: Arc<dyn RandomSource>,
 }
 
 /// One thing said on an issue, before it is judged.
@@ -119,6 +127,24 @@ struct Issue {
 const ISSUE_TEXT_LIMIT: usize = 4_000;
 
 impl Poller {
+    /// The wait before the next poll, from the forge's last timing hints.
+    ///
+    /// Uses the larger of the configured floor and the server's hints,
+    /// capped so a server cannot stop the poll, then shifted by the
+    /// injected random source.
+    pub fn poll_delay(&self) -> Delay {
+        let server = match (self.poll_interval, self.retry_after) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        next_delay(
+            self.base_interval,
+            server,
+            self.clock.now_ms(),
+            self.random.next_u64(),
+        )
+    }
+
     /// Reads every unread notification on an issue or pull request, and
     /// returns what was said there by somebody heard, oldest first.
     ///
@@ -763,6 +789,9 @@ fn opening(
     }
     opening
 }
+
+/// When the next poll happens: interval floor, cap and jitter.
+pub mod timing;
 
 #[cfg(test)]
 mod tests;

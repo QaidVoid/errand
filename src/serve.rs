@@ -49,6 +49,7 @@ use crate::daemon::{Daemon, DaemonOptions};
 use crate::daemon::{create_sandbox, probe_sandbox};
 use crate::forge;
 use crate::issues::cursor::{Cursor, disk::Disk, load as load_cursor, save as save_cursor};
+use crate::issues::poll::timing::{BASE_SECS, SystemClock, SystemRandom};
 use crate::issues::poll::{Poller, decide};
 use crate::issues::route::{ByThread, LINKS_FILENAME};
 use crate::issues::thread::issue_of;
@@ -111,11 +112,6 @@ pub const MEMORY_FILENAME: &str = "memory.db";
 
 /// How long the chat service has to answer a login.
 const READY_TIMEOUT_MS: u64 = 30_000;
-
-/// How often the forge is asked what was said to the bot. GitHub asks for no
-/// more than once a minute, and there is nothing to gain from asking a
-/// Forgejo instance faster.
-const FORGE_POLL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Starts hearing what is said to the bot on the forge, for as long as the
 /// daemon runs.
@@ -186,6 +182,9 @@ async fn listen_on_forge(
         },
         cursor,
         last_status: None,
+        base_interval: BASE_SECS,
+        clock: Arc::new(SystemClock),
+        random: Arc::new(SystemRandom),
     };
     let log = log.clone();
     tokio::spawn(async move {
@@ -209,7 +208,7 @@ async fn listen_on_forge(
                     &fields([("detail", LogValue::from(why))]),
                 ),
             }
-            tokio::time::sleep(FORGE_POLL).await;
+            tokio::time::sleep(poller.poll_delay().wait).await;
         }
     });
 }
