@@ -23,6 +23,7 @@ fn api() -> (Api, Posted) {
             .push((path, init.body.unwrap_or(Value::Null)));
         Box::pin(async {
             ApiReply {
+                headers: Vec::new(),
                 status: 201,
                 body: json!({}),
             }
@@ -254,6 +255,7 @@ async fn failed_comment_is_reported_and_not_posted_again() {
         *seen.lock().unwrap() += 1;
         Box::pin(async {
             ApiReply {
+                headers: Vec::new(),
                 status: 422,
                 body: json!({"message": "invalid"}),
             }

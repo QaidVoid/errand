@@ -100,6 +100,7 @@ impl IssueView {
         let answer = (self.api)(
             format!("/repos/{}/issues/{}/comments", self.repository, self.number),
             ApiCall {
+                headers: Vec::new(),
                 method: "POST".to_owned(),
                 token: self.token.clone(),
                 body: Some(json!({ "body": body })),

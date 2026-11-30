@@ -18,7 +18,7 @@ use crate::chat::inbound::{InboundDecision, RawMessage};
 use crate::config::schema::ForgeKind;
 use crate::forge;
 use crate::log::{LogValue, Logger, fields};
-use crate::session::pr::{Api, ApiCall};
+use crate::session::pr::{Api, ApiCall, ApiReply};
 
 /// Something said to the bot on a forge, ready to hand to the daemon.
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +66,16 @@ pub struct Poller {
     pub floors: BTreeMap<String, jiff::Timestamp>,
     /// Where what could not be read is reported.
     pub log: Logger,
+    /// The `ETag` the last notification list answered with, sent back on the
+    /// next poll so an unchanged list can be answered with a 304.
+    pub etag: Option<String>,
+    /// The `Last-Modified` the last notification list answered with, sent
+    /// back on the next poll alongside the `ETag`.
+    pub last_modified: Option<String>,
+    /// The last X-Poll-Interval the forge asked for, in seconds.
+    pub poll_interval: Option<u64>,
+    /// The last Retry-After the forge asked for, in seconds.
+    pub retry_after: Option<u64>,
 }
 
 /// One thing said on an issue, before it is judged.
@@ -98,22 +108,10 @@ impl Poller {
     /// say where the last reading stopped is remembered here, between polls.
     pub async fn poll(&mut self) -> Result<Vec<Heard>, String> {
         let name = forge::display(self.kind);
-        let answer = match self.kind {
-            // GitHub asks for no more than a page at a time, and takes
-            // `participating` to keep the answer to threads the bot is part
-            // of. Forgejo lists what the account was notified of, which is
-            // that already, and pages by `limit`.
-            ForgeKind::Github => {
-                self.get("/notifications?participating=true&per_page=50")
-                    .await?
-            }
-            // `status-types=unread` keeps read-but-pinned threads out of
-            // every poll, since the instance lists those by default and
-            // marks none of them read again.
-            ForgeKind::Forgejo => {
-                self.get("/notifications?limit=50&status-types=unread")
-                    .await?
-            }
+        let Some(answer) = self.notifications().await? else {
+            // A 304 says the list is unchanged, so nothing in it needs
+            // reading. The validators it carried have already been kept.
+            return Ok(Vec::new());
         };
         let Value::Array(notifications) = answer else {
             return Err(format!(
@@ -483,6 +481,7 @@ impl Poller {
         let answer = (self.api)(
             format!("/notifications/threads/{id}"),
             ApiCall {
+                headers: Vec::new(),
                 method: "PATCH".to_owned(),
                 token: self.token.clone(),
                 body: None,
@@ -505,6 +504,73 @@ impl Poller {
         }
     }
 
+    /// Asks for the notification list, with the last validators attached.
+    ///
+    /// A 304 means the list has not changed since the last answer, so there
+    /// is no body to walk and no issue to read.
+    async fn notifications(&mut self) -> Result<Option<Value>, String> {
+        // GitHub asks for no more than a page at a time, and takes
+        // `participating` to keep the answer to threads the bot is part
+        // of. Forgejo lists what the account was notified of, which is
+        // that already, and pages by `limit`.
+        let path = match self.kind {
+            ForgeKind::Github => "/notifications?participating=true&per_page=50",
+            // `status-types=unread` keeps read-but-pinned threads out of
+            // every poll, since the instance lists those by default and
+            // marks none of them read again.
+            ForgeKind::Forgejo => "/notifications?limit=50&status-types=unread",
+        }
+        .to_owned();
+        let mut headers = Vec::new();
+        if let Some(etag) = &self.etag {
+            headers.push(("If-None-Match".to_owned(), etag.clone()));
+        }
+        if let Some(modified) = &self.last_modified {
+            headers.push(("If-Modified-Since".to_owned(), modified.clone()));
+        }
+        let answer = (self.api)(
+            path.clone(),
+            ApiCall {
+                method: "GET".to_owned(),
+                token: self.token.clone(),
+                body: None,
+                headers,
+            },
+        )
+        .await;
+        match answer.status {
+            304 => {
+                self.remember(&answer);
+                Ok(None)
+            }
+            200 => {
+                self.remember(&answer);
+                Ok(Some(answer.body))
+            }
+            status => Err(format!(
+                "{} answered {} for {path}: {}",
+                forge::display(self.kind),
+                status,
+                answer.body["message"].as_str().unwrap_or("no reason given")
+            )),
+        }
+    }
+
+    /// Keeps the validators and timing hints the forge sent with a list.
+    fn remember(&mut self, answer: &ApiReply) {
+        for (name, value) in &answer.headers {
+            if name.eq_ignore_ascii_case("etag") {
+                self.etag = Some(value.clone());
+            } else if name.eq_ignore_ascii_case("last-modified") {
+                self.last_modified = Some(value.clone());
+            } else if name.eq_ignore_ascii_case("x-poll-interval") {
+                self.poll_interval = value.parse().ok();
+            } else if name.eq_ignore_ascii_case("retry-after") {
+                self.retry_after = value.parse().ok();
+            }
+        }
+    }
+
     async fn get(&self, path: &str) -> Result<Value, String> {
         let answer = (self.api)(
             path.to_owned(),
@@ -512,6 +578,7 @@ impl Poller {
                 method: "GET".to_owned(),
                 token: self.token.clone(),
                 body: None,
+                headers: Vec::new(),
             },
         )
         .await;

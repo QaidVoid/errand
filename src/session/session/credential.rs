@@ -198,6 +198,7 @@ impl Running {
             let reply = api(
                 "/installation/token".to_owned(),
                 crate::session::pr::ApiCall {
+                    headers: Vec::new(),
                     method: "DELETE".to_owned(),
                     token,
                     body: None,

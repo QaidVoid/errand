@@ -25,14 +25,17 @@ fn api(answers: BTreeMap<String, Value>) -> (Api, Arc<Mutex<Vec<String>>>) {
         seen.lock().unwrap().push(called.clone());
         let answer = match answers.get(&called) {
             Some(body) => ApiReply {
+                headers: Vec::new(),
                 status: 200,
                 body: body.clone(),
             },
             None if init.method == "PATCH" => ApiReply {
+                headers: Vec::new(),
                 status: 205,
                 body: json!({}),
             },
             None => ApiReply {
+                headers: Vec::new(),
                 status: 404,
                 body: json!({ "message": "Not Found" }),
             },
@@ -55,6 +58,10 @@ fn poller(api: Api) -> Poller {
         since: "2026-09-24T10:00:00Z".parse().unwrap(),
         floors: BTreeMap::new(),
         log: Logger::new(LogFields::new(), Arc::new(|_level, _line| {})),
+        etag: None,
+        last_modified: None,
+        poll_interval: None,
+        retry_after: None,
     }
 }
 
@@ -990,16 +997,19 @@ async fn failed_mark_read_delivers_activity_and_forgejo_floor_prevents_repeat() 
             seen.lock().unwrap().push(key.clone());
             let reply = if init.method == "PATCH" {
                 ApiReply {
+                    headers: Vec::new(),
                     status: 500,
                     body: json!({"message": "unavailable"}),
                 }
             } else if let Some(body) = table.get(&key) {
                 ApiReply {
+                    headers: Vec::new(),
                     status: 200,
                     body: body.clone(),
                 }
             } else {
                 ApiReply {
+                    headers: Vec::new(),
                     status: 404,
                     body: json!({}),
                 }
@@ -1180,4 +1190,105 @@ async fn github_full_pages_are_bounded_and_left_unread() {
         assert!(!calls.contains(&format!("GET {path}&page=101")));
         assert!(!calls.iter().any(|call| call.starts_with("PATCH")));
     }
+}
+
+/// Answers notification lists from a sequence, recording the headers on
+/// every call and refusing any issue read with a distinct status.
+#[tokio::test]
+async fn an_unchanged_notification_list_skips_issue_reads() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let api: Api = Arc::new(move |path, init| {
+        let headers = init
+            .headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .collect::<Vec<_>>();
+        recorded
+            .lock()
+            .unwrap()
+            .push((init.method.clone(), path.clone(), headers));
+        let reply = if path.starts_with("/notifications?") {
+            if init
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("If-None-Match"))
+            {
+                ApiReply {
+                    status: 304,
+                    body: json!({}),
+                    headers: vec![("etag".to_owned(), "\"v1\"".to_owned())],
+                }
+            } else {
+                ApiReply {
+                    status: 200,
+                    body: json!([notification("mention", Some("2026-09-24T10:00:00Z"))]),
+                    headers: vec![
+                        ("etag".to_owned(), "\"v1\"".to_owned()),
+                        (
+                            "last-modified".to_owned(),
+                            "Tue, 01 Jan 2026 00:00:00 GMT".to_owned(),
+                        ),
+                        ("x-poll-interval".to_owned(), "60".to_owned()),
+                        ("retry-after".to_owned(), "120".to_owned()),
+                    ],
+                }
+            }
+        } else if path == format!("/repos/{REPO}/issues/7") {
+            ApiReply {
+                status: 200,
+                body: issue("2026-09-24T11:00:00Z", &format!("@{BOT} fix the parser")),
+                headers: Vec::new(),
+            }
+        } else if path.starts_with(&format!("/repos/{REPO}/issues/7/comments")) {
+            ApiReply {
+                status: 200,
+                body: json!([]),
+                headers: Vec::new(),
+            }
+        } else {
+            ApiReply {
+                status: 599,
+                body: json!({}),
+                headers: Vec::new(),
+            }
+        };
+        Box::pin(async move { reply })
+    });
+
+    let mut poller = poller(api);
+    let first = poller.poll().await.expect("first poll");
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(poller.etag.as_deref(), Some("\"v1\""));
+    assert_eq!(
+        poller.last_modified.as_deref(),
+        Some("Tue, 01 Jan 2026 00:00:00 GMT")
+    );
+    assert_eq!(poller.poll_interval, Some(60));
+    assert_eq!(poller.retry_after, Some(120));
+
+    let second = poller.poll().await.expect("not modified");
+    assert!(second.is_empty(), "a 304 must not deliver anything");
+    let calls = seen.lock().unwrap();
+    let reads = calls
+        .iter()
+        .filter(|(method, path, _)| method == "GET" && !path.starts_with("/notifications?"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reads.len(),
+        2,
+        "one issue and one comment read on the first poll only"
+    );
+    let second_notifications = calls
+        .iter()
+        .filter(|(_, path, _)| path.starts_with("/notifications?"))
+        .nth(1)
+        .expect("a second notification request");
+    assert_eq!(
+        second_notifications.2,
+        vec![
+            "If-None-Match: \"v1\"",
+            "If-Modified-Since: Tue, 01 Jan 2026 00:00:00 GMT",
+        ]
+    );
 }

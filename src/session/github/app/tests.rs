@@ -89,6 +89,7 @@ async fn a_mint_asks_for_what_is_configured_and_reads_what_was_granted() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let api = answering(
         ApiReply {
+            headers: Vec::new(),
             status: 201,
             body: json!({
                 "token": "ghs_minted",
@@ -126,6 +127,7 @@ async fn a_mint_that_fails_says_why() {
     std::fs::write(&key, KEY).unwrap();
     let api = answering(
         ApiReply {
+            headers: Vec::new(),
             status: 404,
             body: json!({ "message": "Not Found" }),
         },

@@ -6909,6 +6909,7 @@ fn minting(status: u16, token: &'static str) -> crate::session::pr::Api {
         let status = if call.method == "DELETE" { 204 } else { status };
         Box::pin(async move {
             crate::session::pr::ApiReply {
+                headers: Vec::new(),
                 status,
                 body: json!({
                     "token": token,
@@ -7011,6 +7012,7 @@ async fn a_token_is_renewed_before_it_expires_and_every_one_is_scrubbed() {
         if call.method == "DELETE" {
             return Box::pin(async {
                 crate::session::pr::ApiReply {
+                    headers: Vec::new(),
                     status: 204,
                     body: json!({}),
                 }
@@ -7022,6 +7024,7 @@ async fn a_token_is_renewed_before_it_expires_and_every_one_is_scrubbed() {
         let expires = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(660);
         Box::pin(async move {
             crate::session::pr::ApiReply {
+                headers: Vec::new(),
                 status: 201,
                 body: json!({ "token": token, "expires_at": expires.to_string() }),
             }
@@ -7067,6 +7070,7 @@ async fn a_failing_renewal_is_said_once_and_the_token_goes_with_the_session() {
                 revoked.lock().unwrap().push((path, call.token));
                 return Box::pin(async {
                     crate::session::pr::ApiReply {
+                        headers: Vec::new(),
                         status: 204,
                         body: json!({}),
                     }
@@ -7081,11 +7085,13 @@ async fn a_failing_renewal_is_said_once_and_the_token_goes_with_the_session() {
             Box::pin(async move {
                 if first {
                     crate::session::pr::ApiReply {
+                        headers: Vec::new(),
                         status: 201,
                         body: json!({ "token": "ghs_only_token", "expires_at": expires.to_string() }),
                     }
                 } else {
                     crate::session::pr::ApiReply {
+                        headers: Vec::new(),
                         status: 502,
                         body: json!({ "message": "GitHub is down" }),
                     }
@@ -7145,6 +7151,7 @@ async fn every_token_still_good_is_revoked_when_the_session_ends() {
                 revoked.lock().unwrap().push(call.token);
                 return Box::pin(async {
                     crate::session::pr::ApiReply {
+                        headers: Vec::new(),
                         status: 204,
                         body: json!({}),
                     }
@@ -7154,6 +7161,7 @@ async fn every_token_still_good_is_revoked_when_the_session_ends() {
             let expires = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(660);
             Box::pin(async move {
                 crate::session::pr::ApiReply {
+                    headers: Vec::new(),
                     status: 201,
                     body: json!({ "token": token, "expires_at": expires.to_string() }),
                 }
