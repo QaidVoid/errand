@@ -3786,4 +3786,7 @@ mod pulls;
 mod saved;
 
 #[cfg(test)]
+mod live_tests;
+
+#[cfg(test)]
 mod tests;
