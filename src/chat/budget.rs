@@ -735,4 +735,6 @@ impl StartPacer for StartGate {
 }
 
 #[cfg(test)]
+mod live_tests;
+#[cfg(test)]
 mod tests;
