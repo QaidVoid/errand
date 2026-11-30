@@ -16,6 +16,7 @@ fn limits() -> LimitsConfig {
         max_live_sessions: 3,
         max_queue_length: 3,
         max_queue_wait_ms: 1_000,
+        allowed_attachment_hosts: Vec::new(),
     }
 }
 
