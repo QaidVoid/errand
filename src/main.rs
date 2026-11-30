@@ -39,6 +39,7 @@ mod issues;
 mod lock;
 mod log;
 mod memory;
+mod net;
 mod provider;
 mod sandbox;
 mod serve;

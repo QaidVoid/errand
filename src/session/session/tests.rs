@@ -3691,6 +3691,114 @@ async fn a_redirect_to_a_private_address_is_refused_without_a_second_request() {
     .await;
 }
 
+/// One DNS answer the pinned resolver gave, as host and socket addresses.
+type SeenAnswer = (String, Vec<std::net::SocketAddr>);
+
+/// Records the socket addresses the attachment client's DNS resolver hands
+/// back, and rewrites them to a local listener so the request finishes
+/// without reaching the address it was given.
+struct RecordingPinnedResolve {
+    inner: Arc<dyn reqwest::dns::Resolve>,
+    seen: Arc<Mutex<Vec<SeenAnswer>>>,
+    listener: std::net::SocketAddr,
+}
+
+impl reqwest::dns::Resolve for RecordingPinnedResolve {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let inner = Arc::clone(&self.inner);
+        let seen = Arc::clone(&self.seen);
+        let listener = self.listener;
+        let host = name.as_str().trim_end_matches('.').to_ascii_lowercase();
+        Box::pin(async move {
+            let addresses: Vec<_> = inner.resolve(name).await?.collect();
+            seen.lock().unwrap().push((host, addresses.clone()));
+            let local: Vec<_> = addresses
+                .into_iter()
+                .map(|mut address| {
+                    address.set_ip(listener.ip());
+                    address.set_port(listener.port());
+                    address
+                })
+                .collect();
+            Ok(Box::new(local.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// A second lookup would answer with a private address, but the client is
+/// pinned to the public address the host was judged at, so that answer can
+/// never become the one the connection uses.
+#[tokio::test]
+async fn a_second_resolution_cannot_move_a_fetch_to_a_private_address() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("a local listener");
+    let local = listener.local_addr().expect("the listener address");
+    let served = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("an attachment request");
+        let mut head = [0_u8; 1024];
+        let read = stream.read(&mut head).await.expect("a request head");
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody")
+            .await
+            .expect("an answer");
+        String::from_utf8_lossy(&head[..read]).into_owned()
+    });
+
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let counted = Arc::clone(&asked);
+    let resolve: crate::net::public_address::Resolve = Arc::new(move |host| {
+        let turn = counted.lock().unwrap().len();
+        counted.lock().unwrap().push(host);
+        let answer = if turn == 0 { "9.9.9.9" } else { "127.0.0.1" };
+        Box::pin(async move { Ok(vec![answer.to_owned()]) })
+    });
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let observer: Arc<super::PinObserver> = Arc::new(move |pinned| {
+        Arc::new(RecordingPinnedResolve {
+            inner: pinned,
+            seen: Arc::clone(&recorded),
+            listener: local,
+        })
+    });
+    let fetch = super::http_fetch_with(Some(resolve), Some(observer));
+    let reply = fetch(format!(
+        "http://cdn.discordapp.com:{}/screenshot.png",
+        local.port()
+    ))
+    .await
+    .expect("a successful fetch");
+
+    assert_eq!(reply.body, b"body");
+    let request = served.await.expect("the server task");
+    assert!(request.starts_with("GET /screenshot.png "), "{request}");
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(
+            "cdn.discordapp.com".to_owned(),
+            vec!["9.9.9.9:0".parse().unwrap()]
+        )]
+    );
+}
+
+/// A host whose only answer is host-internal gets no pin, so no connection is
+/// made to it.
+#[tokio::test]
+async fn a_private_answer_gives_the_fetch_no_address_to_pin() {
+    let resolve: crate::net::public_address::Resolve =
+        Arc::new(|_host| Box::pin(async { Ok(vec!["169.254.169.254".to_owned()]) }));
+    let answer = super::pinned_addresses("cdn.discordapp.com", Some(&resolve)).await;
+    let Err(refused) = answer else {
+        panic!("a private answer was pinned");
+    };
+    assert!(refused.contains("host-internal"), "{refused}");
+}
+
 /// A host named only in the configuration is accepted, so the fetcher uses
 /// the configured allowlist rather than the built-in defaults.
 #[tokio::test(start_paused = true)]
