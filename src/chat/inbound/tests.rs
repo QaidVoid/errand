@@ -4,7 +4,7 @@ use super::{
     DeletionDecision, InboundDecision, RawMessage, classify, classify_deletion, is_blocked,
     is_permitted, without_bot_mention,
 };
-use crate::config::schema::ChatConfig;
+use crate::config::schema::{ChatConfig, RequestBudgetConfig};
 
 const CHANNEL: &str = "served-channel";
 
@@ -16,6 +16,7 @@ fn config() -> ChatConfig {
         blocked_user_ids: Vec::new(),
         operator_user_ids: Vec::new(),
         start_on_mention: false,
+        request_budget: RequestBudgetConfig::default(),
     }
 }
 

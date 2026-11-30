@@ -40,6 +40,25 @@
         "startOnMention": {
           "type": "boolean",
           "description": "Require a message to mention the bot before it starts a session."
+        },
+        "requestBudget": {
+          "type": "object",
+          "description": "How the daemon paces the chat sends it starts.",
+          "additionalProperties": false,
+          "properties": {
+            "rate": {
+              "type": "number",
+              "description": "Sustained sends per second once the budget is running."
+            },
+            "burst": {
+              "type": "number",
+              "description": "Sends the bucket may release at once from full."
+            },
+            "startRate": {
+              "type": "number",
+              "description": "Sends per second allowed while sessions start, before the sustained rate applies."
+            }
+          }
         }
       },
       "required": [
@@ -47,7 +66,8 @@
         "channelId",
         "allowedUserIds",
         "blockedUserIds",
-        "operatorUserIds"
+        "operatorUserIds",
+        "requestBudget"
       ]
     },
     "agent": {

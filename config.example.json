@@ -8,7 +8,12 @@
     ],
     "blockedUserIds": [],
     "operatorUserIds": [],
-    "startOnMention": false
+    "startOnMention": false,
+    "requestBudget": {
+      "rate": 40,
+      "burst": 80,
+      "startRate": 5
+    }
   },
   "agent": {
     "provider": "zai-coding-cn",

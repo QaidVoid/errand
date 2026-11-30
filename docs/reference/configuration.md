@@ -42,6 +42,16 @@ Chat connection and who may drive the bot.
 | `operatorUserIds` | `string[]` | none | Accounts that may control any session, not only their own. |
 | `startOnMention` | `boolean` | `false` | Require a message to mention the bot before it starts a session. |
 
+## chat.requestBudget
+
+The daemon's own pacing limits for the chat sends it starts.  The three amounts are configured defaults, chosen below the chat service's published request rate rather than taken from that external claim.
+
+| field | type | default | what it does |
+| --- | --- | --- | --- |
+| `rate` | `number` | `40` | Sustained sends per second once the budget is running. |
+| `burst` | `number` | `80` | Sends the bucket may release at once from full. |
+| `startRate` | `number` | `5` | Sends per second allowed while sessions start, before the sustained rate applies. |
+
 ## agent
 
 Which model the agent talks to, and the credential it reaches it with.
