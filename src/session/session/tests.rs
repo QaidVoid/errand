@@ -9,9 +9,9 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    DescribeImages, DrawImage, Drawn, FetchAttachment, FetchBox, FetchLinked, IncomingMessage,
-    Launcher, OpenPullRequest, RunningBox, SessionHandle, SessionOptions, SessionTimer, Signal,
-    SpeakText, Timers, Unavailable, killed_by, signal_name,
+    DescribeImages, DrawImage, Drawn, FetchAttachment, FetchBox, FetchHttp, FetchLinked,
+    FetchReply, IncomingMessage, Launcher, OpenPullRequest, RunningBox, SessionHandle,
+    SessionOptions, SessionTimer, Signal, SpeakText, Timers, Unavailable, killed_by, signal_name,
 };
 use crate::admission::scheduler::{Clock, Scheduler, Timer};
 use crate::agent::client::AgentProcess;
@@ -802,7 +802,7 @@ fn with_image(content: &str, id: &str) -> IncomingMessage {
     sent.attachments = vec![RawAttachment {
         id: "a1".to_owned(),
         name: "screenshot.png".to_owned(),
-        url: "https://files.example/screenshot.png".to_owned(),
+        url: "https://cdn.discordapp.com/screenshot.png".to_owned(),
         size: PNG.len() as u64,
         content_type: Some("image/png".to_owned()),
     }];
@@ -849,6 +849,9 @@ struct SessionTestCase {
     speak_text: Option<SpeakText>,
     fetch_linked: Option<FetchLinked>,
     fetch_attachment: Option<FetchAttachment>,
+    allowed_attachment_hosts: Option<Vec<String>>,
+    fetch_http: Option<crate::session::session::FetchHttp>,
+    warnings: Option<Arc<Mutex<Vec<String>>>>,
     open_pull_request: Option<OpenPullRequest>,
     github_api: Option<crate::session::pr::Api>,
     unavailable: Option<Unavailable>,
@@ -877,6 +880,9 @@ impl Default for SessionTestCase {
             speak_text: None,
             fetch_linked: None,
             fetch_attachment: None,
+            allowed_attachment_hosts: None,
+            fetch_http: None,
+            warnings: None,
             open_pull_request: None,
             github_api: None,
             unavailable: None,
@@ -937,6 +943,16 @@ async fn with_session(
         750,
     );
     let ended = Arc::new(Mutex::new(Vec::new()));
+    let warnings = case.warnings.clone().unwrap_or_default();
+    let captured = Arc::clone(&warnings);
+    let log = Logger::new(
+        LogFields::new(),
+        Arc::new(move |level, line| {
+            if level <= crate::log::LogLevel::Warn {
+                captured.lock().unwrap().push(line.to_owned());
+            }
+        }),
+    );
 
     let fanout = Arc::new(ViewFanOut::new(silent()));
     fanout
@@ -959,7 +975,7 @@ async fn with_session(
         launcher: sandbox.launcher(),
         scheduler: Arc::clone(&scheduler),
         config: (*config).clone(),
-        log: silent(),
+        log,
         timers: Some(timers.clone()),
         owner_id: OWNER.to_owned(),
         owner_name: Some("amelia".to_owned()),
@@ -985,6 +1001,12 @@ async fn with_session(
         on_model_changed: None,
         memory: case.memory.clone(),
         fetch_attachment: case.fetch_attachment.clone(),
+        allowed_attachment_hosts: Arc::new(
+            case.allowed_attachment_hosts
+                .clone()
+                .unwrap_or_else(|| config.limits.allowed_attachment_hosts.clone()),
+        ),
+        fetch_http: case.fetch_http.clone(),
         describe_images: case.describe_images.clone(),
         draw_image: case.draw_image.clone(),
         speak_text: case.speak_text.clone(),
@@ -3549,6 +3571,159 @@ async fn a_model_that_can_see_is_handed_the_image_itself() {
     .await;
 }
 
+/// An HTTP double that records each URL it is asked to send.
+fn recording_http(reply: FetchReply) -> (FetchHttp, Arc<Mutex<Vec<String>>>) {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&sent);
+    let fetch: FetchHttp = Arc::new(move |url: String| {
+        captured.lock().unwrap().push(url);
+        let reply = FetchReply {
+            status: reply.status,
+            location: reply.location.clone(),
+            body: reply.body.clone(),
+        };
+        Box::pin(async move { Ok(reply) })
+    });
+    (fetch, sent)
+}
+
+/// A host the service does not own is refused before any request goes out.
+#[tokio::test(start_paused = true)]
+async fn an_off_list_host_is_refused_before_a_request_is_sent() {
+    let (http, sent) = recording_http(FetchReply {
+        status: 200,
+        location: None,
+        body: PNG.to_vec(),
+    });
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    with_session(
+        SessionTestCase {
+            allowed_attachment_hosts: Some(vec!["cdn.discordapp.com".to_owned()]),
+            fetch_http: Some(http),
+            warnings: Some(Arc::clone(&warnings)),
+            ..Default::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                let mut sent_message = with_image("what is this?", "m2");
+                sent_message.attachments[0].url = "https://evil.example/screenshot.png".to_owned();
+                harness.session.handle(sent_message).await;
+
+                let said = harness.thread.everything();
+                assert!(
+                    said.contains("evil.example is not an allowed attachment host"),
+                    "{said}"
+                );
+                assert!(sent.lock().unwrap().is_empty());
+                assert!(!said.contains("attachments/screenshot.png"));
+            })
+        },
+    )
+    .await;
+    assert_eq!(warnings.lock().unwrap().len(), 1);
+}
+
+/// A redirect is answered as a refusal naming the target host, and no second
+/// request is sent even when the target is on the allowlist.
+#[tokio::test(start_paused = true)]
+async fn a_redirect_to_an_allowed_host_is_refused_without_a_second_request() {
+    let (http, sent) = recording_http(FetchReply {
+        status: 302,
+        location: Some("https://media.discordapp.net/other.png".to_owned()),
+        body: PNG.to_vec(),
+    });
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    with_session(
+        SessionTestCase {
+            allowed_attachment_hosts: Some(vec![
+                "cdn.discordapp.com".to_owned(),
+                "media.discordapp.net".to_owned(),
+            ]),
+            fetch_http: Some(http),
+            warnings: Some(Arc::clone(&warnings)),
+            ..Default::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                harness
+                    .session
+                    .handle(with_image("what is this?", "m2"))
+                    .await;
+
+                let said = harness.thread.everything();
+                assert!(said.contains("media.discordapp.net"), "{said}");
+                assert!(said.contains("was not fetched"), "{said}");
+                assert_eq!(sent.lock().unwrap().len(), 1);
+            })
+        },
+    )
+    .await;
+    assert_eq!(warnings.lock().unwrap().len(), 1);
+}
+
+/// A redirect to a private address names the address and is never fetched.
+#[tokio::test(start_paused = true)]
+async fn a_redirect_to_a_private_address_is_refused_without_a_second_request() {
+    let (http, sent) = recording_http(FetchReply {
+        status: 302,
+        location: Some("http://169.254.169.1/latest/meta-data".to_owned()),
+        body: PNG.to_vec(),
+    });
+    with_session(
+        SessionTestCase {
+            allowed_attachment_hosts: Some(vec!["cdn.discordapp.com".to_owned()]),
+            fetch_http: Some(http),
+            ..Default::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                harness
+                    .session
+                    .handle(with_image("what is this?", "m2"))
+                    .await;
+
+                let said = harness.thread.everything();
+                assert!(said.contains("169.254.169.1"), "{said}");
+                assert_eq!(sent.lock().unwrap().len(), 1);
+            })
+        },
+    )
+    .await;
+}
+
+/// A host named only in the configuration is accepted, so the fetcher uses
+/// the configured allowlist rather than the built-in defaults.
+#[tokio::test(start_paused = true)]
+async fn the_configured_allowlist_is_the_one_the_fetcher_uses() {
+    let config = config_with(&json!({
+        "limits": { "allowedAttachmentHosts": ["attachments.example"] }
+    }));
+    let (http, sent) = recording_http(FetchReply {
+        status: 200,
+        location: None,
+        body: PNG.to_vec(),
+    });
+    with_session(
+        SessionTestCase {
+            config: Some(config),
+            fetch_http: Some(http),
+            ..Default::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                let mut sent_message = with_image("what is this?", "m2");
+                sent_message.attachments[0].url =
+                    "https://attachments.example/screenshot.png".to_owned();
+                harness.session.handle(sent_message).await;
+
+                assert_eq!(sent.lock().unwrap().len(), 1);
+                assert!(harness.written().contains("attachments/screenshot.png"));
+            })
+        },
+    )
+    .await;
+}
+
 /// The next message picks the session up and the resumed session says so,
 /// which leaves nothing for a notice to add except a line in every thread.
 #[tokio::test(start_paused = true)]
@@ -4660,7 +4835,7 @@ fn from_stranger_with_a_file(content: &str, id: &str) -> IncomingMessage {
     sent.attachments = vec![RawAttachment {
         id: "a1".to_owned(),
         name: "screenshot.png".to_owned(),
-        url: "https://files.example/screenshot.png".to_owned(),
+        url: "https://cdn.discordapp.com/screenshot.png".to_owned(),
         size: PNG.len() as u64,
         content_type: Some("image/png".to_owned()),
     }];
