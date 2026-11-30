@@ -1,0 +1,298 @@
+//! Paces the chat sends the daemon starts, so the daemon stays below the
+//! service rate without waiting for the service to answer with an error.
+//!
+//! One bucket is shared by every thread. Four classes decide which of two
+//! sends goes first when the bucket cannot serve both, but a thread's own
+//! sends always run in the order it queued them, even across classes. A
+//! reaction to a thread's post cannot appear before that post, and a typing
+//! hint cannot announce work the thread has not yet sent.
+//!
+//! Work that cannot run is not dropped here. The caller is told how long to
+//! wait and keeps the work until the bucket can serve it. Typing is the one
+//! class a caller may shed, and that decision belongs to the caller.
+//!
+//! A Ready decision spends a token at the moment it is returned, and the send
+//! it chooses is marked in flight. Two callers cannot spend the same token by
+//! both asking before the send completes. Completion only hands the next send
+//! of that thread to the front of the queue; it spends no token of its own.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use crate::config::schema::RequestBudgetConfig;
+
+/// How the daemon asks for the current time. Injected so a test advances a
+/// fake clock rather than sleeping through a real rate.
+pub type Now = dyn Fn() -> Instant + Send + Sync;
+
+/// The priority of one outbound chat send, from most to least urgent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BudgetClass {
+    /// A new thread or a post in one. These carry the session's actual
+    /// output, so nothing may take their place ahead of them.
+    Post,
+    /// A reaction to a message. Visible, but a post that has not gone out
+    /// yet comes first so the reaction has something to attach to.
+    Reaction,
+    /// An edit to the activity card while a turn runs. Useful while the
+    /// turn is live, but a post tells the person what the turn produced.
+    ActivityEdit,
+    /// A typing hint. Purely decorative, so it is the first work to shed
+    /// when the bucket is under pressure.
+    Typing,
+}
+
+impl BudgetClass {
+    /// All classes in release order, most urgent first.
+    pub const ALL: [Self; 4] = [Self::Post, Self::Reaction, Self::ActivityEdit, Self::Typing];
+}
+
+/// A send wanting a token from the bucket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pending {
+    /// The thread this send belongs to. Order is kept within one thread.
+    pub thread: String,
+    /// How urgent this send is relative to other threads' work.
+    pub class: BudgetClass,
+}
+
+/// What the governor tells the caller about one queued send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// A token was reserved for the chosen send. It may go now.
+    Ready,
+    /// No token is available. Wait this long before asking again.
+    Wait(Duration),
+}
+
+#[derive(Debug)]
+struct Entry {
+    pending: Pending,
+    sequence: u64,
+    head: bool,
+    in_flight: bool,
+}
+
+/// Lower means sent sooner: thread heads first, then the more urgent
+/// class, then the older send.
+fn priority(entry: &Entry) -> (bool, u8, u64) {
+    let rank = match entry.pending.class {
+        BudgetClass::Post => 0,
+        BudgetClass::Reaction => 1,
+        BudgetClass::ActivityEdit => 2,
+        BudgetClass::Typing => 3,
+    };
+    (!entry.head, rank, entry.sequence)
+}
+
+struct State {
+    tokens: f64,
+    updated: Instant,
+    next_sequence: u64,
+    heads: HashMap<String, u64>,
+    waiting: Vec<Entry>,
+}
+
+/// One token bucket and the queue of sends waiting for it.
+pub struct Governor {
+    rate: f64,
+    burst: f64,
+    start_rate: f64,
+    now: Box<Now>,
+    state: Mutex<State>,
+}
+
+impl std::fmt::Debug for Governor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Governor")
+            .field("rate", &self.rate)
+            .field("burst", &self.burst)
+            .field("start_rate", &self.start_rate)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Governor {
+    /// A governor over the configured sustained rate and burst.
+    ///
+    /// `now` supplies the current instant. The caller owns the work being
+    /// sent and calls [`Governor::complete`] after each send so the next
+    /// one from that thread becomes eligible.
+    pub fn new(config: &RequestBudgetConfig, now: Box<Now>) -> Self {
+        let at = now();
+        Self {
+            rate: config.rate,
+            burst: config.burst,
+            start_rate: config.start_rate,
+            now,
+            state: Mutex::new(State {
+                tokens: config.burst,
+                updated: at,
+                next_sequence: 0,
+                heads: HashMap::new(),
+                waiting: Vec::new(),
+            }),
+        }
+    }
+
+    /// The sustained sends per second the bucket refills at.
+    pub fn rate(&self) -> f64 {
+        self.rate
+    }
+
+    /// The largest number of tokens the bucket holds.
+    pub fn burst(&self) -> f64 {
+        self.burst
+    }
+
+    /// The sends per second allowed while sessions start.
+    pub fn start_rate(&self) -> f64 {
+        self.start_rate
+    }
+
+    /// Tokens currently available, after refill up to this instant.
+    pub fn available(&self) -> f64 {
+        let mut state = self.state.lock().expect("the budget lock");
+        self.refill(&mut state);
+        state.tokens
+    }
+
+    /// Queues a send and decides whether it or an earlier one may go now.
+    ///
+    /// Only the oldest unsent send of a thread can be at the head. Later
+    /// sends from that thread stay behind it even when they are more
+    /// urgent, so a reply cannot overtake the post it replies to. A Ready
+    /// decision reserves a token for the chosen send in the same lock as
+    /// the refill, so a second caller cannot spend that token.
+    pub fn submit(&self, pending: Pending) -> Decision {
+        let mut state = self.state.lock().expect("the budget lock");
+        let at = (self.now)();
+        self.refill_at(&mut state, at);
+
+        let head = !state.heads.contains_key(&pending.thread);
+        let sequence = state.next_sequence;
+        state.next_sequence += 1;
+        if head {
+            state.heads.insert(pending.thread.clone(), sequence);
+        }
+        state.waiting.push(Entry {
+            pending,
+            sequence,
+            head,
+            in_flight: false,
+        });
+        self.take(&mut state, at)
+    }
+
+    /// Reserves a token for the next queued send, or says how long to wait.
+    ///
+    /// Returns [`Decision::Ready`] when a token was reserved for the chosen
+    /// send. The caller then sends that work and calls [`Governor::complete`]
+    /// to release the next send of the same thread.
+    pub fn release(&self) -> Decision {
+        let mut state = self.state.lock().expect("the budget lock");
+        let at = (self.now)();
+        self.take(&mut state, at)
+    }
+
+    /// How long until the bucket can serve the next queued send, or nothing
+    /// when there is no queued send.
+    pub fn next_wait(&self) -> Option<Duration> {
+        let state = self.state.lock().expect("the budget lock");
+        let at = (self.now)();
+        if state.waiting.is_empty() {
+            return None;
+        }
+        Some(self.wait_for(&state, at))
+    }
+
+    /// How many sends are waiting for a token.
+    pub fn pending(&self) -> usize {
+        self.state.lock().expect("the budget lock").waiting.len()
+    }
+
+    /// Marks the most urgent in-flight send as done, so the next one from
+    /// that thread becomes eligible. Returns its class, or nothing when no
+    /// send is in flight. Spends no token: that happened when the send was
+    /// reserved.
+    pub fn complete(&self) -> Option<BudgetClass> {
+        let mut state = self.state.lock().expect("the budget lock");
+        let chosen = state
+            .waiting
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.in_flight)
+            .min_by_key(|(_, entry)| priority(entry))
+            .map(|(index, _)| index)?;
+        let entry = state.waiting.remove(chosen);
+        state.heads.remove(&entry.pending.thread);
+        if let Some(next) = state
+            .waiting
+            .iter()
+            .filter(|next| next.pending.thread == entry.pending.thread)
+            .min_by_key(|next| next.sequence)
+            .map(|next| next.sequence)
+        {
+            state.heads.insert(entry.pending.thread.clone(), next);
+            let promoted = state
+                .waiting
+                .iter_mut()
+                .find(|candidate| {
+                    candidate.pending.thread == entry.pending.thread && candidate.sequence == next
+                })
+                .expect("the next send is still queued");
+            promoted.head = true;
+        }
+        Some(entry.pending.class)
+    }
+
+    fn refill(&self, state: &mut State) {
+        let at = (self.now)();
+        self.refill_at(state, at);
+    }
+
+    fn refill_at(&self, state: &mut State, at: Instant) {
+        let elapsed = at.saturating_duration_since(state.updated).as_secs_f64();
+        if elapsed > 0.0 {
+            state.tokens = (state.tokens + elapsed * self.rate).min(self.burst);
+            state.updated = at;
+        }
+    }
+
+    fn can_send(&self, state: &State, at: Instant) -> bool {
+        state.tokens + at.saturating_duration_since(state.updated).as_secs_f64() * self.rate >= 1.0
+    }
+
+    fn wait_for(&self, state: &State, at: Instant) -> Duration {
+        let since = at.saturating_duration_since(state.updated).as_secs_f64();
+        if state.tokens + since * self.rate >= 1.0 {
+            return Duration::ZERO;
+        }
+        let shortfall = 1.0 - state.tokens - since * self.rate;
+        Duration::from_secs_f64(shortfall / self.rate)
+    }
+
+    fn take(&self, state: &mut State, at: Instant) -> Decision {
+        let chosen = state
+            .waiting
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.head && !entry.in_flight)
+            .min_by_key(|(_, entry)| priority(entry))
+            .map(|(index, _)| index);
+        let Some(chosen) = chosen else {
+            return Decision::Ready;
+        };
+        if !self.can_send(state, at) {
+            return Decision::Wait(self.wait_for(state, at));
+        }
+        self.refill_at(state, at);
+        state.tokens -= 1.0;
+        state.waiting[chosen].in_flight = true;
+        Decision::Ready
+    }
+}
+
+#[cfg(test)]
+mod tests;
