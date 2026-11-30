@@ -820,10 +820,6 @@ pub fn detail_of(record: &Value) -> String {
 
 /// What a provider failure says about the turn it interrupted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "the spend cap reporting path consumes this classification"
-)]
 pub enum FailureClass {
     /// The provider is busy and the turn may settle on its own.
     Transient,
@@ -835,10 +831,6 @@ pub enum FailureClass {
 
 /// Permanent phrases outrank status codes: an exhausted spend cap arrives on
 /// a 429, so a quota word in the detail wins over the status code.
-#[allow(
-    dead_code,
-    reason = "the spend cap reporting path consumes this classification"
-)]
 const PERMANENT_MARKERS: [&str; 5] = [
     "spend",
     "quota",
@@ -863,10 +855,6 @@ const TRANSIENT_MARKERS: [&str; 9] = [
 ///
 /// Permanent markers are checked first, then the transient ones. A bare
 /// status code is transient; a quota phrase on the same 429 is permanent.
-#[allow(
-    dead_code,
-    reason = "the spend cap reporting path consumes this classification"
-)]
 pub fn classify_failure(detail: &str) -> FailureClass {
     let lowered = detail.to_lowercase();
     if PERMANENT_MARKERS

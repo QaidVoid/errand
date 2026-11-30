@@ -1532,6 +1532,107 @@ async fn a_retryable_prompt_failure_backs_off_and_fails_the_turn() {
     setup.finish().await;
 }
 
+/// A permanent quota failure is reported once to its own handler and settles
+/// nothing, so the session that owns the turn can report it without a retry
+/// or a second settled report.
+#[tokio::test(start_paused = true)]
+async fn a_spent_quota_stops_retrying_and_reports_once() {
+    let quotas: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let retries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let rejected: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let quota_seen = Arc::clone(&quotas);
+    let retry_seen = Arc::clone(&retries);
+    let rejected_seen = Arc::clone(&rejected);
+    let (handlers, seen) = settled_failures();
+    let setup = client(
+        AgentHandlers {
+            on_quota_spent: Some(Box::new(move |detail: String| {
+                quota_seen.lock().unwrap().push(detail);
+            })),
+            on_retry: Some(Box::new(move |detail: String| {
+                retry_seen.lock().unwrap().push(detail);
+            })),
+            on_command_rejected: Some(Box::new(move |(command, detail): (String, String)| {
+                rejected_seen
+                    .lock()
+                    .unwrap()
+                    .push(format!("{command}:{detail}"));
+            })),
+            on_turn_settled: handlers.on_turn_settled,
+            ..AgentHandlers::default()
+        },
+        300_000,
+    );
+    handshake(&setup).await;
+    assert!(setup.agent.prompt("hello", None, None));
+    settle().await;
+
+    let sent = last_written(&setup.controls, "session/prompt");
+    setup.controls.send(&json!({
+        "jsonrpc": "2.0", "id": sent["id"],
+        "error": { "code": -32603, "message": "rate limited: 429 insufficient_quota" },
+    }));
+    setup
+        .controls
+        .send(&text_chunk("ignored after the refusal"));
+    setup.controls.send(&turn_end());
+    settle().await;
+
+    assert_eq!(
+        *quotas.lock().unwrap(),
+        vec!["rate limited: 429 insufficient_quota".to_owned()]
+    );
+    assert!(retries.lock().unwrap().is_empty());
+    assert!(rejected.lock().unwrap().is_empty());
+    assert!(seen.lock().unwrap().is_empty());
+    setup.finish().await;
+}
+
+/// A bare 429 is still transient: it goes to the retry handler and settles
+/// the turn, the same path a quota failure must not take.
+#[tokio::test(start_paused = true)]
+async fn a_non_quota_429_still_retries() {
+    let quotas: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let retries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let quota_seen = Arc::clone(&quotas);
+    let retry_seen = Arc::clone(&retries);
+    let (handlers, seen) = settled_failures();
+    let setup = client(
+        AgentHandlers {
+            on_quota_spent: Some(Box::new(move |detail: String| {
+                quota_seen.lock().unwrap().push(detail);
+            })),
+            on_retry: Some(Box::new(move |detail: String| {
+                retry_seen.lock().unwrap().push(detail);
+            })),
+            on_turn_settled: handlers.on_turn_settled,
+            ..AgentHandlers::default()
+        },
+        300_000,
+    );
+    handshake(&setup).await;
+    assert!(setup.agent.prompt("hello", None, None));
+    settle().await;
+
+    let sent = last_written(&setup.controls, "session/prompt");
+    setup.controls.send(&json!({
+        "jsonrpc": "2.0", "id": sent["id"],
+        "error": { "code": -32603, "message": "rate limited: 429 rate limit exceeded" },
+    }));
+    settle().await;
+
+    assert!(quotas.lock().unwrap().is_empty());
+    assert_eq!(
+        *retries.lock().unwrap(),
+        vec!["rate limited: 429 rate limit exceeded".to_owned()]
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![Some("rate limited: 429 rate limit exceeded".to_owned())]
+    );
+    setup.finish().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_notice_from_the_agent_is_reported_as_an_error() {
     let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));

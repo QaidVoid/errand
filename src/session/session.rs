@@ -284,6 +284,21 @@ fn first_line(text: &str) -> String {
     }
 }
 
+/// The one line a thread is told when a provider's spend cap is exhausted.
+///
+/// The detail is the provider's own words, which may carry a reset time. It
+/// is trimmed to one line so a provider that answers with a long body cannot
+/// flood the thread. The action tells the reader what to do, since retrying
+/// this prompt cannot help.
+fn quota_spent_line(provider: &str, detail: &str) -> String {
+    let reset = detail
+        .to_ascii_lowercase()
+        .find("reset")
+        .map(|at| format!(" {}", first_line(&detail[at..])))
+        .unwrap_or_default();
+    format!("{provider} has spent its budget, so this prompt cannot run; check billing.{reset}")
+}
+
 /// The signal a shell's `128 + n` exit code stands for, when it is one.
 ///
 /// A shell reports a signal death this way, and so does the sandbox, so a
@@ -681,6 +696,11 @@ enum Signal {
         detail: String,
     },
     Retry(String),
+    /// The provider spent its budget, with the agent's detail.
+    QuotaSpent {
+        provider: String,
+        detail: String,
+    },
     Dialog(DialogRequest),
     DialogTimeout,
     UnsupportedDialog,
@@ -1258,6 +1278,18 @@ impl Running {
                             card: None,
                         })
                         .await;
+                }
+                Signal::QuotaSpent { provider, detail } => {
+                    self.log.warn(
+                        "the provider's spend cap is exhausted",
+                        &fields([
+                            ("provider", LogValue::from(provider.as_str())),
+                            ("detail", LogValue::from(detail.as_str())),
+                        ]),
+                    );
+                    self.say(&quota_spent_line(&provider, &detail)).await;
+                    self.settle_turn(ReactionOutcome::Failed).await;
+                    self.start_pending_turn().await;
                 }
                 Signal::Dialog(request) => {
                     self.reset_idle_timer();
@@ -2332,6 +2364,16 @@ impl Running {
             Signal::CommandRejected { command, detail }
         });
         on!(on_retry, String, Signal::Retry);
+        {
+            let commands = commands.clone();
+            let provider = self.provider();
+            handlers.on_quota_spent = Some(Box::new(move |detail: String| {
+                let _ = commands.try_send(Signal::QuotaSpent {
+                    provider: provider.clone(),
+                    detail,
+                });
+            }));
+        }
         on!(on_dialog, DialogRequest, Signal::Dialog);
         on!(on_dialog_timeout, DialogRequest, |_| Signal::DialogTimeout);
         on!(on_unsupported_dialog, String, |_| Signal::UnsupportedDialog);
