@@ -1,9 +1,203 @@
-use crate::session::event::SessionEvent;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use crate::log::{LogFields, Logger};
+use crate::session::event::{
+    EndReason, NoticeLevel, REFUSAL, ReactionOutcome, SessionEvent, SessionUsage,
+};
 use crate::session::event_log::{
     EventLog, EventRecord, Files, META_FILENAME, MemoryFiles, SEGMENT_BYTES, SEGMENT_PREFIX,
     SEGMENT_SUFFIX, segment_name,
 };
 use crate::session::transcript::{MAX_REPLAYED, Transcript};
+use crate::session::views::{Recorder, SessionView, ViewError, ViewFanOut};
+
+fn silent() -> Logger {
+    Logger::new(LogFields::new(), Arc::new(|_, _| {}))
+}
+
+fn usage() -> SessionUsage {
+    SessionUsage {
+        input: 10,
+        output: 2,
+        cache_read: 90,
+        cache_write: 0,
+        total_tokens: 100,
+        cost: 0.01,
+        context_tokens: 100,
+        context_window: None,
+        turns: 1,
+        model: None,
+    }
+}
+
+/// The named variants that the transcript drops but the log must keep.
+fn state_events() -> Vec<SessionEvent> {
+    vec![
+        SessionEvent::BeginTurn { turn: 3 },
+        SessionEvent::Waiting {
+            text: Some("position 2".to_owned()),
+        },
+        SessionEvent::Reaction {
+            message_id: "m-1".to_owned(),
+            outcome: ReactionOutcome::Accepted,
+        },
+        SessionEvent::Busy { busy: true },
+        SessionEvent::BackgroundAgents { running: 2 },
+        SessionEvent::Close {
+            reason: EndReason::Idle,
+        },
+        SessionEvent::Reply {
+            text: "not yours".to_owned(),
+            command: REFUSAL.to_owned(),
+            card: None,
+        },
+        SessionEvent::Usage { usage: usage() },
+    ]
+}
+
+/// Captures the exact transcript bytes a recorder would write.
+struct Bytes(Mutex<Vec<String>>);
+
+impl Recorder for Bytes {
+    fn append(&self, entry: &SessionEvent, turn: u32) {
+        self.0.lock().unwrap().push(
+            serde_json::to_string(&serde_json::json!({
+                "at": 0,
+                "turn": turn,
+                "entry": entry,
+            }))
+            .unwrap(),
+        );
+    }
+}
+
+/// Collects what a live view is told.
+struct Seeing(Mutex<Vec<String>>);
+
+impl SessionView for Seeing {
+    fn observe<'a>(
+        &'a self,
+        event: &'a SessionEvent,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ViewError>> + Send + 'a>> {
+        self.0.lock().unwrap().push(
+            serde_json::to_value(event).unwrap()["call"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn every_named_variant_gets_a_sequence_from_the_owner() {
+    let files = MemoryFiles::new();
+    let log = EventLog::new(Box::new(files.clone()), None);
+    let fan = Arc::new(ViewFanOut::with_recorder(silent(), 400, None).with_event_log(log));
+    let view = Arc::new(Seeing(Mutex::new(Vec::new())));
+    fan.clone().attach(view.clone()).await;
+
+    let events = state_events();
+    for event in &events {
+        fan.send(event.clone()).await;
+    }
+
+    let records = EventLog::new(Box::new(files), None).from_seq(1);
+    let seqs = records.iter().map(|record| record.seq).collect::<Vec<_>>();
+    assert_eq!(seqs, (1..=8).collect::<Vec<_>>());
+    for (index, record) in records.iter().enumerate() {
+        assert_eq!(record.event, events[index]);
+    }
+    let calls = records
+        .iter()
+        .map(|record| {
+            serde_json::to_value(&record.event).unwrap()["call"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        [
+            "beginTurn",
+            "waiting",
+            "reaction",
+            "busy",
+            "backgroundAgents",
+            "close",
+            "reply",
+            "usage"
+        ]
+    );
+    assert_eq!(view.0.lock().unwrap().len(), events.len());
+}
+
+#[tokio::test]
+async fn the_log_records_the_upload_and_leaves_transcript_bytes_unchanged() {
+    let events = [
+        SessionEvent::BeginTurn { turn: 1 },
+        SessionEvent::Notice {
+            text: "started".to_owned(),
+            level: NoticeLevel::Started,
+            card: None,
+        },
+        SessionEvent::Upload {
+            name: "picture.png".to_owned(),
+            bytes: vec![1, 2, 3],
+            caption: "a caption".to_owned(),
+        },
+        SessionEvent::Usage { usage: usage() },
+    ];
+
+    let plain = Arc::new(Bytes(Mutex::new(Vec::new())));
+    let fan = ViewFanOut::with_recorder(silent(), 400, Some(plain.clone()));
+    for event in &events {
+        fan.send(event.clone()).await;
+    }
+
+    let files = MemoryFiles::new();
+    let log = EventLog::new(Box::new(files.clone()), None);
+    let written = Arc::new(Bytes(Mutex::new(Vec::new())));
+    let fan = ViewFanOut::with_recorder(silent(), 400, Some(written.clone())).with_event_log(log);
+    for event in &events {
+        fan.send(event.clone()).await;
+    }
+
+    assert_eq!(*plain.0.lock().unwrap(), *written.0.lock().unwrap());
+    let records = EventLog::new(Box::new(files), None).from_seq(1);
+    assert_eq!(records.len(), events.len());
+    for (index, record) in records.iter().enumerate() {
+        assert_eq!(record.event, events[index]);
+    }
+    assert_eq!(
+        serde_json::to_value(&records[2].event).unwrap()["call"],
+        "upload"
+    );
+}
+
+#[tokio::test]
+async fn a_logged_fan_out_still_keeps_state_events_out_of_the_transcript() {
+    let files = MemoryFiles::new();
+    let log = EventLog::new(Box::new(files.clone()), None);
+    let written = Arc::new(Bytes(Mutex::new(Vec::new())));
+    let fan = ViewFanOut::with_recorder(silent(), 400, Some(written.clone())).with_event_log(log);
+
+    for event in state_events() {
+        fan.send(event).await;
+    }
+
+    let transcript = written.0.lock().unwrap().clone();
+    assert!(
+        transcript
+            .iter()
+            .all(|line| !line.contains("waiting") && !line.contains("busy")),
+        "{transcript:?}"
+    );
+    assert_eq!(EventLog::new(Box::new(files), None).from_seq(1).len(), 8);
+}
 
 #[test]
 fn twenty_thousand_events_replay_from_several_sequences() {
