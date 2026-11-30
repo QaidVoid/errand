@@ -6,6 +6,8 @@
 //! way a message in the channel does, with the issue as its thread: later
 //! comments continue it, and each turn is answered with one comment.
 
+/// Where the forge poll stopped, kept across daemon restarts.
+pub mod cursor;
 /// Asks the forge what was said to the bot, and turns it into messages.
 pub mod poll;
 /// Sends each thread to the surface it lives on.

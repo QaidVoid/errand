@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use super::{Heard, Poller, as_said, decide, mentions};
 use crate::chat::inbound::InboundDecision;
 use crate::config::schema::ForgeKind;
+use crate::issues::cursor::Cursor;
 use crate::log::{LogFields, Logger};
 use crate::session::pr::{Api, ApiReply};
 
@@ -46,6 +47,7 @@ fn api(answers: BTreeMap<String, Value>) -> (Api, Arc<Mutex<Vec<String>>>) {
 }
 
 fn poller(api: Api) -> Poller {
+    let since = "2026-09-24T10:00:00Z".parse().unwrap();
     Poller {
         api,
         kind: GITHUB,
@@ -55,13 +57,15 @@ fn poller(api: Api) -> Poller {
         repositories: Vec::new(),
         on_mention: true,
         on_assign: true,
-        since: "2026-09-24T10:00:00Z".parse().unwrap(),
+        since,
         floors: BTreeMap::new(),
         log: Logger::new(LogFields::new(), Arc::new(|_level, _line| {})),
         etag: None,
         last_modified: None,
         poll_interval: None,
         retry_after: None,
+        cursor: Cursor::first(since),
+        save: Arc::new(|_cursor| Box::pin(async {})),
     }
 }
 
@@ -1291,4 +1295,51 @@ async fn an_unchanged_notification_list_skips_issue_reads() {
             "If-Modified-Since: Tue, 01 Jan 2026 00:00:00 GMT",
         ]
     );
+}
+
+/// A poll saves the window and validators, and a restarted poller loads them
+/// instead of clamping the window forward to its own start.
+#[tokio::test]
+async fn a_restart_resumes_the_saved_window_and_validators() {
+    let saved = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&saved);
+    let (api, _calls) = api(BTreeMap::from([(
+        "GET /notifications?participating=true&per_page=50".to_owned(),
+        json!([]),
+    )]));
+    let mut first = poller(api);
+    first.since = "2026-09-24T11:05:00Z".parse().unwrap();
+    first.cursor.since = first.since;
+    first
+        .floors
+        .insert(format!("{REPO}#7"), "2026-09-24T11:30:00Z".parse().unwrap());
+    first.etag = Some("\"v4\"".to_owned());
+    first.last_modified = Some("Wed, 23 Sep 2026 12:00:00 GMT".to_owned());
+    first.save = Arc::new(move |cursor| {
+        let sink = Arc::clone(&sink);
+        Box::pin(async move { *sink.lock().unwrap() = Some(cursor) })
+    });
+
+    first.poll().await.expect("poll");
+    let persisted = saved.lock().unwrap().clone().expect("a saved cursor");
+    assert_eq!(persisted.since, first.since);
+    assert_eq!(persisted.etag.as_deref(), Some("\"v4\""));
+    assert_eq!(
+        persisted.last_modified.as_deref(),
+        Some("Wed, 23 Sep 2026 12:00:00 GMT")
+    );
+    assert_eq!(persisted.floors, first.floors);
+
+    let restarted = Cursor {
+        since: persisted.since,
+        floors: persisted.floors.clone(),
+        etag: persisted.etag.clone(),
+        last_modified: persisted.last_modified.clone(),
+        processed: persisted.processed.clone(),
+    };
+    assert_eq!(
+        restarted.since,
+        "2026-09-24T11:05:00Z".parse::<jiff::Timestamp>().unwrap()
+    );
+    assert_eq!(restarted.etag.as_deref(), Some("\"v4\""));
 }
