@@ -16,7 +16,7 @@
 //! both asking before the send completes. Completion only hands the next send
 //! of that thread to the front of the queue; it spends no token of its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -38,12 +38,28 @@ pub type Now = dyn Fn() -> Instant + Send + Sync;
 /// counting double without a connection. The original error is always passed
 /// on unchanged, which leaves the library's backoff intact.
 pub trait ResponseObserver: Send + Sync + 'static {
-    /// Records one unsuccessful response for `route` with HTTP `status`.
-    fn observe(&self, route: &str, status: u16);
+    /// Records one unsuccessful response with HTTP `status`.
+    ///
+    /// `route` is the normalized request path. `ids` are the numeric segments
+    /// it replaced, which are the channel and thread keys the refusal guard
+    /// is queried with. A caller that has no ids passes an empty slice.
+    fn observe(&self, route: &str, ids: &[&str], status: u16);
 }
 
 /// A shared observer, so every thread's classifier sees the same responses.
 pub type SharedObserver = Arc<dyn ResponseObserver>;
+
+/// How long a response stays in the invalid-request window.
+pub const INVALID_REQUEST_WINDOW: Duration = Duration::from_secs(600);
+
+/// The share of the configured threshold at which sends are stopped.
+///
+/// Refusing at 80 percent leaves room for sends already queued and for a
+/// burst before the configured count is reached.
+pub const REFUSE_AT: f64 = 0.8;
+
+/// The rolling record of invalid responses on one key.
+type ResponseWindow = HashMap<String, VecDeque<(Instant, u16)>>;
 
 /// The statuses the budget counts for one route.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,29 +83,97 @@ pub struct RouteStatusCounts {
 /// internally is not counted here. Successful responses are not counted
 /// either. This is a record of what reached the daemon, not a total of every
 /// response the service sent.
-#[derive(Clone, Default)]
+///
+/// Alongside the totals it keeps a rolling ten-minute window of the 401, 403
+/// and 429 responses, so a call can be refused before a route accumulates so
+/// many that the service stops accepting it. The window is pruned on read and
+/// on observation using the injected clock.
+#[derive(Clone)]
 pub struct ResponseCounter {
     by_route: Arc<Mutex<HashMap<String, RouteStatusCounts>>>,
+    window: Arc<Mutex<ResponseWindow>>,
+    now: Arc<Now>,
+}
+
+impl Default for ResponseCounter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ResponseObserver for ResponseCounter {
-    fn observe(&self, route: &str, status: u16) {
+    fn observe(&self, route: &str, ids: &[&str], status: u16) {
         let mut by_route = self.by_route.lock().expect("the response counter lock");
-        let counts = by_route.entry(route.to_owned()).or_default();
-        match status {
-            401 => counts.unauthorized += 1,
-            403 => counts.forbidden += 1,
-            429 => counts.rate_limited += 1,
-            400..=499 => counts.other_client_error += 1,
-            _ => {}
+        for key in std::iter::once(route).chain(ids.iter().copied()) {
+            let counts = by_route.entry(key.to_owned()).or_default();
+            match status {
+                401 => counts.unauthorized += 1,
+                403 => counts.forbidden += 1,
+                429 => counts.rate_limited += 1,
+                400..=499 => counts.other_client_error += 1,
+                _ => {}
+            }
+        }
+        drop(by_route);
+        if matches!(status, 401 | 403 | 429) {
+            let mut window = self.window.lock().expect("the response window lock");
+            let at = (self.now)();
+            for key in std::iter::once(route).chain(ids.iter().copied()) {
+                let entries = window.entry(key.to_owned()).or_default();
+                Self::prune(entries, at);
+                entries.push_back((at, status));
+            }
         }
     }
 }
 
 impl ResponseCounter {
-    /// A new, empty counter.
+    /// A new, empty counter on the host clock.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_clock(Box::new(Instant::now))
+    }
+
+    /// A new, empty counter on an injected clock.
+    ///
+    /// A test advances the clock instead of waiting out the window.
+    pub fn with_clock(now: Box<Now>) -> Self {
+        Self {
+            by_route: Arc::new(Mutex::new(HashMap::new())),
+            window: Arc::new(Mutex::new(HashMap::new())),
+            now: Arc::from(now),
+        }
+    }
+
+    fn prune(entries: &mut VecDeque<(Instant, u16)>, at: Instant) {
+        while entries
+            .front()
+            .is_some_and(|(seen, _)| at.saturating_duration_since(*seen) >= INVALID_REQUEST_WINDOW)
+        {
+            entries.pop_front();
+        }
+    }
+
+    /// Whether `key` is close to `threshold` invalid responses in the window.
+    ///
+    /// Only 401, 403 and 429 count toward the refusal. A response exactly ten
+    /// minutes old has left the window. Sending stops at [`REFUSE_AT`] of the
+    /// configured threshold, not at the threshold itself, so work already
+    /// queued and a burst have room before the configured count is reached.
+    pub fn should_refuse(&self, key: &str, threshold: usize) -> bool {
+        let mut window = self.window.lock().expect("the response window lock");
+        let Some(entries) = window.get_mut(key) else {
+            return false;
+        };
+        Self::prune(entries, (self.now)());
+        #[expect(clippy::cast_precision_loss, reason = "thresholds are small counts")]
+        let close_to = (threshold as f64 * REFUSE_AT).ceil();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a non-negative fraction of a small count stays in range"
+        )]
+        let close_to = (close_to as usize).max(1);
+        entries.len() >= close_to
     }
 
     /// The counts recorded for `route`, or zero counts when none were seen.
@@ -291,6 +375,12 @@ impl Governor {
     /// The current instant on the injected clock.
     pub fn now(&self) -> Instant {
         (self.now)()
+    }
+
+    /// The injected clock, shared with the response counter so the refusal
+    /// window advances with the same time the governor sees.
+    pub fn clock(&self) -> Arc<Now> {
+        Arc::clone(&self.now)
     }
 
     /// The sustained sends per second the bucket refills at.

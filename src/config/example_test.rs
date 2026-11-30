@@ -40,6 +40,10 @@ fn the_example_configuration_is_one_the_daemon_accepts() {
         config.chat.request_budget.start_rate.to_bits(),
         defaults::CHAT_REQUEST_BUDGET_START_RATE.to_bits()
     );
+    assert_eq!(
+        config.chat.request_budget.invalid_request_threshold,
+        defaults::INVALID_REQUEST_THRESHOLD
+    );
     assert_eq!(config.agent.provider, "zai-coding-cn");
     assert_eq!(
         config.agent.delegate.map(|delegate| delegate.model),

@@ -363,6 +363,10 @@ fn defaults_table() -> BTreeMap<&'static str, Value> {
             serde_json::json!(defaults::CHAT_REQUEST_BUDGET_START_RATE),
         ),
         (
+            "requestbudget/invalidrequestthreshold",
+            serde_json::json!(defaults::INVALID_REQUEST_THRESHOLD),
+        ),
+        (
             "sandbox/requirefullenforcement",
             Value::Bool(defaults::REQUIRE_FULL_ENFORCEMENT),
         ),

@@ -80,7 +80,9 @@ pub struct EgressConfig {
 /// The daemon's own pacing limits for the chat sends it starts.
 ///
 /// The three amounts are configured defaults, chosen below the chat service's
-/// published request rate rather than taken from that external claim.
+/// published request rate rather than taken from that external claim. The
+/// refusal threshold is likewise a configured default, set low enough to leave
+/// room before any limit the service may impose.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestBudgetConfig {
@@ -91,6 +93,11 @@ pub struct RequestBudgetConfig {
     /// Sends per second allowed while sessions start, before the sustained
     /// rate applies.
     pub start_rate: f64,
+    /// How many 401, 403 or 429 responses on one route in ten minutes are
+    /// enough to stop sending there. Sending stops at 80 percent of this
+    /// configured count. The default of 200 is deliberately conservative,
+    /// not a claim about a limit the service publishes.
+    pub invalid_request_threshold: usize,
 }
 
 impl Default for RequestBudgetConfig {
@@ -99,6 +106,7 @@ impl Default for RequestBudgetConfig {
             rate: defaults::CHAT_REQUEST_BUDGET_RATE,
             burst: defaults::CHAT_REQUEST_BUDGET_BURST,
             start_rate: defaults::CHAT_REQUEST_BUDGET_START_RATE,
+            invalid_request_threshold: defaults::INVALID_REQUEST_THRESHOLD,
         }
     }
 }
@@ -956,6 +964,11 @@ pub mod defaults {
     pub const CHAT_REQUEST_BUDGET_BURST: f64 = 80.0;
     /// Configured sends per second while sessions start.
     pub const CHAT_REQUEST_BUDGET_START_RATE: f64 = 5.0;
+    /// Configured count of invalid responses on one route in ten minutes that
+    /// stops further sends there. Set to 200 as a configured default rather
+    /// than a claim about any limit the chat service publishes. The guard
+    /// engages at four fifths of this count.
+    pub const INVALID_REQUEST_THRESHOLD: usize = 200;
 
     /// The sandbox backend sessions run under.
     pub const BACKEND: SandboxBackend = SandboxBackend::Bailey;

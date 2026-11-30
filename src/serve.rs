@@ -2065,6 +2065,20 @@ async fn reply_in_channel(reply_with: &Reply<'_>, message: &IncomingMessage, ans
     }
 }
 
+/// Whether the chat budget still admits sends on `key`, saying why when it
+/// does not. Every reply path checks this before it spends a token, so a full
+/// route stops a card, a file and a text reply alike.
+fn reply_allowed(budget: &ChatBudget, key: &str, log: &Logger) -> bool {
+    let Some(refusal) = budget.refusal(key) else {
+        return true;
+    };
+    log.warn(
+        "a reply was refused by the chat request budget",
+        &fields([("detail", LogValue::from(refusal.to_string()))]),
+    );
+    false
+}
+
 /// Posts a card reply through the budget, with paged cards remembered so
 /// their buttons turn it.
 async fn send_card_reply(
@@ -2078,9 +2092,13 @@ async fn send_card_reply(
     let Reply {
         http,
         budget,
+        log,
         pager,
         ..
     } = *reply_with;
+    if !reply_allowed(budget, key, log) {
+        return;
+    }
     let description = redact_text(&card.description, secrets);
     let redacted_pages = card
         .pages
@@ -2122,6 +2140,9 @@ async fn send_text_reply(
     let Reply {
         http, budget, log, ..
     } = *reply_with;
+    if !reply_allowed(budget, key, log) {
+        return;
+    }
     let said = |error: serenity::Error| {
         log.warn(
             "the reply could not be sent",
@@ -2292,6 +2313,9 @@ async fn send_file_in_channel(
         posted = posted.reference_message(&starter);
     }
     let key = channel_id.get().to_string();
+    if !reply_allowed(budget, &key, log) {
+        return false;
+    }
     let sent = budget
         .call(&key, BudgetClass::Post, async {
             channel_id.send_message(http, posted).await

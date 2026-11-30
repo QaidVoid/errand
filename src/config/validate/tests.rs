@@ -112,6 +112,10 @@ fn chat_request_budget_defaults_to_the_configured_amounts() {
         config.chat.request_budget.start_rate.to_bits(),
         defaults::CHAT_REQUEST_BUDGET_START_RATE.to_bits()
     );
+    assert_eq!(
+        config.chat.request_budget.invalid_request_threshold,
+        defaults::INVALID_REQUEST_THRESHOLD
+    );
 }
 
 #[test]
@@ -121,7 +125,12 @@ fn chat_request_budget_accepts_written_amounts() {
             "token": "a.token.value",
             "channelId": "111222333444555666",
             "allowedUserIds": ["777888999000111222"],
-            "requestBudget": { "rate": 10.5, "burst": 20, "startRate": 2 },
+            "requestBudget": {
+                "rate": 10.5,
+                "burst": 20,
+                "startRate": 2,
+                "invalidRequestThreshold": 300,
+            },
         },
     })))
     .expect("the budget resolves");
@@ -138,6 +147,7 @@ fn chat_request_budget_accepts_written_amounts() {
         config.chat.request_budget.start_rate.to_bits(),
         2.0_f64.to_bits()
     );
+    assert_eq!(config.chat.request_budget.invalid_request_threshold, 300);
 }
 
 #[test]
@@ -150,13 +160,17 @@ fn chat_request_budget_refuses_non_positive_or_non_finite_amounts() {
         ("burst", json!(null)),
         ("startRate", json!(-2.5)),
         ("startRate", json!("5")),
+        ("invalidRequestThreshold", json!(0)),
+        ("invalidRequestThreshold", json!(-1)),
+        ("invalidRequestThreshold", json!(2.5)),
+        ("invalidRequestThreshold", json!("800")),
     ] {
         let problems = problems_of(&valid(json!({
             "chat": { "requestBudget": { key: bad } },
         })));
-        let needle = format!("chat.requestBudget.{key} must be a finite number greater than zero");
+        let at = format!("chat.requestBudget.{key} ");
         assert!(
-            problems.iter().any(|problem| problem.contains(&needle)),
+            problems.iter().any(|problem| problem.starts_with(&at)),
             "{key} {bad} was not refused: {problems:?}"
         );
     }

@@ -12,7 +12,7 @@
 //! flag, because the flag would hide the card too; a card keeps bare URLs out
 //! of itself, so leaving previews unmade costs it nothing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -45,7 +45,7 @@ use crate::chat::render::{
 };
 use crate::config::schema::RequestBudgetConfig;
 use crate::issues::thread::logins_plainly;
-use crate::log::{LogValue, Logger, fields};
+use crate::log::{LogLevel, LogValue, Logger, fields, logger};
 use crate::session::event::Card;
 use crate::session::event::CardColor;
 use crate::session::event::Delegated;
@@ -100,7 +100,9 @@ pub(crate) fn classified(observer: &dyn ResponseObserver, error: ServiceError) -
     if let Some(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(response))) =
         error.downcast_ref::<serenity::Error>()
     {
-        observer.observe(&route_of(response), response.status_code.as_u16());
+        let (route, ids) = route_and_ids_of(response);
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        observer.observe(&route, &ids, response.status_code.as_u16());
     }
     let permanent = matches!(
         error.downcast_ref::<serenity::Error>(),
@@ -114,12 +116,15 @@ pub(crate) fn classified(observer: &dyn ResponseObserver, error: ServiceError) -
     error
 }
 
-/// A stable key for one route, from the response serenity handed back.
+/// The route and the ids it replaces, from the response serenity handed back.
 ///
 /// The ids in a path identify one channel or message, not one kind of
 /// request, so every numeric segment is replaced with `{}`. The method is
-/// kept because the same path can carry more than one kind of request.
-fn route_of(response: &serenity::http::ErrorResponse) -> String {
+/// kept because the same path can carry more than one kind of request. The
+/// replaced ids are returned with the route so the response is also counted
+/// under the channel and thread keys the refusal guard is queried with.
+fn route_and_ids_of(response: &serenity::http::ErrorResponse) -> (String, Vec<String>) {
+    let mut ids = Vec::new();
     let path = reqwest::Url::parse(&response.url)
         .map(|url| {
             url.path_segments()
@@ -127,6 +132,7 @@ fn route_of(response: &serenity::http::ErrorResponse) -> String {
                     segments
                         .map(|segment| {
                             if segment.parse::<u64>().is_ok() {
+                                ids.push(segment.to_owned());
                                 "{}"
                             } else {
                                 segment
@@ -138,7 +144,8 @@ fn route_of(response: &serenity::http::ErrorResponse) -> String {
                 .unwrap_or_default()
         })
         .unwrap_or_default();
-    format!("{} /{}", response.method, path.trim_start_matches('/'))
+    let route = format!("{} /{}", response.method, path.trim_start_matches('/'));
+    (route, ids)
 }
 
 /// Whether that status is the service deciding about the request itself,
@@ -204,13 +211,15 @@ pub struct ChatBudget {
     pressure: watch::Receiver<bool>,
     shed: Arc<AtomicUsize>,
     observer: Arc<ResponseCounter>,
+    threshold: usize,
+    refused_routes: Arc<Mutex<HashSet<String>>>,
 }
 
 impl ChatBudget {
     /// A budget over the configured rates, using the host clock and timer.
     pub fn new(config: &RequestBudgetConfig) -> Self {
         let governor = Arc::new(Governor::with_system_clock(config));
-        Self::build(governor)
+        Self::build(governor, config.invalid_request_threshold)
     }
 
     /// A budget over the configured rates with an injected clock and timer.
@@ -224,19 +233,25 @@ impl ChatBudget {
         sleep: Arc<BudgetSleep>,
     ) -> Self {
         let governor = Arc::new(Governor::with_clock(config, now, sleep));
-        Self::build(governor)
+        Self::build(governor, config.invalid_request_threshold)
     }
 
-    fn build(governor: Arc<Governor>) -> Self {
+    fn build(governor: Arc<Governor>, threshold: usize) -> Self {
         let pressure = governor.pressure();
         let sleep = governor.sleep();
+        let observer = Arc::new(ResponseCounter::with_clock(Box::new({
+            let clock = governor.clock();
+            move || clock()
+        })));
         Self {
             governor,
             gate: Arc::new(AsyncMutex::new(())),
             sleep,
             pressure,
             shed: Arc::new(AtomicUsize::new(0)),
-            observer: Arc::new(ResponseCounter::new()),
+            observer,
+            threshold,
+            refused_routes: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -270,6 +285,15 @@ impl ChatBudget {
         Arc::clone(&self.observer)
     }
 
+    /// The refusal for one route, when its invalid-request window is full.
+    ///
+    /// Callers that submit work through the governor directly, rather than
+    /// through a wrapped transport, use this before sending so the same guard
+    /// applies to every outbound call.
+    pub fn refusal(&self, route: &str) -> Option<ServiceError> {
+        refusal(&self.observer, self.threshold, &self.refused_routes, route)
+    }
+
     /// A signal that changes while the bucket is under pressure.
     fn pressure_receiver(&self) -> watch::Receiver<bool> {
         self.pressure.clone()
@@ -299,6 +323,9 @@ impl ChatBudget {
             governor: Arc::clone(&self.governor),
             gate: Arc::clone(&self.gate),
             sleep: Arc::clone(&self.sleep),
+            observer: Arc::clone(&self.observer),
+            threshold: self.threshold,
+            refused_routes: Arc::clone(&self.refused_routes),
             thread,
         })
     }
@@ -309,7 +336,9 @@ impl ChatBudget {
     /// another thread can take the next token ahead of it. The gate is held
     /// only across the call and its completion. A call cancelled while
     /// waiting drops its queued entry; one cancelled after a token was
-    /// reserved completes that entry so the thread can send again.
+    /// reserved completes that entry so the thread can send again. Callers
+    /// check [`ChatBudget::refusal`] before submitting so a full route spends
+    /// no token.
     pub async fn call<Fut, R>(&self, thread: &str, class: BudgetClass, call: Fut) -> R
     where
         Fut: Future<Output = R> + Send,
@@ -344,6 +373,56 @@ impl Drop for CallGuard {
             self.governor.cancel(self.sequence);
         }
     }
+}
+
+/// Checks the invalid-request window for one route and returns the refusal
+/// to hand back instead of sending, logging once while the guard stays on.
+fn refusal(
+    observer: &ResponseCounter,
+    threshold: usize,
+    refused_routes: &Mutex<HashSet<String>>,
+    route: &str,
+) -> Option<ServiceError> {
+    refusal_logged(
+        observer,
+        threshold,
+        refused_routes,
+        route,
+        &logger(LogLevel::Warn),
+    )
+}
+
+/// The refusal check with an injected logger, so a test can count the lines.
+pub(crate) fn refusal_logged(
+    observer: &ResponseCounter,
+    threshold: usize,
+    refused_routes: &Mutex<HashSet<String>>,
+    route: &str,
+    log: &Logger,
+) -> Option<ServiceError> {
+    if !observer.should_refuse(route, threshold) {
+        let mut routes = refused_routes.lock().expect("the refusal flag lock");
+        routes.remove(route);
+        return None;
+    }
+    let first = {
+        let mut routes = refused_routes.lock().expect("the refusal flag lock");
+        routes.insert(route.to_owned())
+    };
+    if first {
+        let counts = observer.counts_for(route);
+        log.warn(
+            &format!(
+                "chat sends refused on route {route}: {} unauthorized, {} forbidden, \
+                 {} rate limited in ten minutes",
+                counts.unauthorized, counts.forbidden, counts.rate_limited
+            ),
+            &fields([]),
+        );
+    }
+    Some(Box::new(PermanentFailure(format!(
+        "chat sends refused on route {route}: too many invalid responses in ten minutes"
+    ))))
 }
 
 async fn governed_call<Fut, R>(
@@ -388,161 +467,105 @@ pub struct GovernedTransport<T: ThreadTransport> {
     governor: Arc<Governor>,
     gate: Arc<AsyncMutex<()>>,
     sleep: Arc<BudgetSleep>,
+    observer: Arc<ResponseCounter>,
+    threshold: usize,
+    refused_routes: Arc<Mutex<HashSet<String>>>,
     thread: String,
+}
+
+impl<T: ThreadTransport> GovernedTransport<T> {
+    fn governed<Fut, R>(&self, call: Fut, class: BudgetClass) -> ServiceCall<R>
+    where
+        Fut: Future<Output = Result<R, ServiceError>> + Send + 'static,
+        R: Send + 'static,
+    {
+        if let Some(refusal) = refusal(
+            &self.observer,
+            self.threshold,
+            &self.refused_routes,
+            &self.thread,
+        ) {
+            return Box::pin(async move { Err(refusal) });
+        }
+        Box::pin(governed_call(
+            Arc::clone(&self.governor),
+            Arc::clone(&self.gate),
+            Arc::clone(&self.sleep),
+            self.thread.clone(),
+            class,
+            call,
+        ))
+    }
 }
 
 impl<T: ThreadTransport> ThreadTransport for GovernedTransport<T> {
     fn send(&self, message: Outgoing) -> ServiceCall<MessageHandle> {
         let inner = Arc::clone(&self.inner);
-        let governor = Arc::clone(&self.governor);
-        let gate = Arc::clone(&self.gate);
-        let sleep = Arc::clone(&self.sleep);
-        let thread = self.thread.clone();
-        let call = governed_call(
-            governor,
-            gate,
-            sleep,
-            thread,
-            BudgetClass::Post,
-            async move { inner.send(message).await },
-        );
-        Box::pin(call)
+        self.governed(async move { inner.send(message).await }, BudgetClass::Post)
     }
 
     fn edit(&self, message_id: String, content: String) -> ServiceCall<()> {
         let inner = Arc::clone(&self.inner);
-        let governor = Arc::clone(&self.governor);
-        let gate = Arc::clone(&self.gate);
-        let sleep = Arc::clone(&self.sleep);
-        let thread = self.thread.clone();
-        let call = governed_call(
-            governor,
-            gate,
-            sleep,
-            thread,
-            BudgetClass::ActivityEdit,
+        self.governed(
             async move { inner.edit(message_id, content).await },
-        );
-        Box::pin(call)
+            BudgetClass::ActivityEdit,
+        )
     }
 
     fn edit_card(&self, message_id: String, card: Card, page: usize) -> ServiceCall<()> {
         let inner = Arc::clone(&self.inner);
-        let governor = Arc::clone(&self.governor);
-        let gate = Arc::clone(&self.gate);
-        let sleep = Arc::clone(&self.sleep);
-        let thread = self.thread.clone();
-        let call = governed_call(
-            governor,
-            gate,
-            sleep,
-            thread,
-            BudgetClass::ActivityEdit,
+        self.governed(
             async move { inner.edit_card(message_id, card, page).await },
-        );
-        Box::pin(call)
+            BudgetClass::ActivityEdit,
+        )
     }
 
     fn delete(&self, message_id: String) -> ServiceCall<()> {
         let inner = Arc::clone(&self.inner);
-        let governor = Arc::clone(&self.governor);
-        let gate = Arc::clone(&self.gate);
-        let sleep = Arc::clone(&self.sleep);
-        let thread = self.thread.clone();
-        let call = governed_call(
-            governor,
-            gate,
-            sleep,
-            thread,
-            BudgetClass::ActivityEdit,
+        self.governed(
             async move { inner.delete(message_id).await },
-        );
-        Box::pin(call)
+            BudgetClass::ActivityEdit,
+        )
     }
 
     fn fetch(&self, message_id: String) -> ServiceCall<Option<MessageHandle>> {
         let inner = Arc::clone(&self.inner);
-        let governor = Arc::clone(&self.governor);
-        let gate = Arc::clone(&self.gate);
-        let sleep = Arc::clone(&self.sleep);
-        let thread = self.thread.clone();
-        let call = governed_call(
-            governor,
-            gate,
-            sleep,
-            thread,
-            BudgetClass::ActivityEdit,
+        self.governed(
             async move { inner.fetch(message_id).await },
-        );
-        Box::pin(call)
+            BudgetClass::ActivityEdit,
+        )
     }
 
     fn react(&self, message_id: String, glyph: String) -> ServiceCall<()> {
         let inner = Arc::clone(&self.inner);
-        let governor = Arc::clone(&self.governor);
-        let gate = Arc::clone(&self.gate);
-        let sleep = Arc::clone(&self.sleep);
-        let thread = self.thread.clone();
-        let call = governed_call(
-            governor,
-            gate,
-            sleep,
-            thread,
-            BudgetClass::Reaction,
+        self.governed(
             async move { inner.react(message_id, glyph).await },
-        );
-        Box::pin(call)
+            BudgetClass::Reaction,
+        )
     }
 
     fn remove_reaction(&self, message_id: String, glyph: String) -> ServiceCall<()> {
         let inner = Arc::clone(&self.inner);
-        let governor = Arc::clone(&self.governor);
-        let gate = Arc::clone(&self.gate);
-        let sleep = Arc::clone(&self.sleep);
-        let thread = self.thread.clone();
-        let call = governed_call(
-            governor,
-            gate,
-            sleep,
-            thread,
-            BudgetClass::Reaction,
+        self.governed(
             async move { inner.remove_reaction(message_id, glyph).await },
-        );
-        Box::pin(call)
+            BudgetClass::Reaction,
+        )
     }
 
     fn set_archived(&self, archived: bool) -> ServiceCall<()> {
         let inner = Arc::clone(&self.inner);
-        let governor = Arc::clone(&self.governor);
-        let gate = Arc::clone(&self.gate);
-        let sleep = Arc::clone(&self.sleep);
-        let thread = self.thread.clone();
-        let call = governed_call(
-            governor,
-            gate,
-            sleep,
-            thread,
-            BudgetClass::ActivityEdit,
+        self.governed(
             async move { inner.set_archived(archived).await },
-        );
-        Box::pin(call)
+            BudgetClass::ActivityEdit,
+        )
     }
 
     fn send_typing(&self) -> ServiceCall<()> {
         let inner = Arc::clone(&self.inner);
-        let governor = Arc::clone(&self.governor);
-        let gate = Arc::clone(&self.gate);
-        let sleep = Arc::clone(&self.sleep);
-        let thread = self.thread.clone();
-        let call = governed_call(
-            governor,
-            gate,
-            sleep,
-            thread,
-            BudgetClass::Typing,
+        self.governed(
             async move { inner.send_typing().await },
-        );
-        Box::pin(call)
+            BudgetClass::Typing,
+        )
     }
 }
 /// One message on its way out: words, maybe a file, maybe a card.
@@ -2121,6 +2144,9 @@ impl ChatThreadFactory {
         let http = Arc::clone(&self.http);
         let name = name.to_owned();
         let key = self.channel_id.get().to_string();
+        if let Some(refusal) = self.budget.refusal(&key) {
+            return Err(refusal.to_string());
+        }
         let call = self.budget.call(&key, BudgetClass::Post, async move {
             channel_id
                 .create_thread_from_message(
@@ -2150,6 +2176,9 @@ impl ChatThreadFactory {
         let http = Arc::clone(&self.http);
         let opener = plain(opener);
         let key = self.channel_id.get().to_string();
+        if let Some(refusal) = self.budget.refusal(&key) {
+            return Err(refusal.to_string());
+        }
         let call = self.budget.call(&key, BudgetClass::Post, async move {
             channel_id.send_message(&http, opener).await
         });
@@ -2168,6 +2197,9 @@ impl ChatThreadFactory {
     pub async fn port_for(&self, thread_id: ChannelId) -> Option<ChatThread<SerenityThread>> {
         let http = Arc::clone(&self.http);
         let key = thread_id.get().to_string();
+        if self.budget.refusal(&key).is_some() {
+            return None;
+        }
         let channel = self
             .budget
             .call(&key, BudgetClass::ActivityEdit, async move {
@@ -2191,6 +2223,13 @@ impl ChatThreadFactory {
         {
             let http = Arc::clone(&self.http);
             let key = thread_id.get().to_string();
+            if let Some(refusal) = self.budget.refusal(&key) {
+                self.log.warn(
+                    "could not reopen a thread",
+                    &fields([("detail", LogValue::from(refusal.to_string()))]),
+                );
+                return Some(self.adopt(thread_id));
+            }
             let result = self
                 .budget
                 .call(&key, BudgetClass::ActivityEdit, async move {
