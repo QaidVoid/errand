@@ -149,7 +149,11 @@ fn fake_api(answers: BTreeMap<String, Answer>) -> (Arc<FakeApi>, Api) {
                 .get(&format!("{} {}", init.method, path))
                 .cloned()
                 .unwrap_or((200, serde_json::json!({})));
-            ApiReply { status, body }
+            ApiReply {
+                headers: Vec::new(),
+                status,
+                body,
+            }
         })
     });
     (fake, api)
@@ -825,6 +829,7 @@ async fn a_fork_that_is_not_there_yet_is_waited_for() {
                 let seen = watcher.fetch_add(1, Ordering::SeqCst) + 1;
                 let status = if seen < 3 { 404 } else { 200 };
                 return ApiReply {
+                    headers: Vec::new(),
                     status,
                     body: serde_json::json!({}),
                 };
@@ -1947,6 +1952,7 @@ async fn forgejo_api_for_sends_the_expected_http_request() {
     let reply = api(
         "/repos/upstream/project/pulls".into(),
         ApiCall {
+            headers: Vec::new(),
             method: "POST".into(),
             token: "wire-token".into(),
             body: Some(serde_json::json!({"head": "bot:branch"})),
@@ -2026,6 +2032,7 @@ async fn forge_api_reuses_a_connection_between_calls() {
         let reply = api(
             "/user".into(),
             ApiCall {
+                headers: Vec::new(),
                 method: "GET".into(),
                 token: "token".into(),
                 body: None,
@@ -2037,4 +2044,49 @@ async fn forge_api_reuses_a_connection_between_calls() {
     }
     server.abort();
     assert_eq!(peers[0], peers[1]);
+}
+
+#[tokio::test]
+async fn forge_api_for_sends_extra_headers_and_reads_watched_ones() {
+    use axum::{Router, body::Body, extract::Request as HttpRequest, routing::any};
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sender = Arc::new(Mutex::new(Some(tx)));
+    let app = Router::new().fallback(any(move |request: HttpRequest<Body>| {
+        let sender = Arc::clone(&sender);
+        async move {
+            let (parts, _) = request.into_parts();
+            sender.lock().unwrap().take().unwrap().send(parts).unwrap();
+            let mut reply = axum::http::Response::new(axum::body::Body::empty());
+            reply
+                .headers_mut()
+                .insert("etag", "\"v7\"".parse().unwrap());
+            reply
+                .headers_mut()
+                .insert("x-poll-interval", "90".parse().unwrap());
+            reply
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let api = super::api_for(&forgejo(&format!("http://{address}/forge")));
+    let reply = api(
+        "/user".into(),
+        ApiCall {
+            method: "GET".into(),
+            token: "token".into(),
+            body: None,
+            headers: vec![("If-None-Match".into(), "\"v6\"".into())],
+        },
+    )
+    .await;
+    let parts = rx.await.unwrap();
+    server.abort();
+    assert_eq!(parts.headers["if-none-match"], "\"v6\"");
+    assert!(reply.headers.contains(&("etag".into(), "\"v7\"".into())));
+    assert!(
+        reply
+            .headers
+            .contains(&("x-poll-interval".into(), "90".into()))
+    );
 }

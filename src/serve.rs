@@ -134,6 +134,7 @@ async fn listen_on_forge(
     let me = api(
         "/user".to_owned(),
         ApiCall {
+            headers: Vec::new(),
             method: "GET".to_owned(),
             token: forge.token.clone(),
             body: None,
@@ -166,6 +167,10 @@ async fn listen_on_forge(
         since: jiff::Timestamp::now(),
         floors: BTreeMap::new(),
         log: log.clone(),
+        etag: None,
+        last_modified: None,
+        poll_interval: None,
+        retry_after: None,
     };
     let log = log.clone();
     tokio::spawn(async move {

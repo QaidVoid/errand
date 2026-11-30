@@ -78,6 +78,7 @@ fn routed_at(
         seen.lock().unwrap().push(path);
         Box::pin(async {
             ApiReply {
+                headers: Vec::new(),
                 status: 201,
                 body: json!({}),
             }
