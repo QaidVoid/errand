@@ -173,6 +173,26 @@ An agent that re-encodes or splits a key defeats scrubbing. The broker keeping
 the real key out of the sandbox is what protects it.
 :::
 
+## The same-uid threat model
+
+The provider key lives in the configuration file. There is no separate
+credential file for it. Keep that file at mode 0600, readable only by the
+account that runs the daemon. Keep it outside every path the sandbox grants to
+a session. A grant that reaches the directory holding the config file lets the
+agent read the key, even with the mode set correctly for the daemon account,
+because the session runs as the same uid.
+
+Before the daemon reads the configuration, it clears its dumpable flag with
+`PR_SET_DUMPABLE=0`. That is what stops another process running as the same
+uid from reading the daemon's environ or its memory: the kernel refuses those
+reads once the flag is clear. The flag does not make the config file private
+on its own, which is why the file mode and the sandbox grants still matter.
+
+Root on the host defeats both measures. Root can read any file regardless of
+its mode and can attach to a process even when the dumpable flag is clear, so
+neither the 0600 mode nor the cleared flag protects the key from a privileged
+host user. Treat the host root account as trusted.
+
 ## What is not confined
 
 - **The daemon.** It holds the chat token and starts the sandboxes.
