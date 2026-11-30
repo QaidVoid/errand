@@ -18,6 +18,7 @@
 //! the library next says where the shard is.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serenity::builder::{
@@ -188,6 +189,8 @@ pub struct Gateway {
     ready: tokio::sync::watch::Receiver<bool>,
     /// The other end of `ready`; held so the channel cannot die first.
     ready_sender: tokio::sync::watch::Sender<bool>,
+    /// How many Ready events this process has seen, counted in memory only.
+    identifies: Arc<AtomicU64>,
     /// The paged cards the daemon posted, which a click on a button turns.
     pager: Arc<Pager>,
 }
@@ -213,6 +216,7 @@ impl Gateway {
             shard: std::sync::Mutex::new(None),
             ready,
             ready_sender,
+            identifies: Arc::new(AtomicU64::new(0)),
             pager,
         })
     }
@@ -321,6 +325,42 @@ impl Gateway {
     /// case the daemon says what to change rather than waiting.
     pub fn login_is_permanent(error: &serenity::Error) -> bool {
         is_permanent(error)
+    }
+
+    /// How many identifies this process has made, counted from Ready events.
+    ///
+    /// Every Ready counts, because the library dispatches a separate resumed
+    /// event for a session it picked back up and never calls `ready` for one.
+    /// The library also keeps session state private and offers no way to
+    /// inject a session, so this daemon never resumes: a Ready is always a
+    /// fresh identify. The count lives only in memory and starts at zero on
+    /// each launch.
+    pub fn identify_count(&self) -> u64 {
+        self.identifies.load(Ordering::Relaxed)
+    }
+
+    /// Applies the parts of a Ready event this daemon needs: the bot's own
+    /// id, the shard to send presence through, one identify, and the signal
+    /// that the connection is usable.
+    pub(crate) fn record_ready(
+        &self,
+        bot_id: String,
+        shard: Option<serenity::gateway::ShardMessenger>,
+    ) {
+        *self.bot_id.lock().expect("the bot id lock") = Some(bot_id);
+        if let Some(shard) = shard {
+            *self.shard.lock().expect("the shard lock") = Some(shard);
+        }
+        self.identifies.fetch_add(1, Ordering::Relaxed);
+        self.ready_sender.send_replace(true);
+    }
+
+    /// Reports the identify count once, when the daemon shuts down.
+    pub fn log_identify_count(&self) {
+        self.log.info(
+            "the chat gateway identified this many times",
+            &fields([("identifies", LogValue::from(self.identify_count()))]),
+        );
     }
 }
 
@@ -504,9 +544,7 @@ impl EventHandler for Gateway {
     }
 
     async fn ready(&self, ctx: Context, ready: Ready) {
-        *self.bot_id.lock().expect("the bot id lock") = Some(ready.user.id.get().to_string());
-        *self.shard.lock().expect("the shard lock") = Some(ctx.shard);
-        self.ready_sender.send_replace(true);
+        self.record_ready(ready.user.id.get().to_string(), Some(ctx.shard));
     }
 }
 
