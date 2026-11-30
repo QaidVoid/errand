@@ -42,10 +42,21 @@ fn governor(rate: f64, burst: f64, clock: &FakeClock) -> Governor {
 }
 
 fn send(governor: &Governor, thread: &str, class: BudgetClass) -> Decision {
-    governor.submit(Pending {
-        thread: thread.to_owned(),
-        class,
-    })
+    governor
+        .submit(Pending {
+            thread: thread.to_owned(),
+            class,
+        })
+        .1
+}
+
+fn queue(governor: &Governor, thread: &str, class: BudgetClass) -> u64 {
+    governor
+        .submit(Pending {
+            thread: thread.to_owned(),
+            class,
+        })
+        .0
 }
 
 fn drain(governor: &Governor) -> Vec<BudgetClass> {
@@ -251,4 +262,76 @@ fn refill_matches_the_configured_rate_and_stops_at_the_burst() {
     assert_eq!(budget.available().to_bits(), 1.0_f64.to_bits());
     clock.advance(Duration::from_millis(250));
     assert_eq!(budget.available().to_bits(), 2.0_f64.to_bits());
+}
+
+#[test]
+fn a_waiting_post_takes_the_token_before_a_waiting_typing_hint() {
+    let clock = FakeClock::new();
+    let budget = governor(1.0, 1.0, &clock);
+
+    assert_eq!(send(&budget, "spent", BudgetClass::Post), Decision::Ready);
+    assert_eq!(budget.complete(), Some(BudgetClass::Post));
+
+    let typing = queue(&budget, "low", BudgetClass::Typing);
+    let post = queue(&budget, "high", BudgetClass::Post);
+    assert_eq!(budget.pending(), 2);
+
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(budget.release(), Decision::Ready);
+    assert!(budget.reserved(post));
+    assert!(!budget.reserved(typing));
+
+    assert_eq!(budget.complete_sequence(post), Some(BudgetClass::Post));
+    assert_eq!(budget.pending(), 1);
+}
+
+#[test]
+fn cancelling_a_waiting_send_removes_it_without_spending_a_token() {
+    let clock = FakeClock::new();
+    let budget = governor(1.0, 1.0, &clock);
+
+    assert_eq!(send(&budget, "spent", BudgetClass::Post), Decision::Ready);
+    assert_eq!(budget.complete(), Some(BudgetClass::Post));
+
+    let dead = queue(&budget, "gone", BudgetClass::Typing);
+    assert!(budget.cancel(dead));
+    assert_eq!(budget.pending(), 0);
+    assert_eq!(budget.available().to_bits(), 0.0_f64.to_bits());
+
+    clock.advance(Duration::from_secs(1));
+    let live = queue(&budget, "live", BudgetClass::Post);
+    assert!(budget.reserved(live));
+    assert_eq!(budget.complete_sequence(live), Some(BudgetClass::Post));
+    assert_eq!(budget.pending(), 0);
+}
+
+#[test]
+fn cancelling_an_in_flight_send_is_not_allowed() {
+    let clock = FakeClock::new();
+    let budget = governor(1.0, 1.0, &clock);
+
+    let live = queue(&budget, "live", BudgetClass::Post);
+    assert!(budget.reserved(live));
+    assert!(!budget.cancel(live));
+    assert_eq!(budget.pending(), 1);
+    assert_eq!(budget.complete_sequence(live), Some(BudgetClass::Post));
+}
+
+#[test]
+fn cancelling_a_thread_head_promotes_the_next_send_of_that_thread() {
+    let clock = FakeClock::new();
+    let budget = governor(1.0, 1.0, &clock);
+
+    assert_eq!(send(&budget, "spent", BudgetClass::Post), Decision::Ready);
+    assert_eq!(budget.complete(), Some(BudgetClass::Post));
+
+    let first = queue(&budget, "same", BudgetClass::Reaction);
+    let second = queue(&budget, "same", BudgetClass::Typing);
+    assert!(budget.cancel(first));
+    assert_eq!(budget.pending(), 1);
+
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(budget.release(), Decision::Ready);
+    assert!(budget.reserved(second));
+    assert_eq!(budget.complete_sequence(second), Some(BudgetClass::Typing));
 }
