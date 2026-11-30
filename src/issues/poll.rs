@@ -22,6 +22,15 @@ use crate::session::pr::{Api, ApiCall, ApiReply};
 
 use super::cursor::{Cursor, Save};
 
+/// What the last notification list answered, for logging state changes once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollStatus {
+    /// The list was fetched and answered with activity to read.
+    Changed,
+    /// The forge answered 304, so the list has not changed.
+    NotModified,
+}
+
 /// Something said to the bot on a forge, ready to hand to the daemon.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Heard {
@@ -82,6 +91,9 @@ pub struct Poller {
     pub cursor: Cursor,
     /// Saves the cursor after a poll. Injected so tests need no filesystem.
     pub save: Save,
+    /// The last status reported to the log, so a run of identical polls says
+    /// nothing and a change says one line.
+    pub last_status: Option<PollStatus>,
 }
 
 /// One thing said on an issue, before it is judged.
@@ -124,6 +136,7 @@ impl Poller {
         let Some(answer) = self.notifications().await? else {
             // A 304 says the list is unchanged, so nothing in it needs
             // reading. The validators it carried have already been kept.
+            self.report(PollStatus::NotModified);
             return Ok(Vec::new());
         };
         let Value::Array(notifications) = answer else {
@@ -131,15 +144,19 @@ impl Poller {
                 "{name} answered the notifications with something that is not a list"
             ));
         };
+        self.report(PollStatus::Changed);
 
         let mut heard = Vec::new();
         for notification in &notifications {
             match self.read(notification).await {
                 Ok(found) => {
-                    for item in &found {
+                    for item in found {
+                        if self.cursor.processed(&item.message.id) {
+                            continue;
+                        }
                         self.cursor.remember(item.message.id.clone());
+                        heard.push(item);
                     }
-                    heard.extend(found);
                     self.mark_read(notification).await;
                 }
                 Err(why) => self.log.warn(
@@ -149,6 +166,19 @@ impl Poller {
             }
         }
         Ok(heard)
+    }
+
+    /// Says the poll's state once, when it differs from the last one.
+    fn report(&mut self, status: PollStatus) {
+        if self.last_status == Some(status) {
+            return;
+        }
+        self.last_status = Some(status);
+        let message = match status {
+            PollStatus::Changed => "the forge poll state: changed",
+            PollStatus::NotModified => "the forge poll state: not modified",
+        };
+        self.log.info(message, &fields([]));
     }
 
     /// Keeps the poller's window and validators in the cursor, then saves it.

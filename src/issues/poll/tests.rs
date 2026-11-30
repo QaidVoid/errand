@@ -16,6 +16,21 @@ const BOT: &str = "errand-bot";
 const REPO: &str = "Acme/widgets";
 const GITHUB: ForgeKind = ForgeKind::Github;
 
+/// A logger whose lines are kept for assertions, so no test reads a stream.
+fn log() -> (Arc<Mutex<Vec<String>>>, Logger) {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&lines);
+    (
+        lines,
+        Logger::new(
+            LogFields::new(),
+            Arc::new(move |_level, line| {
+                sink.lock().unwrap().push(line.to_owned());
+            }),
+        ),
+    )
+}
+
 /// Answers each `METHOD path` from a table, and records every call made.
 /// Anything not in the table is a 404, so a call nobody expected shows.
 fn api(answers: BTreeMap<String, Value>) -> (Api, Arc<Mutex<Vec<String>>>) {
@@ -66,6 +81,7 @@ fn poller(api: Api) -> Poller {
         retry_after: None,
         cursor: Cursor::first(since),
         save: Arc::new(|_cursor| Box::pin(async {})),
+        last_status: None,
     }
 }
 
@@ -977,7 +993,7 @@ async fn forgejo_pull_notification_is_heard_and_marked_read() {
 }
 
 #[tokio::test]
-async fn failed_mark_read_delivers_activity_and_forgejo_floor_prevents_repeat() {
+async fn failed_mark_read_delivers_activity_at_most_once() {
     for kind in [ForgeKind::Github, ForgeKind::Forgejo] {
         let notice = notification("mention", None);
         let mut table = answers(
@@ -1031,15 +1047,12 @@ async fn failed_mark_read_delivers_activity_and_forgejo_floor_prevents_repeat() 
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].message.content, "fix it");
         let second = poller.poll().await.expect("retry unread notification");
-        match kind {
-            ForgeKind::Github => assert_eq!(second.len(), 1),
-            ForgeKind::Forgejo => {
-                assert!(second.is_empty());
-                assert_eq!(
-                    poller.floors[&format!("{REPO}#7")],
-                    "2026-09-24T12:30:00Z".parse::<jiff::Timestamp>().unwrap()
-                );
-            }
+        assert!(second.is_empty(), "an id is acted on at most once");
+        if kind == ForgeKind::Forgejo {
+            assert_eq!(
+                poller.floors[&format!("{REPO}#7")],
+                "2026-09-24T12:30:00Z".parse::<jiff::Timestamp>().unwrap()
+            );
         }
         assert_eq!(
             calls
@@ -1342,4 +1355,155 @@ async fn a_restart_resumes_the_saved_window_and_validators() {
         "2026-09-24T11:05:00Z".parse::<jiff::Timestamp>().unwrap()
     );
     assert_eq!(restarted.etag.as_deref(), Some("\"v4\""));
+}
+
+/// A comment written while the daemon was down is fetched once and acted on
+/// at most once. A second poll fetches it again but emits nothing, because
+/// the id is already in the processed set; the floor is left intact.
+#[tokio::test]
+async fn a_comment_from_the_downtime_window_is_fetched_once_and_acted_on_once() {
+    let downtime = notification("comment", None);
+    let (api, calls) = api(answers(
+        &downtime,
+        &issue("2026-09-24T09:00:00Z", "an old issue"),
+        &json!([comment(
+            42,
+            "OctoCat",
+            &format!("@{BOT} written while down"),
+            "2026-09-24T11:30:00Z"
+        )]),
+        "2026-09-24T10:00:00Z",
+    ));
+
+    let mut poller = poller(api);
+    let first = poller.poll().await.expect("first poll");
+    assert_eq!(
+        first
+            .iter()
+            .map(|h| h.message.id.as_str())
+            .collect::<Vec<_>>(),
+        ["github-comment:42"]
+    );
+    assert!(poller.cursor.processed("github-comment:42"));
+
+    let second = poller.poll().await.expect("second poll");
+    assert!(second.is_empty(), "a processed id is not acted on again");
+    let calls = calls.lock().unwrap();
+    let issue_reads = calls
+        .iter()
+        .filter(|call| call.contains("/issues/7/comments"))
+        .count();
+    assert_eq!(issue_reads, 2, "the comment is fetched on both polls");
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| *call == "PATCH /notifications/threads/900")
+            .count(),
+        2
+    );
+}
+
+/// Repeated 304s say "not modified" once. The status lives on the poller,
+/// so no line is written on every unchanged poll.
+#[tokio::test]
+async fn repeated_304s_are_not_logged_more_than_once() {
+    let (lines, log) = log();
+    let seen = Arc::new(Mutex::new(0));
+    let recorded = Arc::clone(&seen);
+    let api: Api = Arc::new(move |_path, init| {
+        *recorded.lock().unwrap() += 1;
+        let modified = init
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("If-None-Match"));
+        let reply = if modified {
+            ApiReply {
+                status: 304,
+                body: json!({}),
+                headers: vec![("etag".to_owned(), "\"v1\"".to_owned())],
+            }
+        } else {
+            ApiReply {
+                status: 200,
+                body: json!([]),
+                headers: vec![("etag".to_owned(), "\"v1\"".to_owned())],
+            }
+        };
+        Box::pin(async move { reply })
+    });
+    let mut poller = poller(api);
+    poller.log = log;
+
+    for _ in 0..3 {
+        assert!(poller.poll().await.expect("poll").is_empty());
+    }
+    assert_eq!(*seen.lock().unwrap(), 3, "each poll still asks the forge");
+    let lines = lines.lock().unwrap();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("not modified"))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+}
+
+/// A change after a 304 is logged once, and stays quiet through the polls
+/// that follow it.
+#[tokio::test]
+async fn a_change_after_a_304_is_logged_once() {
+    let (lines, log) = log();
+    let polls = Arc::new(Mutex::new(0));
+    let recorded = Arc::clone(&polls);
+    let api: Api = Arc::new(move |_path, init| {
+        let count = {
+            let mut count = recorded.lock().unwrap();
+            *count += 1;
+            *count
+        };
+        let reply = if count == 1 {
+            ApiReply {
+                status: 304,
+                body: json!({}),
+                headers: Vec::new(),
+            }
+        } else {
+            assert!(
+                init.headers.is_empty(),
+                "the change is fetched with validators"
+            );
+            ApiReply {
+                status: 200,
+                body: json!([]),
+                headers: Vec::new(),
+            }
+        };
+        Box::pin(async move { reply })
+    });
+    let mut poller = poller(api);
+    poller.log = log;
+
+    for _ in 0..3 {
+        assert!(poller.poll().await.expect("poll").is_empty());
+    }
+    assert_eq!(
+        poller.last_status,
+        Some(super::PollStatus::Changed),
+        "the last state is recorded"
+    );
+    let lines = lines.lock().unwrap();
+    assert_eq!(
+        lines.iter().filter(|line| line.contains("changed")).count(),
+        1,
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("not modified"))
+            .count(),
+        1,
+        "{lines:?}"
+    );
 }
