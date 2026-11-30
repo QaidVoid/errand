@@ -351,6 +351,18 @@ fn defaults_table() -> BTreeMap<&'static str, Value> {
             Value::Bool(defaults::START_ON_MENTION),
         ),
         (
+            "requestbudget/rate",
+            serde_json::json!(defaults::CHAT_REQUEST_BUDGET_RATE),
+        ),
+        (
+            "requestbudget/burst",
+            serde_json::json!(defaults::CHAT_REQUEST_BUDGET_BURST),
+        ),
+        (
+            "requestbudget/startrate",
+            serde_json::json!(defaults::CHAT_REQUEST_BUDGET_START_RATE),
+        ),
+        (
             "sandbox/requirefullenforcement",
             Value::Bool(defaults::REQUIRE_FULL_ENFORCEMENT),
         ),
@@ -478,9 +490,10 @@ fn defaults_table() -> BTreeMap<&'static str, Value> {
 ///
 /// Ordered here rather than taken from the file, because what a reader needs
 /// first is not the order the types happen to be declared in.
-const KEYS: [(&str, &str); 22] = [
+const KEYS: [(&str, &str); 23] = [
     ("Root", "top level"),
     ("Chat", "chat"),
+    ("RequestBudget", "chat.requestBudget"),
     ("Agent", "agent"),
     ("Delegate", "agent.delegate"),
     ("Plugin", "agent.plugins[]"),

@@ -97,6 +97,84 @@ fn the_agent_retry_count_is_taken_from_the_file_and_checked() {
 }
 
 #[test]
+fn chat_request_budget_defaults_to_the_configured_amounts() {
+    let config = validate_config(&valid(json!({}))).expect("a minimal file resolves");
+
+    assert_eq!(
+        config.chat.request_budget.rate.to_bits(),
+        defaults::CHAT_REQUEST_BUDGET_RATE.to_bits()
+    );
+    assert_eq!(
+        config.chat.request_budget.burst.to_bits(),
+        defaults::CHAT_REQUEST_BUDGET_BURST.to_bits()
+    );
+    assert_eq!(
+        config.chat.request_budget.start_rate.to_bits(),
+        defaults::CHAT_REQUEST_BUDGET_START_RATE.to_bits()
+    );
+}
+
+#[test]
+fn chat_request_budget_accepts_written_amounts() {
+    let config = validate_config(&valid(json!({
+        "chat": {
+            "token": "a.token.value",
+            "channelId": "111222333444555666",
+            "allowedUserIds": ["777888999000111222"],
+            "requestBudget": { "rate": 10.5, "burst": 20, "startRate": 2 },
+        },
+    })))
+    .expect("the budget resolves");
+
+    assert_eq!(
+        config.chat.request_budget.rate.to_bits(),
+        10.5_f64.to_bits()
+    );
+    assert_eq!(
+        config.chat.request_budget.burst.to_bits(),
+        20.0_f64.to_bits()
+    );
+    assert_eq!(
+        config.chat.request_budget.start_rate.to_bits(),
+        2.0_f64.to_bits()
+    );
+}
+
+#[test]
+fn chat_request_budget_refuses_non_positive_or_non_finite_amounts() {
+    for (key, bad) in [
+        ("rate", json!(0)),
+        ("rate", json!(-1)),
+        ("rate", json!("fast")),
+        ("burst", json!(0)),
+        ("burst", json!(null)),
+        ("startRate", json!(-2.5)),
+        ("startRate", json!("5")),
+    ] {
+        let problems = problems_of(&valid(json!({
+            "chat": { "requestBudget": { key: bad } },
+        })));
+        let needle = format!("chat.requestBudget.{key} must be a finite number greater than zero");
+        assert!(
+            problems.iter().any(|problem| problem.contains(&needle)),
+            "{key} {bad} was not refused: {problems:?}"
+        );
+    }
+}
+
+#[test]
+fn chat_request_budget_refuses_unknown_keys_and_non_objects() {
+    assert!(problems_contain(
+        &valid(json!({ "chat": { "requestBudget": { "cepacity": 1 } } })),
+        "chat.requestBudget.cepacity is not a setting"
+    ));
+    assert!(problems_contain(
+        &valid(json!({ "chat": { "requestBudget": 40 } })),
+        "chat.requestBudget must be an object"
+    ));
+}
+
+#[test]
 fn every_problem_is_reported_not_only_the_first() {
     let problems = problems_of(&json!({ "chat": {}, "agent": {} }));
 

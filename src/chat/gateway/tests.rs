@@ -22,7 +22,7 @@ use serenity::model::channel::Message;
 use serenity::model::id::ChannelId;
 
 use super::{Gateway, GatewayHandlers, is_permanent, to_raw};
-use crate::config::schema::ChatConfig;
+use crate::config::schema::{ChatConfig, RequestBudgetConfig};
 use crate::log::LogLevel;
 use crate::log::logger;
 
@@ -35,6 +35,7 @@ fn config() -> ChatConfig {
         blocked_user_ids: Vec::new(),
         operator_user_ids: Vec::new(),
         start_on_mention: false,
+        request_budget: RequestBudgetConfig::default(),
     }
 }
 

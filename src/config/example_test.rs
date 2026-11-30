@@ -28,6 +28,18 @@ fn the_example_configuration_is_one_the_daemon_accepts() {
     let config = validate_config(&example).expect("the example configuration is accepted");
 
     assert!(!config.chat.channel_id.is_empty());
+    assert_eq!(
+        config.chat.request_budget.rate.to_bits(),
+        defaults::CHAT_REQUEST_BUDGET_RATE.to_bits()
+    );
+    assert_eq!(
+        config.chat.request_budget.burst.to_bits(),
+        defaults::CHAT_REQUEST_BUDGET_BURST.to_bits()
+    );
+    assert_eq!(
+        config.chat.request_budget.start_rate.to_bits(),
+        defaults::CHAT_REQUEST_BUDGET_START_RATE.to_bits()
+    );
     assert_eq!(config.agent.provider, "zai-coding-cn");
     assert_eq!(
         config.agent.delegate.map(|delegate| delegate.model),
