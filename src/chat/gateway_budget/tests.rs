@@ -199,3 +199,64 @@ fn the_budget_comes_from_the_session_start_limit() {
     assert_eq!(budget.total, 50);
     assert_eq!(budget.max_concurrency, 2);
 }
+
+/// Builds a gateway without a connection, so the Ready step can be driven in
+/// a test without a live shard.
+fn counting_gateway(lines: &Lines) -> Arc<crate::chat::gateway::Gateway> {
+    crate::chat::gateway::Gateway::new(
+        crate::config::schema::ChatConfig {
+            token: "bot-token".to_owned(),
+            channel_id: "served-channel".to_owned(),
+            allowed_user_ids: Vec::new(),
+            blocked_user_ids: Vec::new(),
+            operator_user_ids: Vec::new(),
+            start_on_mention: false,
+            request_budget: crate::config::schema::RequestBudgetConfig::default(),
+            identify_floor: crate::config::schema::defaults::IDENTIFY_FLOOR,
+        },
+        crate::chat::gateway::GatewayHandlers {
+            on_message: Arc::new(|_, _| {}),
+            on_command: Arc::new(|_, _| {}),
+            on_thread_closed: Arc::new(|_| {}),
+            on_withdrawn: Arc::new(|_, _| {}),
+            on_connected: Arc::new(|| {}),
+            on_disconnected: Arc::new(|| {}),
+            on_gave_up: Arc::new(|| {}),
+        },
+        recording_log(lines),
+        Arc::new(crate::chat::pager::Pager::new(|| 0)),
+    )
+}
+
+/// One count is kept per Ready event the gateway handles, and the count is
+/// written once at shutdown.
+///
+/// The library dispatches a separate resumed event instead of `ready`, so the
+/// gateway's Ready step is what records a fresh identify. Driving that step
+/// twice proves one count per Ready without needing a live connection, and
+/// the shutdown log proves the count reaches the operator.
+#[test]
+fn one_identify_is_counted_per_ready() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let gateway = counting_gateway(&lines);
+    let ready = |id: &str| gateway.record_ready(id.to_owned(), None);
+
+    assert_eq!(
+        gateway.identify_count(),
+        0,
+        "a fresh gateway counts nothing"
+    );
+    ready("first-bot");
+    assert_eq!(
+        gateway.identify_count(),
+        1,
+        "the first Ready is one identify"
+    );
+    ready("second-bot");
+    assert_eq!(gateway.identify_count(), 2, "the second Ready is another");
+
+    gateway.log_identify_count();
+    let taken = lines.lock().expect("the lines lock");
+    assert_eq!(taken.len(), 1, "the count is logged once at shutdown");
+    assert!(taken[0].1.contains("identifies=2"), "{}", taken[0].1);
+}

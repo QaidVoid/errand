@@ -1894,6 +1894,7 @@ async fn run(
         "shutting down",
         &fields([("reason", LogValue::from(stopped.reason()))]),
     );
+    gateway.log_identify_count();
     if let Some(web) = &web {
         web.stop();
     }
