@@ -9,9 +9,9 @@ use crate::session::event::{
     EndReason, NoticeLevel, REFUSAL, ReactionOutcome, SessionEvent, SessionUsage,
 };
 use crate::session::event_log::{
-    DEFAULT_SESSION_CAP_BYTES, EventLog, EventRecord, Files, GAPS_FILENAME, META_FILENAME,
-    MemoryFiles, RECORDED_WITHDRAW_KIND, Recorded, SEGMENT_BYTES, SEGMENT_PREFIX, SEGMENT_SUFFIX,
-    TEST_CAP_BYTES, segment_name,
+    DEFAULT_SESSION_CAP_BYTES, EventLog, EventRecord, FORMAT_VERSION, Files, GAPS_FILENAME,
+    LEGACY_FORMAT_VERSION, META_FILENAME, MemoryFiles, RECORDED_WITHDRAW_KIND, Recorded,
+    SEGMENT_BYTES, SEGMENT_PREFIX, SEGMENT_SUFFIX, Seq, TEST_CAP_BYTES, segment_name,
 };
 use crate::session::record::{record_dir, withdraw_from_record};
 use crate::session::transcript::{MAX_REPLAYED, TRANSCRIPT_FILENAME, Transcript};
@@ -335,6 +335,22 @@ fn a_corrupt_line_is_skipped_and_its_neighbours_survive() {
     let records = log.from_seq(1);
     let kept: Vec<u64> = records.iter().map(|record| record.seq).collect();
     assert_eq!(kept, vec![1, 2, 4, 5]);
+}
+
+#[test]
+fn a_torn_one_token_line_is_skipped_without_panicking() {
+    let files = MemoryFiles::new();
+    let mut log = EventLog::new(Box::new(files.clone()), None);
+    log.append(SessionEvent::Post {
+        text: "kept".to_owned(),
+        card: None,
+    });
+    let original = String::from_utf8(files.read(&segment_name(1)).expect("the segment exists"))
+        .expect("the segment is text");
+    let with_torn = format!("2\n{original}");
+    files.set(&segment_name(1), with_torn.as_bytes());
+    let records = EventLog::new(Box::new(files), None).from_seq(1);
+    assert_eq!(records.len(), 1);
 }
 
 #[test]
@@ -950,4 +966,115 @@ fn prompt(id: &str, text: &str) -> SessionEvent {
         withdrawn: false,
         from_interface: false,
     }
+}
+
+/// A reader starts at a sequence in the middle of the stream and returns
+/// exactly the records from there, without walking transcripts the caps drop.
+#[test]
+fn reading_from_an_arbitrary_seq_returns_the_exact_records() {
+    let files = MemoryFiles::new();
+    let mut log = EventLog::new(Box::new(files.clone()), None);
+    let events: Vec<SessionEvent> = (0..200)
+        .map(|index| SessionEvent::Thinking {
+            text: format!("thought {index}"),
+        })
+        .collect();
+    for event in &events {
+        log.append(event.clone());
+    }
+
+    let middle = Seq::new(137);
+    let records = EventLog::new(Box::new(files), None).from(middle);
+    let expected = &events[usize::try_from(middle.get() - 1).expect("a small seq")..];
+    assert_eq!(records.len(), expected.len());
+    for (offset, (record, event)) in records.iter().zip(expected).enumerate() {
+        assert_eq!(
+            record.seq,
+            middle.get() + u64::try_from(offset).expect("a small offset")
+        );
+        assert_eq!(record.event().expect("an event"), event);
+    }
+    assert_eq!(records.first().expect("a first record").seq, 137);
+    assert_eq!(records.last().expect("a last record").seq, 200);
+}
+
+/// New logs mark their format in the meta file, and that marker is visible
+/// to a caller before any frames are read.
+#[test]
+fn metadata_carries_the_format_version() {
+    let files = MemoryFiles::new();
+    let mut log = EventLog::new(Box::new(files.clone()), None);
+    log.append(SessionEvent::Busy { busy: true });
+
+    assert_eq!(log.format(), FORMAT_VERSION);
+    assert_eq!(EventLog::meta_format(&files as &dyn Files), FORMAT_VERSION);
+    let meta = files.get(META_FILENAME).expect("the meta file");
+    let json: serde_json::Value = serde_json::from_slice(&meta).expect("meta json");
+    assert_eq!(json["format"], FORMAT_VERSION);
+}
+
+/// Meta files written before the marker existed are read as version one.
+#[test]
+fn a_meta_without_a_version_reads_as_the_legacy_format() {
+    let files = MemoryFiles::new();
+    files.set(META_FILENAME, br#"{"firstSeq":1,"lastSeq":3,"bytes":0}"#);
+    assert_eq!(
+        EventLog::meta_format(&files as &dyn Files),
+        LEGACY_FORMAT_VERSION
+    );
+    let log = EventLog::new(Box::new(files), None);
+    assert_eq!(log.format(), LEGACY_FORMAT_VERSION);
+    assert_eq!(log.last_seq(), 3);
+}
+
+/// Gaps written now carry the format version, and a gap written without one
+/// still reads as version one.
+#[test]
+fn gaps_carry_a_format_version_and_legacy_gaps_still_read() {
+    let files = MemoryFiles::new();
+    let mut log = EventLog::with_cap(Box::new(files.clone()), None, TEST_CAP_BYTES);
+    for index in 0..24 {
+        log.append(SessionEvent::Thinking {
+            text: format!("thought {index}") + &"x".repeat(100_000),
+        });
+    }
+    let gap = log.gaps_from(1).first().expect("a gap").clone();
+    assert_eq!(gap.format, FORMAT_VERSION);
+
+    let legacy: crate::session::event_log::Gap =
+        serde_json::from_str(r#"{"fromSeq":1,"toSeq":5,"summary":"old"}"#).expect("a legacy gap");
+    assert_eq!(legacy.format, LEGACY_FORMAT_VERSION);
+    assert_eq!(legacy.from_seq, 1);
+    assert_eq!(legacy.to_seq, 5);
+}
+
+/// A framed line written with the version marker is read, as is the older
+/// three-field line from earlier logs.
+#[test]
+fn framed_records_read_with_and_without_a_version_marker() {
+    let record = EventRecord {
+        seq: 9,
+        at: 7,
+        entry: Recorded::Event {
+            event: SessionEvent::Thinking {
+                text: "marked".to_owned(),
+            },
+        },
+    };
+    let payload = serde_json::to_string(&record).expect("a record serializes");
+    let files = MemoryFiles::new();
+    let versioned = format!(
+        "{} {} {} {}\n",
+        FORMAT_VERSION,
+        payload.len(),
+        checksum_for(&payload),
+        payload
+    );
+    let legacy = format!("{} {} {}\n", payload.len(), checksum_for(&payload), payload);
+    files.set(&segment_name(1), format!("{versioned}{legacy}").as_bytes());
+
+    let log = EventLog::new(Box::new(files), None);
+    let records = log.from_seq(1);
+    assert_eq!(records.len(), 2);
+    assert!(records.iter().all(|item| item == &record));
 }
