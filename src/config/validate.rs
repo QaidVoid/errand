@@ -58,7 +58,7 @@ const KNOWN_CHAT: [&str; 7] = [
     "startOnMention",
     "requestBudget",
 ];
-const KNOWN_REQUEST_BUDGET: [&str; 3] = ["rate", "burst", "startRate"];
+const KNOWN_REQUEST_BUDGET: [&str; 4] = ["rate", "burst", "startRate", "invalidRequestThreshold"];
 const KNOWN_AGENT: [&str; 17] = [
     "provider",
     "model",
@@ -640,7 +640,10 @@ fn validate_request_budget(
         return RequestBudgetConfig::default();
     };
     let Some(section) = raw.as_object() else {
-        problems.add("chat.requestBudget must be an object with rate, burst and startRate");
+        problems.add(
+            "chat.requestBudget must be an object with rate, burst, startRate and \
+             invalidRequestThreshold",
+        );
         return RequestBudgetConfig::default();
     };
     reject_unknown(
@@ -669,6 +672,13 @@ fn validate_request_budget(
             section,
             "startRate",
             schema::defaults::CHAT_REQUEST_BUDGET_START_RATE,
+            "chat.requestBudget",
+            problems,
+        ),
+        invalid_request_threshold: positive_as(
+            section,
+            "invalidRequestThreshold",
+            schema::defaults::INVALID_REQUEST_THRESHOLD,
             "chat.requestBudget",
             problems,
         ),

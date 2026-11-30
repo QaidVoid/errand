@@ -172,6 +172,7 @@ fn test_budget() -> ChatBudget {
         rate: 40.0,
         burst: 10_000.0,
         start_rate: 5.0,
+        invalid_request_threshold: 10,
     };
     ChatBudget::new(&config)
 }
@@ -211,6 +212,7 @@ fn ticking_budget() -> (ChatBudget, Arc<AtomicUsize>) {
         rate: 1.0,
         burst: 1.0,
         start_rate: 1.0,
+        invalid_request_threshold: 10,
     };
     let micros = Arc::new(AtomicU64::new(0));
     let start = Instant::now();
@@ -440,6 +442,7 @@ fn windowed_thread() -> (ChatThread<FakeChannel>, Arc<FakeChannel>) {
         rate: 40.0,
         burst: 10_000.0,
         start_rate: 5.0,
+        invalid_request_threshold: 10,
     };
     let now: Box<Now> = Box::new(|| tokio::time::Instant::now().into_std());
     let sleep: Arc<BudgetSleep> = Arc::new(|delay| {
@@ -1413,6 +1416,7 @@ fn gated_budget() -> (ChatBudget, Arc<AtomicU64>, Arc<tokio::sync::Notify>) {
         rate: 1.0,
         burst: 1.0,
         start_rate: 1.0,
+        invalid_request_threshold: 10,
     };
     let micros = Arc::new(AtomicU64::new(0));
     let start = Instant::now();

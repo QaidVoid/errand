@@ -6,8 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
-use super::{BudgetClass, BudgetSleep, Decision, Governor, Pending, StartGate, StartPacer};
-use crate::chat::threads::ChatBudget;
+use super::{
+    BudgetClass, BudgetSleep, Decision, Governor, Pending, ResponseCounter, ResponseObserver,
+    StartGate, StartPacer,
+};
+use crate::chat::threads::{ChatBudget, ThreadTransport, classified};
 use crate::config::schema::RequestBudgetConfig;
 
 struct FakeClock {
@@ -34,6 +37,7 @@ fn config(rate: f64, burst: f64, start_rate: f64) -> RequestBudgetConfig {
         rate,
         burst,
         start_rate,
+        invalid_request_threshold: 10,
     }
 }
 
@@ -476,9 +480,6 @@ async fn fake_http_error(
 /// classifier hands back is still the response the caller must see.
 #[tokio::test]
 async fn a_429_and_a_401_are_counted_and_the_response_is_still_delivered() {
-    use super::ResponseCounter;
-    use crate::chat::threads::classified;
-
     let counter = ResponseCounter::new();
 
     let limited = fake_http_error(
@@ -525,9 +526,6 @@ async fn a_429_and_a_401_are_counted_and_the_response_is_still_delivered() {
 /// four counted classes do not change a route's counts.
 #[tokio::test]
 async fn counts_are_per_route_kind_and_other_statuses_are_ignored() {
-    use super::ResponseCounter;
-    use crate::chat::threads::classified;
-
     let counter = ResponseCounter::new();
     for (status, channel) in [(403, 11), (404, 22), (500, 33), (429, 44)] {
         let error = fake_http_error(
@@ -546,10 +544,16 @@ async fn counts_are_per_route_kind_and_other_statuses_are_ignored() {
         "a 4xx that is not 401, 403 or 429 is counted once"
     );
     assert_eq!(posts.rate_limited, 1, "every channel id shares one route");
+    let snapshot = counter.snapshot();
     assert_eq!(
-        counter.snapshot().len(),
+        snapshot.keys().filter(|key| key.contains('/')).count(),
         1,
         "the ids did not create separate routes"
+    );
+    assert_eq!(
+        counter.counts_for("11").forbidden,
+        1,
+        "the channel id also holds its own count for the guard"
     );
 }
 
@@ -664,5 +668,327 @@ async fn a_thread_counts_the_responses_its_transport_returns() {
     assert_eq!(
         posts.unauthorized, 1,
         "the 401 from the transport is counted"
+    );
+}
+
+/// A transport that counts every call, so a refused send can be told from a
+/// delivered one.
+struct RecordingTransport {
+    calls: Arc<AtomicU64>,
+}
+
+impl RecordingTransport {
+    fn new() -> (Self, Arc<AtomicU64>) {
+        let calls = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                calls: Arc::clone(&calls),
+            },
+            calls,
+        )
+    }
+
+    fn hit(&self) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl crate::chat::threads::ThreadTransport for RecordingTransport {
+    fn send(
+        &self,
+        _message: crate::chat::threads::Outgoing,
+    ) -> crate::chat::threads::ServiceCall<crate::chat::threads::MessageHandle> {
+        self.hit();
+        Box::pin(async {
+            Ok(crate::chat::threads::MessageHandle {
+                id: "sent".to_owned(),
+            })
+        })
+    }
+
+    fn edit(&self, _message_id: String, _content: String) -> crate::chat::threads::ServiceCall<()> {
+        self.hit();
+        Box::pin(async { Ok(()) })
+    }
+
+    fn edit_card(
+        &self,
+        _message_id: String,
+        _card: crate::session::event::Card,
+        _page: usize,
+    ) -> crate::chat::threads::ServiceCall<()> {
+        self.hit();
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete(&self, _message_id: String) -> crate::chat::threads::ServiceCall<()> {
+        self.hit();
+        Box::pin(async { Ok(()) })
+    }
+
+    fn fetch(
+        &self,
+        _message_id: String,
+    ) -> crate::chat::threads::ServiceCall<Option<crate::chat::threads::MessageHandle>> {
+        self.hit();
+        Box::pin(async { Ok(None) })
+    }
+
+    fn react(&self, _message_id: String, _glyph: String) -> crate::chat::threads::ServiceCall<()> {
+        self.hit();
+        Box::pin(async { Ok(()) })
+    }
+
+    fn remove_reaction(
+        &self,
+        _message_id: String,
+        _glyph: String,
+    ) -> crate::chat::threads::ServiceCall<()> {
+        self.hit();
+        Box::pin(async { Ok(()) })
+    }
+
+    fn set_archived(&self, _archived: bool) -> crate::chat::threads::ServiceCall<()> {
+        self.hit();
+        Box::pin(async { Ok(()) })
+    }
+
+    fn send_typing(&self) -> crate::chat::threads::ServiceCall<()> {
+        self.hit();
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A sequence of invalid responses on one route reaches the threshold, after
+/// which that route refuses to send while another one still goes through.
+#[tokio::test]
+async fn a_full_invalid_request_window_refuses_one_route_and_not_another() {
+    let clock = FakeClock::new();
+    let route = "POST /api/v10/channels/{}/messages";
+    let other = "POST /api/v10/channels/{}/typing";
+
+    let budget = ChatBudget::with_clock(&config(40.0, 100.0, 5.0), now_from(&clock).1, {
+        let micros = Arc::clone(&clock.micros);
+        Arc::new(move |_delay| {
+            let micros = Arc::clone(&micros);
+            Box::pin(async move {
+                micros.fetch_add(1, Ordering::SeqCst);
+            })
+        })
+    });
+    let counter = budget.responses();
+
+    for status in [401, 403, 429] {
+        for _ in 0..2 {
+            counter.observe(route, &[], status);
+        }
+    }
+    assert!(!counter.should_refuse(route, 10));
+    for _ in 0..2 {
+        counter.observe(route, &[], 401);
+    }
+    assert!(counter.should_refuse(route, 10));
+    assert!(
+        !counter.should_refuse(other, 10),
+        "a full route does not stop a different one"
+    );
+    let (transport, calls) = RecordingTransport::new();
+    let transport = budget.wrap(Arc::new(transport), route.to_owned());
+    let error = transport
+        .send(crate::chat::threads::Outgoing::plain("held"))
+        .await
+        .expect_err("the full window refuses the send");
+    assert!(
+        error.to_string().contains(route),
+        "the refusal names the route"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "nothing reached the service"
+    );
+
+    let (other_transport, other_calls) = RecordingTransport::new();
+    let other_transport = budget.wrap(Arc::new(other_transport), other.to_owned());
+    assert!(
+        other_transport
+            .send(crate::chat::threads::Outgoing::plain("allowed"))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        other_calls.load(Ordering::SeqCst),
+        1,
+        "a different route still sends"
+    );
+}
+
+/// The guard engages at a configured fraction of the threshold, not at the
+/// threshold itself, so a route is stopped before it fills.
+#[test]
+fn the_guard_engages_close_to_the_threshold_not_at_it() {
+    let counter = ResponseCounter::new();
+    let route = "POST /api/v10/channels/{}/messages";
+    let threshold = 10;
+
+    for _ in 0..7 {
+        counter.observe(route, &[], 429);
+    }
+    assert!(
+        !counter.should_refuse(route, threshold),
+        "seven responses are below 80 percent of ten"
+    );
+    counter.observe(route, &[], 429);
+    assert!(
+        counter.should_refuse(route, threshold),
+        "eight responses reach 80 percent of ten, before the threshold"
+    );
+}
+
+/// Once the ten-minute window has rolled over, the route is admitted again.
+#[tokio::test]
+async fn the_route_sends_again_after_the_window_rolls_over() {
+    use super::INVALID_REQUEST_WINDOW;
+
+    let clock = FakeClock::new();
+    let route = "POST /api/v10/channels/{}/messages";
+    let budget = ChatBudget::with_clock(&config(40.0, 100.0, 5.0), now_from(&clock).1, {
+        let micros = Arc::clone(&clock.micros);
+        Arc::new(move |_delay| {
+            let micros = Arc::clone(&micros);
+            Box::pin(async move {
+                micros.fetch_add(1, Ordering::SeqCst);
+            })
+        })
+    });
+    let counter = budget.responses();
+    for _ in 0..10 {
+        counter.observe(route, &[], 429);
+    }
+    assert!(counter.should_refuse(route, 10));
+
+    clock.advance(INVALID_REQUEST_WINDOW);
+    assert!(
+        !counter.should_refuse(route, 10),
+        "responses ten minutes old are out of the window"
+    );
+
+    for _ in 0..10 {
+        budget.responses().observe(route, &[], 429);
+    }
+    assert!(budget.refusal(route).is_some());
+
+    clock.advance(INVALID_REQUEST_WINDOW);
+    assert!(
+        budget.refusal(route).is_none(),
+        "the refusal clears with the window"
+    );
+    let (transport, calls) = RecordingTransport::new();
+    let transport = budget.wrap(Arc::new(transport), route.to_owned());
+    assert!(
+        transport
+            .send(crate::chat::threads::Outgoing::plain("again"))
+            .await
+            .is_ok()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Responses seen through the real classifier stop a send whose guard is
+/// queried with the channel id the daemon actually uses. This is the path
+/// production takes: the error carries a URL, and the guard asks about an id.
+#[tokio::test]
+async fn a_classified_response_feeds_the_guard_key_the_daemon_uses() {
+    use crate::chat::threads::ChatBudget;
+
+    let budget = ChatBudget::new(&config(40.0, 80.0, 5.0));
+    let key = "11";
+    let other = "22";
+    let url = "https://discord.com/api/v10/channels/11/messages";
+
+    for _ in 0..8 {
+        let error = fake_http_error(401, url, "unauthorized").await;
+        drop(classified(&*budget.responses(), error));
+    }
+    assert!(
+        budget.refusal(key).is_some(),
+        "the id the guard is asked about is the one classified responses fed"
+    );
+    assert!(
+        budget.refusal(other).is_none(),
+        "another channel's id is not affected"
+    );
+
+    let (transport, calls) = RecordingTransport::new();
+    let transport = budget.wrap(Arc::new(transport), key.to_owned());
+    assert!(
+        transport
+            .send(crate::chat::threads::Outgoing::plain("held"))
+            .await
+            .is_err(),
+        "the wrapped transport uses the same guard key"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// A refused send never replaces the 429 the library needs for its backoff.
+#[tokio::test]
+async fn a_429_is_still_delivered_after_the_guard_engages() {
+    let error = fake_http_error(
+        429,
+        "https://discord.com/api/v10/channels/11/messages",
+        "rate limit",
+    )
+    .await;
+    let expected = error.to_string();
+    let counter = crate::chat::budget::ResponseCounter::new();
+    let again = classified(&counter, error);
+    assert_eq!(again.to_string(), expected);
+    assert!(again.downcast_ref::<serenity::Error>().is_some());
+    let route = "POST /api/v10/channels/{}/messages";
+    assert_eq!(counter.counts_for(route).rate_limited, 1);
+}
+
+/// The guard says why it engaged once, and stays quiet until the route is
+/// admitted again.
+#[test]
+fn the_guard_logs_once_until_the_route_is_admitted_again() {
+    use crate::chat::threads::refusal_logged;
+    use crate::log::{LogFields, Logger};
+
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&lines);
+    let log = Logger::new(
+        LogFields::new(),
+        Arc::new(move |_level, line| {
+            captured.lock().unwrap().push(line.to_owned());
+        }),
+    );
+    let clock = FakeClock::new();
+    let counter = ResponseCounter::with_clock(now_from(&clock).1);
+    let routes = Mutex::new(std::collections::HashSet::new());
+    let route = "POST /api/v10/channels/{}/messages";
+
+    for _ in 0..10 {
+        counter.observe(route, &[], 403);
+    }
+    assert!(refusal_logged(&counter, 10, &routes, route, &log).is_some());
+    assert!(refusal_logged(&counter, 10, &routes, route, &log).is_some());
+    assert_eq!(
+        lines.lock().unwrap().len(),
+        1,
+        "the reason was logged only once"
+    );
+
+    clock.advance(Duration::from_secs(601));
+    assert!(refusal_logged(&counter, 10, &routes, route, &log).is_none());
+    for _ in 0..10 {
+        counter.observe(route, &[], 403);
+    }
+    assert!(refusal_logged(&counter, 10, &routes, route, &log).is_some());
+    assert_eq!(
+        lines.lock().unwrap().len(),
+        2,
+        "a fresh refusal after recovery logs again"
     );
 }

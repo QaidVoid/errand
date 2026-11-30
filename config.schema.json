@@ -57,6 +57,10 @@
             "startRate": {
               "type": "number",
               "description": "Sends per second allowed while sessions start, before the sustained rate applies."
+            },
+            "invalidRequestThreshold": {
+              "type": "number",
+              "description": "How many 401, 403 or 429 responses on one route in ten minutes are enough to stop sending there. Sending stops at 80 percent of this configured count. The default of 200 is deliberately conservative, not a claim about a limit the service publishes."
             }
           }
         }
