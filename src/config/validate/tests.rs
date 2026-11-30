@@ -178,6 +178,76 @@ fn sizes_and_counts_are_checked_so_a_typo_cannot_become_a_limit() {
 }
 
 #[test]
+fn attachment_hosts_default_to_the_chat_service_cdn() {
+    let config = validate_config(&valid(json!({}))).expect("a minimal file resolves");
+
+    assert_eq!(
+        config.limits.allowed_attachment_hosts,
+        vec![
+            "cdn.discordapp.com".to_owned(),
+            "media.discordapp.net".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn attachment_hosts_are_accepted_case_insensitively_and_lower_cased() {
+    let config = validate_config(&valid(json!({
+        "limits": { "allowedAttachmentHosts": ["CDN.DiscordApp.com", "FILES.EXAMPLE.NET"] },
+    })))
+    .expect("host names resolve");
+
+    assert_eq!(
+        config.limits.allowed_attachment_hosts,
+        vec![
+            "cdn.discordapp.com".to_owned(),
+            "files.example.net".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn an_empty_attachment_host_list_refuses_every_host() {
+    let config = validate_config(&valid(json!({
+        "limits": { "allowedAttachmentHosts": [] },
+    })))
+    .expect("an empty list resolves");
+
+    assert!(config.limits.allowed_attachment_hosts.is_empty());
+}
+
+#[test]
+fn malformed_attachment_hosts_are_refused_with_the_key_named() {
+    for bad in [
+        "https://cdn.discordapp.com/x",
+        "cdn.discordapp.com/x",
+        "evil.com:443",
+        "",
+        "x",
+    ] {
+        let problems = problems_of(&valid(json!({
+            "limits": { "allowedAttachmentHosts": [bad] },
+        })));
+        assert!(
+            problems.iter().any(|problem| {
+                problem.contains("limits.allowedAttachmentHosts")
+                    && problem.contains("is not a hostname")
+            }),
+            "{bad} was not named: {problems:?}"
+        );
+    }
+
+    assert!(problems_contain(
+        &valid(json!({ "limits": { "allowedAttachmentHosts": "cdn.discordapp.com" } })),
+        "limits.allowedAttachmentHosts must be a list of hostnames"
+    ));
+    assert!(problems_contain(
+        &valid(json!({ "limits": { "allowedAttachmentHosts": [3] } })),
+        "limits.allowedAttachmentHosts entry 3 is not a hostname"
+    ));
+}
+
+#[test]
 fn a_backend_that_does_not_exist_is_named_with_the_ones_that_do() {
     assert!(problems_contain(
         &valid(json!({ "sandbox": { "backend": "docker" } })),

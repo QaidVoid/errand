@@ -652,6 +652,13 @@
         "maxQueueWaitMs": {
           "type": "number",
           "description": "How long a queued prompt may wait before it expires unsent."
+        },
+        "allowedAttachmentHosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Hosts an attachment may be fetched from.  The URL comes from the chat service. The host is parsed out of it and compared with these names, so a URL that only starts with an allowed name does not pass. An empty list refuses every attachment."
         }
       }
     },

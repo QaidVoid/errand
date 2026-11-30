@@ -744,10 +744,6 @@ pub struct WebLoginConfig {
 }
 
 /// Bounds on how much work exists at once.
-#[expect(
-    clippy::struct_field_names,
-    reason = "the names carry the configuration keys they stand for"
-)]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LimitsConfig {
@@ -763,6 +759,12 @@ pub struct LimitsConfig {
     pub max_queue_length: u32,
     /// How long a queued prompt may wait before it expires unsent.
     pub max_queue_wait_ms: u64,
+    /// Hosts an attachment may be fetched from.
+    ///
+    /// The URL comes from the chat service. The host is parsed out of it and
+    /// compared with these names, so a URL that only starts with an allowed
+    /// name does not pass. An empty list refuses every attachment.
+    pub allowed_attachment_hosts: Vec<String>,
 }
 
 /// Deadlines that end or unblock a session.
@@ -992,6 +994,8 @@ pub mod defaults {
     pub const MAX_QUEUE_LENGTH: u32 = 32;
     /// How long a queued prompt may wait before it expires unsent.
     pub const MAX_QUEUE_WAIT_MS: u64 = 900_000;
+    /// Hosts an attachment may be fetched from, when none are written.
+    pub const ALLOWED_ATTACHMENT_HOSTS: [&str; 2] = ["cdn.discordapp.com", "media.discordapp.net"];
 
     /// How many delegations one turn may make.
     pub const DELEGATE_PER_TURN: u32 = 8;

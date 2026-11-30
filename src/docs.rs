@@ -458,6 +458,10 @@ fn defaults_table() -> BTreeMap<&'static str, Value> {
             "limits/maxqueuewaitms",
             serde_json::json!(defaults::MAX_QUEUE_WAIT_MS),
         ),
+        (
+            "limits/allowedattachmenthosts",
+            serde_json::json!(defaults::ALLOWED_ATTACHMENT_HOSTS),
+        ),
         ("timeouts/idlems", serde_json::json!(defaults::IDLE_MS)),
         (
             "timeouts/providerconnectms",
