@@ -291,6 +291,50 @@ fn service_documents_the_failed_probe_refusal() {
 }
 
 #[test]
+fn service_records_the_spend_cap_boundary() {
+    let text = std::fs::read_to_string(repo_root().join("docs/operations/service.md"))
+        .expect("the service page is readable");
+    let section = text
+        .split_once("At `-v` the daemon logs a provider's spend-cap refusal")
+        .map(|(_, rest)| rest)
+        .expect("the spend-cap paragraph is present")
+        .split_once("\n\nUnder systemd")
+        .map(|(body, _)| body)
+        .expect("the spend-cap paragraph ends before the systemd note");
+
+    assert!(section.is_ascii(), "the spend-cap text must be ASCII only");
+    assert!(
+        !section.contains('\u{2014}'),
+        "the spend-cap text must not use em-dashes"
+    );
+
+    let lower = section.to_ascii_lowercase();
+    for word in lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        assert!(
+            !looks_like_identifier(word),
+            "the spend-cap text must not carry identifier {word:?}"
+        );
+    }
+
+    for fact in [
+        "not a chat rate limit",
+        "not a provider integration",
+        "proactive usage gate",
+        "records a spent override",
+        "permanent 429",
+        "classifier covers the window before the proactive gate fires",
+    ] {
+        assert!(
+            section.contains(fact),
+            "the spend-cap text must state {fact:?}, got: {section}"
+        );
+    }
+}
+
+#[test]
 fn every_exported_item_says_what_it_is() {
     let root = repo_root();
     let mut undocumented = Vec::new();
