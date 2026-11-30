@@ -185,6 +185,7 @@ async fn listen_on_forge(
             })
         },
         cursor,
+        last_status: None,
     };
     let log = log.clone();
     tokio::spawn(async move {
