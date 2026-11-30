@@ -8,9 +8,11 @@
 //!
 //! This log keeps them all, each with a sequence number handed out by one
 //! writer. Entries go into segments of a bounded size, and a small meta file
-//! says where the stream starts and ends. A reader starts from a sequence,
+//! says where the stream starts and ends. A reader starts from a [`Seq`],
 //! not a byte offset, so an arbitrary point can be replayed without walking
-//! the whole history.
+//! the whole history. The transcript's entry and byte caps therefore cannot
+//! cut a replay short. Frames, gaps, and the meta file carry a format version;
+//! a log written before the marker reads as [`LEGACY_FORMAT_VERSION`].
 //!
 //! One session keeps at most [`DEFAULT_SESSION_CAP_BYTES`] of segments. When
 //! that cap is exceeded the oldest whole segments are dropped, and a gap
@@ -54,8 +56,54 @@ pub const SEGMENT_PREFIX: &str = "events-";
 /// The suffix of a segment name.
 pub const SEGMENT_SUFFIX: &str = ".jsonl";
 
+/// The format version written to new frames, gaps, and the meta file.
+pub const FORMAT_VERSION: u8 = 2;
+
+/// The format version of logs written before a version marker was added.
+///
+/// A frame, gap, or meta file without a version reads as this value.
+pub const LEGACY_FORMAT_VERSION: u8 = 1;
+
+/// A one-based position in a session's event stream.
+///
+/// The reader takes a `Seq` so replay begins at a record's position instead
+/// of a byte offset in a segment. The type serializes as a plain integer, so
+/// records written before the version marker stay readable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Seq(u64);
+
+impl Seq {
+    /// The position numbered `value`.
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// The number of this position.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl From<u64> for Seq {
+    fn from(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+impl From<Seq> for u64 {
+    fn from(seq: Seq) -> Self {
+        seq.0
+    }
+}
+
 /// The framed kind of a withdrawal, as a reader sees it in a segment.
 pub const RECORDED_WITHDRAW_KIND: &str = "withdraw";
+
+/// The format version of a record or meta file that carries no marker.
+fn legacy_format_version() -> u8 {
+    LEGACY_FORMAT_VERSION
+}
 
 /// One thing recorded in the log, with the order it was recorded in.
 ///
@@ -110,6 +158,9 @@ impl EventRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Gap {
+    /// The format version of this gap. Old gaps without one read as version 1.
+    #[serde(default = "legacy_format_version")]
+    pub format: u8,
     /// The first sequence that is gone.
     pub from_seq: u64,
     /// The last sequence that is gone.
@@ -119,9 +170,16 @@ pub struct Gap {
 }
 
 /// The bounds written to the meta file.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+///
+/// The format version is persisted so a reader can tell a log that carries
+/// versioned frames from one written before the marker existed. The version
+/// defaults to [`LEGACY_FORMAT_VERSION`] when absent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Meta {
+    /// The format version of this log's frames and meta file.
+    #[serde(default = "legacy_format_version")]
+    format: u8,
     /// The first sequence still held, or zero when nothing was recorded.
     first_seq: u64,
     /// The last sequence recorded, or zero when nothing was recorded.
@@ -130,8 +188,22 @@ struct Meta {
     bytes: u64,
 }
 
-/// One line: the payload's byte length, a checksum, and the encoded record.
+impl Default for Meta {
+    fn default() -> Self {
+        Self {
+            format: FORMAT_VERSION,
+            first_seq: 0,
+            last_seq: 0,
+            bytes: 0,
+        }
+    }
+}
+
+/// One line: a format version, the payload's byte length, a checksum, and
+/// the encoded record. Lines written before the marker had three fields and
+/// are read as [`legacy_format_version`].
 struct Frame {
+    version: u8,
     len: usize,
     checksum: u64,
     payload: String,
@@ -141,6 +213,7 @@ impl Frame {
     fn wrap(record: &EventRecord) -> Self {
         let payload = serde_json::to_string(record).expect("an event record serializes");
         Self {
+            version: FORMAT_VERSION,
             len: payload.len(),
             checksum: checksum(&payload),
             payload,
@@ -149,10 +222,21 @@ impl Frame {
 
     /// Reads a line, refusing one whose length or checksum does not agree.
     fn parse(line: &str) -> Option<EventRecord> {
-        let mut parts = line.splitn(3, ' ');
-        let len: usize = parts.next()?.parse().ok()?;
-        let given: u64 = parts.next()?.parse().ok()?;
-        let payload = parts.next()?;
+        let (first, rest) = line.split_once(' ').unwrap_or(("", line));
+        let (version, rest) = match first.parse::<u8>() {
+            Ok(version) if (LEGACY_FORMAT_VERSION..=FORMAT_VERSION).contains(&version) => {
+                (version, rest)
+            }
+            _ => (legacy_format_version(), line),
+        };
+        debug_assert!((LEGACY_FORMAT_VERSION..=FORMAT_VERSION).contains(&version));
+
+        let len_end = rest.find(' ')?;
+        let len: usize = rest[..len_end].parse().ok()?;
+        let after_len = &rest[len_end + 1..];
+        let sum_end = after_len.find(' ')?;
+        let given: u64 = after_len[..sum_end].parse().ok()?;
+        let payload = &after_len[sum_end + 1..];
         if payload.len() != len || checksum(payload) != given {
             return None;
         }
@@ -160,7 +244,10 @@ impl Frame {
     }
 
     fn line(&self) -> String {
-        format!("{} {} {}\n", self.len, self.checksum, self.payload)
+        format!(
+            "{} {} {} {}\n",
+            self.version, self.len, self.checksum, self.payload
+        )
     }
 }
 
@@ -313,6 +400,20 @@ impl EventLog {
         log
     }
 
+    /// The format version of this log's frames and meta file.
+    pub fn format(&self) -> u8 {
+        self.meta.format
+    }
+
+    /// Reads the format version recorded in the meta file.
+    ///
+    /// A meta file without a version reads as [`LEGACY_FORMAT_VERSION`]. A
+    /// caller can use this before opening a writer to decide whether a log
+    /// needs migrating.
+    pub fn meta_format(files: &dyn Files) -> u8 {
+        read_meta(files).format
+    }
+
     /// The first sequence still held.
     pub fn first_seq(&self) -> u64 {
         self.meta.first_seq
@@ -409,6 +510,18 @@ impl EventLog {
         reason = "a reader names the sequence it starts from, not an object it converts"
     )]
     pub fn from_seq(&self, seq: u64) -> Vec<EventRecord> {
+        self.from(Seq::new(seq))
+    }
+
+    /// Returns the records at or after `seq`, in sequence order.
+    ///
+    /// This is the typed form of [`Self::from_seq`]. Reading begins at a
+    /// sequence number rather than a byte offset, so the transcript's entry
+    /// and byte caps cannot truncate a replay. A sequence before the stream
+    /// starts reads from its first held record, and one past the end returns
+    /// nothing. Torn lines and bad checksums are skipped. Gaps are returned
+    /// by [`Self::gaps_from`], not here.
+    pub fn from(&self, seq: Seq) -> Vec<EventRecord> {
         let mut records = Vec::new();
         for name in segment_names(self.files.as_ref()) {
             let Ok(bytes) = self.files.read(&name) else {
@@ -419,7 +532,7 @@ impl EventLog {
                 let Some(record) = Frame::parse(line) else {
                     continue;
                 };
-                if record.seq >= seq {
+                if record.seq >= seq.get() {
                     records.push(record);
                 }
             }
@@ -534,6 +647,7 @@ impl EventLog {
     /// Append one gap, warning once when it cannot be written.
     fn record_gap(&self, from_seq: u64, to_seq: u64, summary: &str) {
         let gap = Gap {
+            format: FORMAT_VERSION,
             from_seq,
             to_seq,
             summary: summary.to_owned(),
