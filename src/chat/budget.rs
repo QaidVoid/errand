@@ -20,6 +20,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
+
 use crate::config::schema::RequestBudgetConfig;
 
 /// How the daemon asks for the current time. Injected so a test advances a
@@ -96,6 +98,7 @@ struct State {
     next_sequence: u64,
     heads: HashMap<String, u64>,
     waiting: Vec<Entry>,
+    pressured: bool,
 }
 
 /// One token bucket and the queue of sends waiting for it.
@@ -105,6 +108,7 @@ pub struct Governor {
     start_rate: f64,
     now: Box<Now>,
     state: Mutex<State>,
+    pressure_tx: watch::Sender<bool>,
 }
 
 impl std::fmt::Debug for Governor {
@@ -125,6 +129,7 @@ impl Governor {
     /// one from that thread becomes eligible.
     pub fn new(config: &RequestBudgetConfig, now: Box<Now>) -> Self {
         let at = now();
+        let (pressure_tx, _) = watch::channel(false);
         Self {
             rate: config.rate,
             burst: config.burst,
@@ -136,7 +141,9 @@ impl Governor {
                 next_sequence: 0,
                 heads: HashMap::new(),
                 waiting: Vec::new(),
+                pressured: false,
             }),
+            pressure_tx,
         }
     }
 
@@ -193,6 +200,7 @@ impl Governor {
             in_flight: false,
         });
         let decision = self.take(&mut state, at);
+        self.update_pressure(&mut state, at);
         (sequence, decision)
     }
 
@@ -204,7 +212,9 @@ impl Governor {
     pub fn release(&self) -> Decision {
         let mut state = self.state.lock().expect("the budget lock");
         let at = (self.now)();
-        self.take(&mut state, at)
+        let decision = self.take(&mut state, at);
+        self.update_pressure(&mut state, at);
+        decision
     }
 
     /// How long until the bucket can serve the next queued send, or nothing
@@ -223,6 +233,38 @@ impl Governor {
     #[allow(dead_code, reason = "read by tests, not needed to pace a send")]
     pub fn pending(&self) -> usize {
         self.state.lock().expect("the budget lock").waiting.len()
+    }
+
+    /// Whether a queued send cannot get a token yet.
+    ///
+    /// A caller may stop decorative work while this is true. Posts and
+    /// thread creation still queue and keep their place; only the caller
+    /// decides to shed optional work such as typing.
+    #[allow(dead_code, reason = "read by tests that assert on pressure")]
+    pub fn pressured(&self) -> bool {
+        self.state.lock().expect("the budget lock").pressured
+    }
+
+    /// A signal that changes whenever [`Governor::pressured`] changes.
+    ///
+    /// A typing loop waits on this to stop as soon as the bucket comes under
+    /// pressure, rather than waiting for its next refresh tick.
+    pub fn pressure(&self) -> watch::Receiver<bool> {
+        self.pressure_tx.subscribe()
+    }
+
+    /// Recomputes the pressure signal after a change to the queue or bucket.
+    /// The state lock must be held, and the clock read at `at`.
+    fn update_pressure(&self, state: &mut State, at: Instant) {
+        let chooseable = state
+            .waiting
+            .iter()
+            .any(|entry| entry.head && !entry.in_flight);
+        let pressured = chooseable && !self.can_send(state, at);
+        if state.pressured != pressured {
+            state.pressured = pressured;
+            self.pressure_tx.send_replace(pressured);
+        }
     }
 
     /// Whether a token has been reserved for the send with this sequence.
@@ -291,6 +333,8 @@ impl Governor {
                 .expect("the next send is still queued");
             promoted.head = true;
         }
+        let at = (self.now)();
+        self.update_pressure(&mut state, at);
         Some(entry.pending.class)
     }
 
@@ -352,6 +396,8 @@ impl Governor {
                 promoted.head = true;
             }
         }
+        let at = (self.now)();
+        self.update_pressure(&mut state, at);
         true
     }
 

@@ -1411,3 +1411,159 @@ async fn cancelling_a_waiting_send_removes_the_entry_and_spends_no_token() {
     assert_eq!(result, 7);
     assert_eq!(budget.governor.pending(), 0);
 }
+
+/// A thread over a supplied budget, so a test can saturate the bucket.
+fn paced_thread(budget: &ChatBudget, channel: Arc<FakeChannel>) -> ChatThread<FakeChannel> {
+    ChatThread::new(
+        channel,
+        budget,
+        "paced".to_owned(),
+        Logger::new(LogFields::new(), Arc::new(|_level, _line| {})),
+        false,
+        false,
+    )
+}
+
+/// Waits until the governor reports pressure from a queued send.
+async fn wait_for_pressure(budget: &ChatBudget) {
+    for _ in 0..100 {
+        if budget.governor.pressured() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the bucket never came under pressure");
+}
+
+/// A saturated bucket stops a new typing loop before it sends anything, and
+/// the shed task is counted.
+#[tokio::test]
+async fn a_saturated_bucket_sheds_a_new_typing_loop() {
+    let (budget, _clock, _wake) = gated_budget();
+    let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder = {
+        let budget = budget.clone();
+        tokio::spawn(async move {
+            budget
+                .call("holder", super::BudgetClass::Post, async move {
+                    let _ = hold_rx.await;
+                })
+                .await;
+        })
+    };
+    let waiter = {
+        let budget = budget.clone();
+        tokio::spawn(async move {
+            budget
+                .call("waiter", super::BudgetClass::Post, async {})
+                .await;
+        })
+    };
+    wait_for_pressure(&budget).await;
+
+    let channel = FakeChannel::new();
+    let port = paced_thread(&budget, Arc::clone(&channel));
+    port.set_busy(true);
+    port.set_busy(false);
+
+    assert_eq!(budget.shed_typing(), 1);
+    assert_eq!(*channel.typing.lock().unwrap(), 0);
+    holder.abort();
+    waiter.abort();
+}
+
+/// Pressure arriving after a typing loop started aborts it, counts one shed,
+/// and no further refresh is sent when the clock advances.
+#[tokio::test(start_paused = true)]
+async fn pressure_aborts_a_running_typing_loop_and_counts_one_shed() {
+    let (budget, _clock, _wake) = gated_budget();
+    let channel = FakeChannel::new();
+    let port = paced_thread(&budget, Arc::clone(&channel));
+
+    port.set_busy(true);
+    for _ in 0..100 {
+        if budget.governor.pending() == 0 && *channel.typing.lock().unwrap() == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(*channel.typing.lock().unwrap(), 1);
+    assert_eq!(budget.shed_typing(), 0);
+
+    let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder = {
+        let budget = budget.clone();
+        tokio::spawn(async move {
+            budget
+                .call("holder", super::BudgetClass::Post, async move {
+                    let _ = hold_rx.await;
+                })
+                .await;
+        })
+    };
+    wait_for_pressure(&budget).await;
+    for _ in 0..100 {
+        if budget.shed_typing() == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(budget.shed_typing(), 1);
+
+    tokio::time::advance(Duration::from_secs(20)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(*channel.typing.lock().unwrap(), 1);
+    port.set_busy(false);
+    holder.abort();
+}
+
+/// Pressure never sheds a post: the message waits for a token and is still
+/// delivered once one is available.
+#[tokio::test]
+async fn posts_are_not_shed_under_pressure() {
+    let (budget, clock, wake) = gated_budget();
+    let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder = {
+        let budget = budget.clone();
+        tokio::spawn(async move {
+            budget
+                .call("holder", super::BudgetClass::Post, async move {
+                    let _ = hold_rx.await;
+                })
+                .await;
+        })
+    };
+    let waiter = {
+        let budget = budget.clone();
+        tokio::spawn(async move {
+            budget
+                .call("waiter", super::BudgetClass::Post, async {})
+                .await;
+        })
+    };
+    wait_for_pressure(&budget).await;
+
+    let channel = FakeChannel::new();
+    let port = paced_thread(&budget, Arc::clone(&channel));
+    port.post("still delivered");
+    let flushing = {
+        let port = port;
+        tokio::spawn(async move { port.flush().await })
+    };
+    drop(hold_tx);
+    holder.await.unwrap();
+    for _ in 0..200 {
+        if flushing.is_finished() {
+            break;
+        }
+        wake.notify_waiters();
+        clock.fetch_add(1_000_000, Ordering::SeqCst);
+        tokio::task::yield_now().await;
+    }
+    assert!(flushing.is_finished());
+    flushing.await.unwrap();
+
+    assert_eq!(channel.contents(), ["still delivered"]);
+    assert_eq!(budget.shed_typing(), 0);
+    waiter.abort();
+}
