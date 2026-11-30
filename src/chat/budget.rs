@@ -17,16 +17,23 @@
 //! of that thread to the front of the queue; it spends no token of its own.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
 use crate::config::schema::RequestBudgetConfig;
+use crate::session::manager::StartPacer;
 
 /// How the daemon asks for the current time. Injected so a test advances a
 /// fake clock rather than sleeping through a real rate.
 pub type Now = dyn Fn() -> Instant + Send + Sync;
+
+/// How the daemon waits out a delay. Injected so a test advances a fake
+/// clock instead of sleeping through a real rate.
+pub type BudgetSleep = dyn Fn(Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
 
 /// The priority of one outbound chat send, from most to least urgent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -106,9 +113,22 @@ pub struct Governor {
     rate: f64,
     burst: f64,
     start_rate: f64,
-    now: Box<Now>,
+    now: Arc<Now>,
     state: Mutex<State>,
+    start: Arc<StartGate>,
     pressure_tx: watch::Sender<bool>,
+}
+
+/// Spaces session starts at the configured rate, before admission is
+/// reserved. The delay is claimed under one lock so a burst cannot fire
+/// together at the next tick.
+struct StartGate {
+    /// The interval between starts, from the configured rate.
+    interval: Duration,
+    /// The instant the next start may claim, under a lock shared by callers.
+    state: Mutex<Option<Instant>>,
+    now: Arc<Now>,
+    sleep: Arc<BudgetSleep>,
 }
 
 impl std::fmt::Debug for Governor {
@@ -122,18 +142,51 @@ impl std::fmt::Debug for Governor {
 }
 
 impl Governor {
-    /// A governor over the configured sustained rate and burst.
-    ///
-    /// `now` supplies the current instant. The caller owns the work being
-    /// sent and calls [`Governor::complete`] after each send so the next
-    /// one from that thread becomes eligible.
+    /// A governor over the configured rates, with an injected clock and the
+    /// host timer.
+    #[allow(
+        dead_code,
+        reason = "read by tests that inject only the clock and keep the host timer"
+    )]
     pub fn new(config: &RequestBudgetConfig, now: Box<Now>) -> Self {
+        let sleep: Arc<BudgetSleep> = Arc::new(|delay| Box::pin(tokio::time::sleep(delay)));
+        Self::build(config, now, &sleep)
+    }
+
+    /// A governor over the configured rates, using the host clock and timer.
+    pub fn with_system_clock(config: &RequestBudgetConfig) -> Self {
+        let now: Box<Now> = Box::new(std::time::Instant::now);
+        let sleep: Arc<BudgetSleep> = Arc::new(|delay| Box::pin(tokio::time::sleep(delay)));
+        Self::build(config, now, &sleep)
+    }
+
+    /// A governor over the configured rates with an injected clock and timer.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "callers hand over ownership of the injected timer"
+    )]
+    pub fn with_clock(
+        config: &RequestBudgetConfig,
+        now: Box<Now>,
+        sleep: Arc<BudgetSleep>,
+    ) -> Self {
+        Self::build(config, now, &sleep)
+    }
+
+    fn build(config: &RequestBudgetConfig, now: Box<Now>, sleep: &Arc<BudgetSleep>) -> Self {
+        let now: Arc<Now> = Arc::from(now);
         let at = now();
         let (pressure_tx, _) = watch::channel(false);
         Self {
             rate: config.rate,
             burst: config.burst,
             start_rate: config.start_rate,
+            start: Arc::new(StartGate {
+                interval: Duration::from_secs_f64(1.0 / config.start_rate),
+                state: Mutex::new(None),
+                now: Arc::clone(&now),
+                sleep: Arc::clone(sleep),
+            }),
             now,
             state: Mutex::new(State {
                 tokens: config.burst,
@@ -168,6 +221,16 @@ impl Governor {
     #[allow(dead_code, reason = "read by tests, not needed to pace a send")]
     pub fn start_rate(&self) -> f64 {
         self.start_rate
+    }
+
+    /// The pacer used to space session starts before admission is reserved.
+    pub fn start_pacer(&self) -> Arc<dyn StartPacer> {
+        Arc::clone(&self.start) as Arc<dyn StartPacer>
+    }
+
+    /// The timer this governor uses to wait out a delay.
+    pub fn sleep(&self) -> Arc<BudgetSleep> {
+        Arc::clone(&self.start.sleep)
     }
 
     /// Tokens currently available, after refill up to this instant.
@@ -451,6 +514,45 @@ impl Governor {
         state.tokens -= 1.0;
         state.waiting[chosen].in_flight = true;
         Decision::Ready
+    }
+}
+
+/// The gate's own helpers, used only by tests that advance the clock.
+#[cfg(test)]
+impl StartGate {
+    /// A gate over the configured start rate, with an injected clock and
+    /// timer. Tests advance the clock instead of sleeping through the rate.
+    fn new(config: &RequestBudgetConfig, now: Box<Now>, sleep: Arc<BudgetSleep>) -> Self {
+        Self {
+            interval: Duration::from_secs_f64(1.0 / config.start_rate),
+            state: Mutex::new(None),
+            now: Arc::from(now),
+            sleep,
+        }
+    }
+
+    /// The instant this gate reads from its injected clock.
+    fn now(&self) -> Instant {
+        (self.now)()
+    }
+}
+
+impl StartPacer for StartGate {
+    fn pace(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let delay = {
+            let mut claimed = self.state.lock().expect("the start gate lock");
+            let at = (self.now)();
+            let earliest = claimed.map_or(at, |last| last.checked_add(self.interval).unwrap_or(at));
+            let delay = earliest.saturating_duration_since(at);
+            *claimed = Some(earliest);
+            delay
+        };
+        let sleep = Arc::clone(&self.sleep);
+        Box::pin(async move {
+            if !delay.is_zero() {
+                sleep(delay).await;
+            }
+        })
     }
 }
 

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use crate::admission::scheduler::{Scheduler, SystemClock};
 use crate::chat::inbound::{InboundDecision, RawMessage};
 use crate::chat::render::{listed_models, model_pages};
+use crate::chat::threads::ChatBudget;
 use crate::config::duration::parse_duration;
 use crate::config::live::LiveConfig;
 use crate::config::redact::redact_config;
@@ -385,6 +386,8 @@ pub struct DaemonOptions {
     /// Restarts the daemon into its binary, or none when `!restart` is not
     /// offered.
     pub restart: Option<Restarter>,
+    /// Spaces session starts before any admission slot is reserved.
+    pub chat_budget: Arc<ChatBudget>,
 }
 
 /// The running daemon.
@@ -469,6 +472,7 @@ impl Daemon {
             catalog: options.catalog.clone(),
             delegate_base_url: options.delegate_base_url.clone(),
             now: None,
+            start_pacer: options.chat_budget.governor().start_pacer(),
         });
         Self {
             scheduler,

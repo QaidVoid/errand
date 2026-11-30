@@ -15,6 +15,7 @@ use super::{
 };
 use crate::agent::client::AgentProcess;
 use crate::chat::inbound::{InboundDecision, RawMessage};
+use crate::chat::threads::ChatBudget;
 use crate::config::live::LiveConfig;
 use crate::config::schema::Config;
 use crate::config::schema::SandboxBackend;
@@ -637,6 +638,7 @@ async fn with_daemon(
         unavailable: None,
         spent_accounts: SpentAccounts::default(),
         restart: case.restart.clone(),
+        chat_budget: Arc::new(ChatBudget::new(&config.get().chat.request_budget)),
     });
 
     let harness = Harness {

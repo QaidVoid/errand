@@ -1,10 +1,12 @@
 //! Tests for the demand governor.
 
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::task::{Poll, Waker};
+use std::time::{Duration, Instant};
 
-use super::{BudgetClass, Decision, Governor, Pending};
+use super::{BudgetClass, BudgetSleep, Decision, Governor, Pending, StartGate, StartPacer};
 use crate::config::schema::RequestBudgetConfig;
 
 struct FakeClock {
@@ -26,19 +28,85 @@ impl FakeClock {
     }
 }
 
-fn governor(rate: f64, burst: f64, clock: &FakeClock) -> Governor {
-    let micros = Arc::clone(&clock.micros);
-    let start = std::time::Instant::now();
-    let config = RequestBudgetConfig {
+fn config(rate: f64, burst: f64, start_rate: f64) -> RequestBudgetConfig {
+    RequestBudgetConfig {
         rate,
         burst,
-        start_rate: 5.0,
-    };
+        start_rate,
+    }
+}
+
+fn now_from(clock: &FakeClock) -> (Instant, Box<dyn Fn() -> Instant + Send + Sync>) {
+    let micros = Arc::clone(&clock.micros);
+    let start = Instant::now();
     let now = Box::new(move || {
         let elapsed = micros.load(Ordering::SeqCst);
         start + Duration::from_micros(elapsed)
     });
-    Governor::new(&config, now)
+    (start, now)
+}
+
+fn governor(rate: f64, burst: f64, clock: &FakeClock) -> Governor {
+    let (_, now) = now_from(clock);
+    Governor::new(&config(rate, burst, 5.0), now)
+}
+
+/// A pending fake sleep: the clock value it waits for and the tasks to wake.
+type SleepWaiter = (u64, Vec<Waker>);
+
+/// A start gate whose timer completes only when the fake clock reaches the
+/// deadline, so pacing is observed on the fake clock rather than real time.
+struct GateHarness {
+    gate: Arc<StartGate>,
+    micros: Arc<AtomicU64>,
+    deadline: Arc<Mutex<Option<SleepWaiter>>>,
+}
+
+impl GateHarness {
+    fn new(start_rate: f64, clock: &FakeClock) -> Self {
+        let (_, now) = now_from(clock);
+        let micros = Arc::clone(&clock.micros);
+        let deadline = Arc::new(Mutex::new(None));
+        let recorded_deadline = Arc::clone(&deadline);
+        let recorded_micros = Arc::clone(&micros);
+        let sleep: Arc<BudgetSleep> = Arc::new(move |delay| {
+            let at =
+                recorded_micros.load(Ordering::SeqCst) + u64::try_from(delay.as_micros()).unwrap();
+            let deadline = Arc::clone(&recorded_deadline);
+            let micros = Arc::clone(&recorded_micros);
+            Box::pin(async move {
+                std::future::poll_fn(move |context| {
+                    let mut deadline = deadline.lock().unwrap();
+                    if micros.load(Ordering::SeqCst) >= at {
+                        return Poll::Ready(());
+                    }
+                    let (_, wakers): &mut SleepWaiter =
+                        deadline.get_or_insert_with(|| (at, Vec::new()));
+                    if !wakers.iter().any(|waker| waker.will_wake(context.waker())) {
+                        wakers.push(context.waker().clone());
+                    }
+                    Poll::Pending
+                })
+                .await;
+            })
+        });
+        let gate = Arc::new(StartGate::new(&config(1.0, 1.0, start_rate), now, sleep));
+        Self {
+            gate,
+            micros,
+            deadline,
+        }
+    }
+
+    fn advance(&self, by: Duration) {
+        self.micros
+            .fetch_add(u64::try_from(by.as_micros()).unwrap(), Ordering::SeqCst);
+        if let Some((_, wakers)) = self.deadline.lock().unwrap().as_mut() {
+            for waker in wakers.drain(..) {
+                waker.wake();
+            }
+        }
+    }
 }
 
 fn send(governor: &Governor, thread: &str, class: BudgetClass) -> Decision {
@@ -334,4 +402,47 @@ fn cancelling_a_thread_head_promotes_the_next_send_of_that_thread() {
     assert_eq!(budget.release(), Decision::Ready);
     assert!(budget.reserved(second));
     assert_eq!(budget.complete_sequence(second), Some(BudgetClass::Typing));
+}
+
+#[test]
+fn a_burst_of_starts_is_claimed_at_the_configured_start_rate() {
+    let clock = FakeClock::new();
+    let interval = Duration::from_millis(250);
+    let harness = GateHarness::new(4.0, &clock);
+    let base = harness.gate.now();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a test runtime");
+    let claims = runtime.block_on(async {
+        let mut claims = Vec::new();
+        for n in 0..5 {
+            let mut pacing = Box::pin(harness.gate.pace());
+            if n > 0 {
+                std::future::poll_fn(|context| {
+                    assert!(pacing.as_mut().poll(context).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                harness.advance(interval);
+                std::future::poll_fn(|context| pacing.as_mut().poll(context)).await;
+            } else {
+                std::future::poll_fn(|context| pacing.as_mut().poll(context)).await;
+            }
+            claims.push(harness.gate.now() - base);
+        }
+        claims
+    });
+
+    assert_eq!(
+        claims,
+        [
+            Duration::ZERO,
+            interval,
+            interval * 2,
+            interval * 3,
+            interval * 4,
+        ]
+    );
 }

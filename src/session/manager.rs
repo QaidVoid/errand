@@ -97,6 +97,16 @@ pub struct CreatedThread {
     pub view: Arc<dyn SessionView>,
 }
 
+/// Waits for one session start before admission is reserved.
+///
+/// A start that waits here holds no admission slot, so a burst cannot fill
+/// the host's capacity with sessions that have not begun. Production uses
+/// the chat request governor's start rate; a test advances a fake clock.
+pub trait StartPacer: Send + Sync {
+    /// Waits until this start may take an admission slot.
+    fn pace(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
 /// What the manager needs in order to create a session's thread.
 pub trait ThreadFactory: Send + Sync {
     /// Creates the thread for a session.
@@ -214,6 +224,21 @@ pub struct ManagerOptions {
     pub delegate_base_url: Option<String>,
     /// Injected so record timestamps are predictable in tests.
     pub now: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
+    /// Spaces session starts before any admission slot is taken.
+    pub start_pacer: Arc<dyn StartPacer>,
+}
+
+/// A pacer that lets every start through at once.
+#[allow(
+    dead_code,
+    reason = "constructed by test harnesses that need no pacing"
+)]
+pub struct NoStartPacing;
+
+impl StartPacer for NoStartPacing {
+    fn pace(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
 }
 
 /// The parts of a session's options that do not depend on which session it
@@ -490,6 +515,7 @@ impl SessionManager {
     /// on every failure path, so a refused or failed start cannot consume a
     /// slot.
     pub async fn start(&self, message: IncomingMessage) -> StartOutcome {
+        self.pace_start().await;
         let token = self.next_id();
         self.launch(token, message, ThreadKind::Created).await
     }
@@ -500,6 +526,7 @@ impl SessionManager {
     /// existing message, so a session started at a keyboard is still
     /// announced in the channel and still notifies a phone when it finishes.
     pub async fn start_detached(&self, request: DetachedRequest) -> StartOutcome {
+        self.pace_start().await;
         let token = self.next_id();
         let message = IncomingMessage {
             id: format!("web-{token}"),
@@ -601,6 +628,11 @@ impl SessionManager {
             Some(make) => make(),
             None => session_token(TOKEN_LENGTH),
         }
+    }
+
+    /// Waits for a start slot before any admission capacity is reserved.
+    async fn pace_start(&self) {
+        self.options.start_pacer.pace().await;
     }
 
     #[expect(
@@ -1011,12 +1043,15 @@ impl SessionManager {
     /// stopped rather than being told it is over.
     ///
     /// The resume mirrors the launch step for step, with the stored record in
-    /// place of the opening message's choices.
+    /// place of the opening message's choices. It is paced like a new start
+    /// before it takes an admission slot, so waking a thread obeys the same
+    /// start rate as starting one.
     #[expect(
         clippy::too_many_lines,
         reason = "the resume is one linear sequence; splitting it would hide the order"
     )]
     pub async fn resume(&self, thread_id: &str, message: IncomingMessage) -> StartOutcome {
+        self.pace_start().await;
         let Some(_claim) = self.claim_thread(thread_id) else {
             return self.refused("this thread is already being reopened or cleaned up".to_owned());
         };

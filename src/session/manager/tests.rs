@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::{
-    CreatedThread, Delivery, DetachedRequest, FoundView, MadeThread, ManagerOptions, SandboxPool,
-    SessionManager, StartOutcome, Starter, ThreadFactory, opened_from_interface,
+    CreatedThread, Delivery, DetachedRequest, FoundView, MadeThread, ManagerOptions, NoStartPacing,
+    SandboxPool, SessionManager, StartOutcome, StartPacer, Starter, ThreadFactory,
+    opened_from_interface,
 };
 use crate::admission::scheduler::{Clock, Scheduler, Timer};
 use crate::agent::client::AgentProcess;
@@ -30,7 +31,7 @@ use crate::sandbox::paths;
 use crate::session::event::EndReason;
 use crate::session::event::SessionEvent;
 use crate::session::record::record_dir;
-use crate::session::registry::ThreadRegistry;
+use crate::session::registry::{ThreadRecord, ThreadRegistry};
 use crate::session::session::Unavailable;
 use crate::session::session::{IncomingMessage, RunningBox, SessionHandle};
 use crate::session::transcript::TRANSCRIPT_FILENAME;
@@ -436,6 +437,73 @@ impl ThreadFactory for FakeThreads {
     }
 }
 
+/// A start pacer a test releases one start at a time.
+///
+/// Each caller takes a ticket and waits until the test advances `allowed`.
+/// A start waiting here has not reached admission, so the scheduler's slot
+/// count shows exactly how many starts have been let through.
+struct FakeStartPacer {
+    state: Arc<Mutex<PacerState>>,
+    allowed_tx: tokio::sync::watch::Sender<usize>,
+}
+
+struct PacerState {
+    waiting: usize,
+    issued: usize,
+    taken: usize,
+}
+
+impl FakeStartPacer {
+    fn new() -> Self {
+        let (allowed_tx, _) = tokio::sync::watch::channel(0);
+        Self {
+            state: Arc::new(Mutex::new(PacerState {
+                waiting: 0,
+                issued: 0,
+                taken: 0,
+            })),
+            allowed_tx,
+        }
+    }
+
+    /// How many starts have been let through admission.
+    fn admitted(&self) -> usize {
+        self.state.lock().unwrap().taken
+    }
+
+    /// How many starts are waiting for a slot.
+    fn waiting(&self) -> usize {
+        self.state.lock().unwrap().waiting
+    }
+
+    /// Lets one waiting start through.
+    fn release_one(&self) {
+        self.allowed_tx.send_modify(|allowed| *allowed += 1);
+    }
+}
+
+impl StartPacer for FakeStartPacer {
+    fn pace(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let state = Arc::clone(&self.state);
+        let mut allowed = self.allowed_tx.subscribe();
+        Box::pin(async move {
+            let ticket = {
+                let mut state = state.lock().unwrap();
+                let ticket = state.issued;
+                state.issued += 1;
+                state.waiting += 1;
+                ticket
+            };
+            while *allowed.borrow() <= ticket {
+                let _ = allowed.changed().await;
+            }
+            let mut state = state.lock().unwrap();
+            state.taken += 1;
+            state.waiting -= 1;
+        })
+    }
+}
+
 struct NoClock;
 
 impl Clock for NoClock {
@@ -463,7 +531,7 @@ fn message(content: &str, id: &str) -> IncomingMessage {
 }
 
 struct Harness {
-    manager: SessionManager,
+    manager: Arc<SessionManager>,
     sandbox: Arc<FakeSandbox>,
     threads: Arc<FakeThreads>,
     scheduler: Arc<Scheduler>,
@@ -643,7 +711,7 @@ async fn with_models_and_plan<O, P>(
         None => Arc::new(Plan::for_host(&settings)),
     };
     let spent_accounts = SpentAccounts::default();
-    let manager = SessionManager::new(ManagerOptions {
+    let manager = Arc::new(SessionManager::new(ManagerOptions {
         config: LiveConfig::new(settings),
         storage,
         sandbox: Arc::clone(&sandbox) as Arc<dyn SandboxPool>,
@@ -670,7 +738,8 @@ async fn with_models_and_plan<O, P>(
         catalog,
         delegate_base_url: None,
         now: Some(Arc::new(|| 1_000)),
-    });
+        start_pacer: Arc::new(NoStartPacing),
+    }));
 
     let harness = Harness {
         manager,
@@ -684,6 +753,74 @@ async fn with_models_and_plan<O, P>(
 
     run(&harness).await;
 
+    harness.manager.shutdown().await;
+}
+
+/// A manager whose starts are spaced by `pacer`, for pacing tests.
+async fn with_paced_manager(
+    pacer: Arc<dyn StartPacer>,
+    run: impl FnOnce(&Harness) -> Pin<Box<dyn Future<Output = ()> + '_>>,
+) {
+    let root = tempfile::tempdir().expect("a temp directory");
+    let settings = config_with(root.path(), &json!({}));
+    let storage = Arc::new(Plan::for_host(&settings));
+    let sandbox = FakeSandbox::new();
+    let threads = FakeThreads::new();
+    let registry = Arc::new(Mutex::new(ThreadRegistry::new(
+        ThreadRegistry::path_for(root.path().display().to_string().as_str()),
+        silent(),
+    )));
+    let scheduler = Scheduler::start(
+        settings.limits.clone(),
+        Arc::new(NoClock),
+        5_000,
+        300_000,
+        750,
+    );
+    let id = Mutex::new(0);
+    let catalog = Catalog::new(
+        settings.agent.providers.clone(),
+        listed(),
+        settings.agent.aliases.clone(),
+    );
+    let spent_accounts = SpentAccounts::default();
+    let manager = Arc::new(SessionManager::new(ManagerOptions {
+        config: LiveConfig::new(settings),
+        storage,
+        sandbox: Arc::clone(&sandbox) as Arc<dyn SandboxPool>,
+        scheduler: Arc::clone(&scheduler),
+        threads: Arc::clone(&threads) as Arc<dyn ThreadFactory>,
+        registry: Arc::clone(&registry),
+        log: silent(),
+        make_id: Some(Arc::new(move || {
+            let mut id = id.lock().unwrap();
+            *id += 1;
+            format!("s{id}")
+        })),
+        unavailable: None,
+        spent_accounts: spent_accounts.clone(),
+        operator_ids: None,
+        memory: None,
+        describe_images: None,
+        draw_image: None,
+        speak_text: None,
+        fetch_linked: None,
+        public_url: None,
+        catalog,
+        delegate_base_url: None,
+        now: Some(Arc::new(|| 1_000)),
+        start_pacer: pacer,
+    }));
+    let harness = Harness {
+        manager,
+        sandbox,
+        threads,
+        scheduler,
+        registry,
+        spent_accounts,
+        root,
+    };
+    run(&harness).await;
     harness.manager.shutdown().await;
 }
 
@@ -3294,5 +3431,124 @@ async fn a_short_name_names_the_subagents_model_too() {
             })
         },
     )
+    .await;
+}
+
+/// A burst of starts is spread over time, and none of the waiting starts
+/// holds an admission slot.
+#[tokio::test(start_paused = true)]
+async fn a_burst_of_starts_is_spaced_without_holding_an_admission_slot() {
+    let pacer = Arc::new(FakeStartPacer::new());
+    with_paced_manager(pacer.clone(), |harness| {
+        Box::pin(async move {
+            let starts: Vec<_> = (0..4)
+                .map(|n| {
+                    let manager = Arc::clone(&harness.manager);
+                    tokio::spawn(async move {
+                        manager
+                            .start(message(&format!("work {n}"), &format!("m{n}")))
+                            .await
+                            .is_started()
+                    })
+                })
+                .collect();
+            settle().await;
+
+            // All four are waiting on the pacer. None has reached admission,
+            // so no slot and no thread exists yet.
+            assert_eq!(pacer.waiting(), 4);
+            assert_eq!(harness.scheduler.sessions(), 0);
+            assert!(harness.threads.made().is_empty());
+
+            // Each start that is let through takes exactly one slot. The
+            // others keep waiting without holding one.
+            for admitted in 1..=4 {
+                pacer.release_one();
+                settle().await;
+                assert_eq!(pacer.admitted(), admitted);
+                assert_eq!(harness.scheduler.sessions(), admitted);
+                assert_eq!(harness.threads.made().len(), admitted);
+            }
+            assert_eq!(pacer.waiting(), 0);
+
+            for task in starts {
+                assert!(task.await.expect("the start task finished"));
+            }
+            assert_eq!(harness.manager.sessions().len(), 4);
+        })
+    })
+    .await;
+}
+
+/// A burst of thread wakes is paced before any of them takes a slot.
+#[tokio::test(start_paused = true)]
+async fn a_burst_of_resumes_is_spaced_without_holding_an_admission_slot() {
+    let pacer = Arc::new(FakeStartPacer::new());
+    with_paced_manager(pacer.clone(), |harness| {
+        Box::pin(async move {
+            for n in 0..4 {
+                let id = format!("thread-{}", n + 1);
+                let session = format!("s{}", n + 1);
+                let project = harness.root.path().join("projects").join(&session);
+                std::fs::create_dir_all(&project).expect("a project directory");
+                std::fs::create_dir_all(harness.root.path().join("state").join(&session))
+                    .expect("a state directory");
+                harness.registry.lock().unwrap().remember(ThreadRecord {
+                    thread_id: id.clone(),
+                    owner_id: OWNER.to_owned(),
+                    guests: Vec::new(),
+                    session_id: session.clone(),
+                    project_path: harness
+                        .root
+                        .path()
+                        .join("projects")
+                        .join(&session)
+                        .display()
+                        .to_string(),
+                    project_name: session.clone(),
+                    state_dir: harness
+                        .root
+                        .path()
+                        .join("state")
+                        .join(&session)
+                        .display()
+                        .to_string(),
+                    provider: None,
+                    model: None,
+                    subagent: None,
+                    stopped: false,
+                    updated_at: 1_000,
+                });
+            }
+
+            let resumes: Vec<_> = (0..4)
+                .map(|n| {
+                    let manager = Arc::clone(&harness.manager);
+                    let id = format!("thread-{}", n + 1);
+                    tokio::spawn(async move {
+                        manager
+                            .resume(&id, message(&format!("wake {n}"), &format!("m{n}")))
+                            .await
+                            .is_started()
+                    })
+                })
+                .collect();
+            settle().await;
+
+            assert_eq!(pacer.waiting(), 4);
+            assert_eq!(harness.scheduler.sessions(), 0);
+
+            for admitted in 1..=4 {
+                pacer.release_one();
+                settle().await;
+                assert_eq!(pacer.admitted(), admitted);
+            }
+            assert_eq!(pacer.waiting(), 0);
+
+            for task in resumes {
+                assert!(task.await.expect("the resume task finished"));
+            }
+        })
+    })
     .await;
 }
