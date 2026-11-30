@@ -171,6 +171,37 @@ fn scan(file: &str, text: &str) -> Vec<Undocumented> {
 }
 
 #[test]
+fn service_documents_the_failed_probe_refusal() {
+    let text = std::fs::read_to_string(repo_root().join("docs/operations/service.md"))
+        .expect("the service page is readable");
+    let exit_row = "| 2 | The configuration, the sandbox backend, or the token was refused. | No |";
+    assert!(
+        text.contains(exit_row),
+        "the exit table must name exit 2 as a refusal"
+    );
+
+    let after_table = text
+        .split_once("| 4 | Another daemon already holds this state directory. | No |")
+        .map(|(_, rest)| rest)
+        .expect("the last exit row is present");
+    let probe_sentence = after_table
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .expect("a sentence follows the exit table");
+    for expected in [
+        "startup isolation probe",
+        "exit 2",
+        "binary",
+        "failing flag",
+    ] {
+        assert!(
+            probe_sentence.contains(expected),
+            "the failed startup probe sentence must name {expected:?}, got: {probe_sentence}"
+        );
+    }
+}
+
+#[test]
 fn every_exported_item_says_what_it_is() {
     let root = repo_root();
     let mut undocumented = Vec::new();
