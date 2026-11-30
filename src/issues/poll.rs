@@ -20,6 +20,8 @@ use crate::forge;
 use crate::log::{LogValue, Logger, fields};
 use crate::session::pr::{Api, ApiCall, ApiReply};
 
+use super::cursor::{Cursor, Save};
+
 /// Something said to the bot on a forge, ready to hand to the daemon.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Heard {
@@ -76,6 +78,10 @@ pub struct Poller {
     pub poll_interval: Option<u64>,
     /// The last Retry-After the forge asked for, in seconds.
     pub retry_after: Option<u64>,
+    /// Where the poll's window and validators are kept across restarts.
+    pub cursor: Cursor,
+    /// Saves the cursor after a poll. Injected so tests need no filesystem.
+    pub save: Save,
 }
 
 /// One thing said on an issue, before it is judged.
@@ -107,6 +113,13 @@ impl Poller {
     /// Takes the poller mutably, since a forge whose notifications do not
     /// say where the last reading stopped is remembered here, between polls.
     pub async fn poll(&mut self) -> Result<Vec<Heard>, String> {
+        let outcome = self.poll_once().await;
+        self.persist().await;
+        outcome
+    }
+
+    /// One round of notifications and the reads they call for.
+    async fn poll_once(&mut self) -> Result<Vec<Heard>, String> {
         let name = forge::display(self.kind);
         let Some(answer) = self.notifications().await? else {
             // A 304 says the list is unchanged, so nothing in it needs
@@ -123,6 +136,9 @@ impl Poller {
         for notification in &notifications {
             match self.read(notification).await {
                 Ok(found) => {
+                    for item in &found {
+                        self.cursor.remember(item.message.id.clone());
+                    }
                     heard.extend(found);
                     self.mark_read(notification).await;
                 }
@@ -133,6 +149,15 @@ impl Poller {
             }
         }
         Ok(heard)
+    }
+
+    /// Keeps the poller's window and validators in the cursor, then saves it.
+    async fn persist(&mut self) {
+        self.cursor.since = self.since;
+        self.cursor.floors = self.floors.clone();
+        self.cursor.etag = self.etag.clone();
+        self.cursor.last_modified = self.last_modified.clone();
+        (self.save)(self.cursor.clone()).await;
     }
 
     /// What one notification holds that the daemon should hear.
