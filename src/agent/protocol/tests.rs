@@ -551,6 +551,37 @@ fn failures_name_the_error_then_the_method() {
     );
 }
 
+/// Kage maps a provider 429 to `LoopError::RateLimited` and puts that
+/// error's display text in the JSON-RPC `error.message`. The display
+/// prefixes the provider body with `rate limited: `. The body itself is
+/// the provider's response text, kept verbatim.
+#[test]
+fn egress_body_reaches_classifier() {
+    let quota = json!({
+        "jsonrpc": "2.0",
+        "id": 12,
+        "error": {
+            "code": -32603,
+            "message": "rate limited: 429 insufficient_quota",
+        },
+    });
+    let detail = detail_of(&quota);
+    assert_eq!(detail, "rate limited: 429 insufficient_quota");
+    assert_eq!(classify_failure(&detail), FailureClass::PermanentQuota);
+
+    let transient = json!({
+        "jsonrpc": "2.0",
+        "id": 13,
+        "error": {
+            "code": -32603,
+            "message": "rate limited: 429 rate_limit exceeded",
+        },
+    });
+    let detail = detail_of(&transient);
+    assert_eq!(detail, "rate limited: 429 rate_limit exceeded");
+    assert_eq!(classify_failure(&detail), FailureClass::Transient);
+}
+
 #[test]
 fn only_a_bad_stop_reason_fails_the_turn() {
     assert_eq!(stop_failure(&json!({ "stopReason": "end_turn" })), None);
