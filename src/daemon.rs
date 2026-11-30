@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::admission::scheduler::{Scheduler, SystemClock};
+use crate::chat::budget::BudgetClass;
 use crate::chat::inbound::{InboundDecision, RawMessage};
 use crate::chat::render::{listed_models, model_pages};
 use crate::chat::threads::ChatBudget;
@@ -263,6 +264,22 @@ pub fn render_startup_report(
         lines.push(format!(
             "ACCESS: {} blocked, refused before every other rule",
             chat.blocked_user_ids.len()
+        ));
+    }
+
+    if let Some(chat) = chat {
+        let budget = &chat.request_budget;
+        lines.push(format!(
+            "CHAT BUDGET: rate {}/s, burst {}, starts {}/s",
+            budget.rate, budget.burst, budget.start_rate
+        ));
+        lines.push(format!(
+            "  classes in release order: {}",
+            BudgetClass::ALL
+                .iter()
+                .map(|class| format!("{class:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
 

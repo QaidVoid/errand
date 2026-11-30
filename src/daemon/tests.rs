@@ -1899,6 +1899,54 @@ fn an_open_allowlist_is_reported_as_the_decision_it_is() {
 }
 
 #[test]
+fn startup_report_names_budget() {
+    let config = config_with(&json!({
+        "chat": {
+            "token": "chat-token",
+            "channelId": "c",
+            "allowedUserIds": ["1"],
+            "requestBudget": {
+                "rate": 40,
+                "burst": 80,
+                "startRate": 5,
+            },
+        },
+    }));
+    let lines = render_startup_report(
+        &CapabilityReport {
+            backend: SandboxBackend::Bailey,
+            gaps: Vec::new(),
+            notes: Vec::new(),
+            kage_providers: KageProviders::default(),
+        },
+        &[],
+        Some(&config.chat),
+    )
+    .join("\n");
+
+    assert!(lines.contains("CHAT BUDGET: rate 40/s, burst 80, starts 5/s"));
+    assert!(lines.contains("classes in release order: Post, Reaction, ActivityEdit, Typing"));
+}
+
+#[test]
+fn startup_report_omits_budget_without_chat() {
+    let lines = render_startup_report(
+        &CapabilityReport {
+            backend: SandboxBackend::Bailey,
+            gaps: Vec::new(),
+            notes: Vec::new(),
+            kage_providers: KageProviders::default(),
+        },
+        &[],
+        None,
+    )
+    .join("\n");
+
+    assert!(!lines.contains("CHAT BUDGET"));
+    assert!(!lines.contains("classes in release order"));
+}
+
+#[test]
 fn a_setting_the_chosen_backend_ignores_is_reported_as_inert() {
     assert!(inert_settings(&config_with(&json!({}))).is_empty());
     assert_eq!(
