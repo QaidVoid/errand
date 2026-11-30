@@ -12,6 +12,12 @@
 //! a variable, since bailey builds the session's environment itself. The
 //! test that is that command is `live_session_connect`, which does nothing
 //! when run on its own.
+//!
+//! The probe check also needs two real bailey assets. Set
+//! `ERRAND_BAILEY_BAD_ASSET` to a build that passes doctor but cannot run an
+//! isolated command, and `ERRAND_BAILEY_GOOD_ASSET` to a working build. It
+//! skips with a printed reason when either is absent, so no asset is needed
+//! to run the rest of these checks.
 
 use std::io::Read as _;
 use std::net::TcpListener;
@@ -19,14 +25,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use super::{bailey_args, egress_proxy_endpoint, parse_doctor};
+use super::{BaileyOptions, BaileySandbox, bailey_args, egress_proxy_endpoint, parse_doctor};
 use crate::config::schema::{
     EgressConfig, EgressMode, IncusConfig, NetworkMode, PolicyExtraConfig, SandboxBackend,
     SandboxConfig, defaults,
 };
+use crate::log::{LogFields, Logger};
+use crate::sandbox::RunResult;
 use crate::sandbox::backend::SandboxLaunch;
+use crate::sandbox::kage_providers::INSTALLED_JSON;
 use crate::sandbox::policy::{PolicyOptions, policy_contents};
 use crate::sandbox::runtime::AgentRuntime;
+use crate::sandbox::runtime::Lookup;
 
 /// The argument that tells this binary, run inside the sandbox, where to
 /// connect. The test harness reads it as one more name filter, which matches
@@ -308,4 +318,198 @@ fn the_broker_port_reaches_nothing_but_the_broker() {
 
     assert_eq!(reported, DROPPED);
     assert_eq!(taken.load(Ordering::SeqCst), 0);
+}
+
+/// Runs the named asset with the arguments a backend would hand to bailey.
+fn asset_run(asset: &str) -> crate::sandbox::Run {
+    let program = asset.to_owned();
+    Arc::new(move |args, cwd, stdin| {
+        let program = program.clone();
+        Box::pin(async move {
+            let mut command = std::process::Command::new(&program);
+            command.args(&args);
+            if let Some(cwd) = cwd {
+                command.current_dir(cwd);
+            }
+            if stdin.is_some() {
+                use std::process::Stdio;
+                command.stdin(Stdio::null());
+            }
+            let output = command.output().map_err(std::io::Error::other)?;
+            Ok(RunResult {
+                code: output.status.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            })
+        })
+    })
+}
+
+/// Resolves bailey to the named asset and kage to the host's agent, which a
+/// probe policy grants and which the daemon also needs at startup.
+fn asset_lookup(asset: &str) -> Lookup {
+    let program = asset.to_owned();
+    Arc::new(move |name| {
+        if name == "bailey" {
+            Some(program.clone())
+        } else {
+            crate::sandbox::runtime::which(name)
+        }
+    })
+}
+
+/// A probe over one real asset, with the host's kage answered from a fixture
+/// so the check needs no provider list from an installed agent.
+fn probe_with(asset: &str, state_root: &str, run: crate::sandbox::Run) -> BaileySandbox {
+    let kage: crate::sandbox::Run = Arc::new(|_args, _cwd, _stdin| {
+        Box::pin(async {
+            Ok(RunResult {
+                code: 0,
+                stdout: INSTALLED_JSON.to_owned(),
+                stderr: String::new(),
+            })
+        })
+    });
+    let log = Logger::new(LogFields::new(), Arc::new(|_level, _line| {}));
+    BaileySandbox::new(
+        default_config(443, state_root),
+        log,
+        state_root.to_owned(),
+        run,
+        BaileyOptions {
+            lookup: Some(asset_lookup(asset)),
+            kage: Some(kage),
+            ..BaileyOptions::default()
+        },
+    )
+}
+
+/// The isolated command the daemon runs when it probes the generated policy.
+/// Used to read the error a real asset gives, so the refusal can be checked
+/// against what the asset actually said.
+fn probe_argv(policy: &str) -> Vec<String> {
+    vec![
+        "run".to_owned(),
+        "--isolate".to_owned(),
+        "--config".to_owned(),
+        policy.to_owned(),
+        "--profile".to_owned(),
+        "ai-agent".to_owned(),
+        "--quiet".to_owned(),
+        "--".to_owned(),
+        "true".to_owned(),
+    ]
+}
+
+/// Reads a named asset, or prints why the check is skipped and returns none.
+fn asset_from_env(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(path) if !path.trim().is_empty() => {
+            let path = path.trim().to_owned();
+            if std::path::Path::new(&path).is_file() {
+                Some(path)
+            } else {
+                println!("SKIP {name} names no file: {path}");
+                None
+            }
+        }
+        Ok(_) => {
+            println!("SKIP {name} is empty");
+            None
+        }
+        Err(_) => {
+            println!("SKIP {name} is not set; no real bailey asset to probe");
+            None
+        }
+    }
+}
+
+/// Checks that a real asset passes doctor on this host, or prints why the
+/// check is skipped. Doctor is the first gate the daemon applies, so both
+/// assets must pass it for a startup refusal to mean an isolation failure.
+fn asset_doctors_here(asset: &str) -> bool {
+    let doctor = match std::process::Command::new(asset).arg("doctor").output() {
+        Ok(output) => output,
+        Err(error) => {
+            println!("SKIP {asset} could not be run here: {error}");
+            return false;
+        }
+    };
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&doctor.stdout),
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    let (_gaps, unavailable) = parse_doctor(&text);
+    let namespaces = text
+        .lines()
+        .any(|line| line.trim() == "user namespaces: yes");
+    if !doctor.status.success() || !unavailable.is_empty() || !namespaces {
+        println!("SKIP {asset} cannot pass doctor here: {text}");
+        return false;
+    }
+    true
+}
+
+/// A real asset that passes doctor but cannot isolate is refused at startup,
+/// naming the binary, the failing flag and the error. A working asset starts
+/// and still passes the per-launch check. Neither asset is needed in CI.
+#[tokio::test]
+#[ignore = "needs two real bailey assets named in the environment; run with --ignored"]
+async fn real_bailey_assets_are_probed_at_startup_and_launch() {
+    let Some(bad) = asset_from_env("ERRAND_BAILEY_BAD_ASSET") else {
+        return;
+    };
+    let Some(good) = asset_from_env("ERRAND_BAILEY_GOOD_ASSET") else {
+        return;
+    };
+    let root = tempfile::tempdir().expect("a probe's state directory");
+    let state = root.path().to_string_lossy().into_owned();
+
+    if !asset_doctors_here(&bad) {
+        return;
+    }
+    let bad_probe = probe_with(&bad, &state, asset_run(&bad));
+    let refused = bad_probe.probe().await.expect_err("a bad asset is refused");
+    let message = refused.to_string();
+
+    let bad_policy = std::path::Path::new(&state).join("probe/shape.toml");
+    let observed = asset_run(&bad)(
+        probe_argv(&bad_policy.display().to_string()),
+        Some(state.clone()),
+        None,
+    )
+    .await
+    .expect("the bad asset runs the isolated command");
+    assert_ne!(observed.code, 0, "the bad asset passed an isolated command");
+    let first_error = observed
+        .stderr
+        .lines()
+        .chain(observed.stdout.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .expect("the bad asset names what went wrong");
+
+    assert!(message.contains("bailey"), "{message}");
+    assert!(message.contains(&bad), "{message}");
+    assert!(message.contains("--isolate"), "{message}");
+    assert!(
+        message.contains("failed the --isolate policy probe"),
+        "{message}"
+    );
+    assert!(message.contains(first_error), "{message}");
+
+    if !asset_doctors_here(&good) {
+        return;
+    }
+    let good_probe = probe_with(&good, &state, asset_run(&good));
+    good_probe.probe().await.expect("a working asset starts");
+    let policy = std::path::Path::new(&state).join("probe/shape.toml");
+    good_probe
+        .verify_policy_applies(
+            crate::config::schema::NetworkMode::Restricted,
+            &policy.display().to_string(),
+        )
+        .await
+        .expect("a working asset passes the per-launch check");
 }
