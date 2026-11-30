@@ -9,6 +9,7 @@
 //! always wins, so none of that has to be guessed at when it matters.
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use jsonc_parser::ParseOptions;
@@ -38,6 +39,26 @@ const CONFIG_BASENAMES: [&str; 2] = [CONFIG_FILENAME, CONFIG_FILENAME_JSONC];
 
 /// House rules looked for beside the configuration when none were named.
 pub const RULES_FILENAME: &str = "AGENTS.md";
+
+/// The permission bits of a configuration file, when they can be read.
+pub type ModeLookup = dyn Fn(&str) -> Option<u32>;
+
+/// The message for a configuration file that other accounts can read.
+pub const READABLE_MODE_WARNING: &str = "the configuration file is readable by group or others; chmod 0600 it because it holds the provider credential";
+
+/// The file mode when it cannot be looked up.
+///
+/// No warning is better than a false one: a caller that cannot see the mode
+/// may be reading from a source that has no mode at all.
+#[cfg(test)]
+fn assume_private_mode(_path: &str) -> Option<u32> {
+    None
+}
+
+/// The mode of the file the reader actually opens, following the same links.
+fn file_mode(path: &str) -> Option<u32> {
+    std::fs::metadata(path).ok().map(|meta| meta.mode() & 0o777)
+}
 
 /// Every place the configuration is looked for, in order.
 ///
@@ -105,7 +126,8 @@ pub fn load_config(
     env: &Environment,
     exists: impl Fn(&str) -> bool,
 ) -> Result<Config, ConfigError> {
-    load_config_with_warnings(path, read, env, exists).map(|(config, _)| config)
+    load_config_with_warnings_with_mode(path, read, env, exists, &assume_private_mode)
+        .map(|(config, _)| config)
 }
 
 /// Reads and validates the configuration, and says what the daemon should
@@ -120,6 +142,21 @@ pub fn load_config_with_warnings(
     read: impl Fn(&str) -> std::io::Result<String>,
     env: &Environment,
     exists: impl Fn(&str) -> bool,
+) -> Result<(Config, Vec<String>), ConfigError> {
+    load_config_with_warnings_with_mode(path, read, env, exists, &file_mode)
+}
+
+/// Reads and validates the configuration with an injected way to see its mode.
+///
+/// Tests hand in a mode lookup so no file is needed. A lookup that returns no
+/// mode leaves the warning out, which is what a caller that cannot see the
+/// file should report.
+fn load_config_with_warnings_with_mode(
+    path: &str,
+    read: impl Fn(&str) -> std::io::Result<String>,
+    env: &Environment,
+    exists: impl Fn(&str) -> bool,
+    mode: &ModeLookup,
 ) -> Result<(Config, Vec<String>), ConfigError> {
     let text = match read(path) {
         Ok(text) => text,
@@ -172,7 +209,10 @@ pub fn load_config_with_warnings(
     };
 
     let config = validate_config(&parsed)?;
-    let warnings = forge_deprecations(&parsed);
+    let mut warnings = forge_deprecations(&parsed);
+    if mode(path).is_some_and(|bits| bits & 0o044 != 0) {
+        warnings.push(READABLE_MODE_WARNING.to_owned());
+    }
     match config.agent.rules_path {
         Some(_) => Ok((config, warnings)),
         None => Ok((with_rules_beside(config, path, &exists), warnings)),

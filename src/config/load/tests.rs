@@ -5,7 +5,10 @@ use std::io::{Error, ErrorKind};
 
 use serde_json::{Value, json};
 
-use super::{CONFIG_VARIABLE, Environment, config_candidates, config_path, load_config};
+use super::{
+    CONFIG_VARIABLE, Environment, READABLE_MODE_WARNING, config_candidates, config_path,
+    load_config, load_config_with_warnings_with_mode,
+};
 
 fn environment(entries: &[(&str, &str)]) -> Environment {
     entries
@@ -27,6 +30,18 @@ fn valid_text() -> String {
         "stateDir": "/tmp/errand/state",
     })
     .to_string()
+}
+
+fn warnings_for_mode(mode: Option<u32>) -> Vec<String> {
+    let (_, warnings) = load_config_with_warnings_with_mode(
+        "/etc/errand/config.json",
+        |_| Ok(valid_text()),
+        &Environment::new(),
+        |_| false,
+        &move |_| mode,
+    )
+    .expect("a valid file loads");
+    warnings
 }
 
 /// Naming the file outright wins, so nothing has to be guessed at.
@@ -108,6 +123,62 @@ fn a_valid_file_loads() {
     )
     .expect("a valid file loads");
     assert_eq!(config.chat.channel_id, "c");
+}
+
+#[test]
+fn a_private_config_file_does_not_warn_about_its_mode() {
+    let warnings = warnings_for_mode(Some(0o600));
+    assert!(
+        !warnings.iter().any(|w| w.contains("readable by group")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn a_group_or_world_readable_config_file_warns_once() {
+    for mode in [0o644, 0o640, 0o604, 0o666] {
+        let warnings = warnings_for_mode(Some(mode));
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|w| w.contains("readable by group"))
+                .count(),
+            1,
+            "mode {mode:o} gave {warnings:?}"
+        );
+        assert!(warnings.iter().any(|w| w == READABLE_MODE_WARNING));
+    }
+}
+
+#[test]
+fn a_readable_file_also_keeps_its_other_warnings() {
+    let mut text: Value = serde_json::from_str(&valid_text()).expect("valid JSON");
+    if let Value::Object(fields) = &mut text {
+        fields.insert(
+            "github".to_owned(),
+            json!({
+                "token": "a-token-long-enough-to-be-scrubbed",
+                "userName": "someone",
+                "userEmail": "someone@example.invalid",
+            }),
+        );
+    }
+    let (_, warnings) = load_config_with_warnings_with_mode(
+        "/etc/errand/config.json",
+        |_| Ok(text.to_string()),
+        &Environment::new(),
+        |_| false,
+        &|_| Some(0o644),
+    )
+    .expect("a valid file loads");
+    assert!(
+        warnings.iter().any(|w| w.contains("readable by group")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w != READABLE_MODE_WARNING),
+        "the mode warning replaced the other ones: {warnings:?}"
+    );
 }
 
 /// Three different failures, so three different things to do about them.
@@ -297,5 +368,14 @@ fn a_named_file_is_reported_as_the_only_place_looked() {
     assert!(
         !said.contains("/etc/errand"),
         "the search was one file: {said}"
+    );
+}
+
+#[test]
+fn a_mode_that_cannot_be_seen_does_not_produce_a_warning() {
+    let warnings = warnings_for_mode(None);
+    assert!(
+        !warnings.iter().any(|w| w.contains("readable by group")),
+        "{warnings:?}"
     );
 }
