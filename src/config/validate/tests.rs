@@ -177,6 +177,51 @@ fn chat_request_budget_refuses_non_positive_or_non_finite_amounts() {
 }
 
 #[test]
+fn identify_floor_defaults_to_the_configured_count() {
+    let config = validate_config(&valid(json!({}))).expect("a minimal file resolves");
+
+    assert_eq!(config.chat.identify_floor, defaults::IDENTIFY_FLOOR);
+}
+
+#[test]
+fn identify_floor_accepts_a_written_count_and_zero() {
+    let at = |floor| {
+        validate_config(&valid(json!({
+            "chat": {
+                "token": "a.token.value",
+                "channelId": "111222333444555666",
+                "allowedUserIds": ["777888999000111222"],
+                "identifyFloor": floor,
+            },
+        })))
+        .expect("the floor resolves")
+        .chat
+        .identify_floor
+    };
+    assert_eq!(at(json!(1)), 1);
+    assert_eq!(at(json!(0)), 0, "zero turns the refusal off");
+    assert_eq!(at(json!(40)), 40);
+}
+
+#[test]
+fn identify_floor_refuses_negative_fractional_and_unreadable_counts() {
+    for bad in [json!(-1), json!(1.5), json!("5"), json!(null), json!(true)] {
+        let problems = problems_of(&valid(json!({
+            "chat": {
+                "token": "a.token.value",
+                "channelId": "111222333444555666",
+                "allowedUserIds": ["777888999000111222"],
+                "identifyFloor": bad,
+            },
+        })));
+        assert!(
+            problems.iter().any(|p| p.starts_with("chat.identifyFloor")),
+            "{bad} was not refused: {problems:?}"
+        );
+    }
+}
+
+#[test]
 fn chat_request_budget_refuses_unknown_keys_and_non_objects() {
     assert!(problems_contain(
         &valid(json!({ "chat": { "requestBudget": { "cepacity": 1 } } })),

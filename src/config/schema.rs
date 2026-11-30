@@ -130,6 +130,10 @@ pub struct ChatConfig {
     pub start_on_mention: bool,
     /// How the daemon paces the chat sends it starts.
     pub request_budget: RequestBudgetConfig,
+    /// How many session starts must remain for the daemon to start. Zero
+    /// turns the refusal off. The default of 5 is a configured choice, not a
+    /// claim about a limit the chat service publishes.
+    pub identify_floor: u64,
 }
 
 /// A cheaper model the session's model may ask about one artefact.
@@ -969,6 +973,11 @@ pub mod defaults {
     /// than a claim about any limit the chat service publishes. The guard
     /// engages at four fifths of this count.
     pub const INVALID_REQUEST_THRESHOLD: usize = 200;
+
+    /// Configured session starts that must remain for the daemon to start.
+    /// Zero disables the refusal. Five is a configured choice, not a claim
+    /// about a limit the chat service publishes.
+    pub const IDENTIFY_FLOOR: u64 = 5;
 
     /// The sandbox backend sessions run under.
     pub const BACKEND: SandboxBackend = SandboxBackend::Bailey;

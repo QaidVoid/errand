@@ -315,7 +315,7 @@ fn service_documents_the_failed_probe_refusal() {
     );
 
     let after_table = text
-        .split_once("| 4 | Another daemon already holds this state directory. | No |")
+        .split_once("| 5 | The chat gateway has too few session starts left to start. | No |")
         .map(|(_, rest)| rest)
         .expect("the last exit row is present");
     let probe_sentence = after_table

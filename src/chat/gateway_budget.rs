@@ -31,6 +31,19 @@ pub struct Budget {
     pub max_concurrency: u64,
 }
 
+/// Why the budget will not let the daemon start.
+///
+/// Carries what the service said, so the caller can tell the operator how
+/// many identifies are left and when the window resets. The floor is not
+/// repeated here: the operator already wrote it in the configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refusal {
+    /// Session starts left in the current window.
+    pub remaining: u64,
+    /// Milliseconds until that window resets.
+    pub reset_after: u64,
+}
+
 impl From<&BotGateway> for Budget {
     fn from(gateway: &BotGateway) -> Self {
         let limit = &gateway.session_start_limit;
@@ -62,14 +75,15 @@ impl GatewayFetch for HttpGatewayFetch {
     }
 }
 
-/// Reads the budget once and logs it, or warns when the read failed.
+/// Reads the budget once, logs it, and compares it with the configured floor.
 ///
-/// Returns the budget when the service answered, so a caller can decide what
-/// to do with it. A failed read returns nothing and carries on: an unknown
-/// budget is not an empty one. `total` and `max_concurrency` are part of the
-/// answer but only `remaining` and `reset_after` are logged, since those are
-/// the two a restart decision reads.
-pub async fn check(fetch: &impl GatewayFetch, log: &Logger) -> Option<Budget> {
+/// Returns a refusal only when the service answered and its remaining count
+/// is below a nonzero floor. A floor of zero turns the refusal off, but the
+/// budget is still read and logged. A failed read warns and carries on: an
+/// unknown budget is not an empty one. `total` and `max_concurrency` are part
+/// of the answer but only `remaining` and `reset_after` are logged, since
+/// those are the two a restart decision reads.
+pub async fn check(fetch: &impl GatewayFetch, floor: u64, log: &Logger) -> Option<Refusal> {
     match fetch.fetch().await {
         Ok(gateway) => {
             let budget = Budget::from(&gateway);
@@ -80,7 +94,10 @@ pub async fn check(fetch: &impl GatewayFetch, log: &Logger) -> Option<Budget> {
                     ("resetAfterMs", LogValue::from(budget.reset_after)),
                 ]),
             );
-            Some(budget)
+            (floor > 0 && budget.remaining < floor).then_some(Refusal {
+                remaining: budget.remaining,
+                reset_after: budget.reset_after,
+            })
         }
         Err(error) => {
             log.warn(

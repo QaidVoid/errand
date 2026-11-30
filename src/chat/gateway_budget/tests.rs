@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use serde_json::json;
 use serenity::model::gateway::BotGateway;
 
-use super::{Budget, GatewayFetch, check};
+use super::{Budget, GatewayFetch, Refusal, check};
 use crate::log::{LogFields, LogLevel, Logger};
 
 type Lines = Arc<Mutex<Vec<(LogLevel, String)>>>;
@@ -76,17 +76,9 @@ async fn the_budget_is_read_and_logged_once() {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let log = recording_log(&lines);
 
-    let budget = check(&fetch, &log).await;
+    let refusal = check(&fetch, 5, &log).await;
 
-    assert_eq!(
-        budget,
-        Some(Budget {
-            remaining: 7,
-            reset_after: 45_000,
-            total: 100,
-            max_concurrency: 1,
-        })
-    );
+    assert_eq!(refusal, None, "a healthy budget is not a refusal");
     let taken = lines.lock().expect("the lines lock");
     assert_eq!(
         taken
@@ -117,9 +109,9 @@ async fn a_failed_reading_warns_and_carries_on() {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let log = recording_log(&lines);
 
-    let budget = check(&fetch, &log).await;
+    let refusal = check(&fetch, 5, &log).await;
 
-    assert_eq!(budget, None, "an unknown budget is not an empty one");
+    assert_eq!(refusal, None, "an unknown budget is not an empty one");
     let taken = lines.lock().expect("the lines lock");
     assert_eq!(
         taken.iter().map(|(level, _)| *level).collect::<Vec<_>>(),
@@ -131,6 +123,69 @@ async fn a_failed_reading_warns_and_carries_on() {
         taken[0].1.contains("the service did not answer"),
         "{}",
         taken[0].1
+    );
+}
+
+/// A remaining count below the floor carries the service's own numbers back,
+/// so the caller can name them in its refusal.
+#[tokio::test]
+async fn a_budget_below_the_floor_refuses_with_the_remaining_and_reset() {
+    let fetch = FixedGateway::ok(2, 45_000, 100, 1);
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let log = recording_log(&lines);
+
+    let outcome = check(&fetch, 5, &log).await;
+
+    assert_eq!(
+        outcome,
+        Some(Refusal {
+            remaining: 2,
+            reset_after: 45_000,
+        })
+    );
+    let taken = lines.lock().expect("the lines lock");
+    assert_eq!(
+        taken
+            .iter()
+            .filter(|(level, _)| *level == LogLevel::Info)
+            .count(),
+        1,
+        "the budget is still logged once"
+    );
+}
+
+/// A remaining count equal to the floor is enough, since only going under it
+/// is a refusal.
+#[tokio::test]
+async fn a_budget_at_the_floor_is_allowed() {
+    let fetch = FixedGateway::ok(5, 12_000, 100, 1);
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let log = recording_log(&lines);
+
+    let outcome = check(&fetch, 5, &log).await;
+
+    assert_eq!(outcome, None, "at the floor the daemon still starts");
+}
+
+/// A zero floor reads and logs the budget but never refuses, even when the
+/// service reports nothing left.
+#[tokio::test]
+async fn a_zero_floor_disables_the_refusal() {
+    let fetch = FixedGateway::ok(0, 9_000, 100, 1);
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let log = recording_log(&lines);
+
+    let outcome = check(&fetch, 0, &log).await;
+
+    assert_eq!(outcome, None, "a zero floor carries on");
+    let taken = lines.lock().expect("the lines lock");
+    assert_eq!(
+        taken
+            .iter()
+            .filter(|(level, _)| *level == LogLevel::Info)
+            .count(),
+        1,
+        "the budget is logged even when the floor is off"
     );
 }
 

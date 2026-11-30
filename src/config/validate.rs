@@ -49,7 +49,7 @@ const KNOWN_ROOT: [&str; 15] = [
 const KNOWN_STORAGE: [&str; 2] = ["primaryDraining", "roots"];
 const KNOWN_STORAGE_ROOT: [&str; 3] = ["projectRoot", "stateDir", "draining"];
 const KNOWN_RETENTION: [&str; 3] = ["enabled", "olderThan", "every"];
-const KNOWN_CHAT: [&str; 7] = [
+const KNOWN_CHAT: [&str; 8] = [
     "token",
     "channelId",
     "allowedUserIds",
@@ -57,6 +57,7 @@ const KNOWN_CHAT: [&str; 7] = [
     "operatorUserIds",
     "startOnMention",
     "requestBudget",
+    "identifyFloor",
 ];
 const KNOWN_REQUEST_BUDGET: [&str; 4] = ["rate", "burst", "startRate", "invalidRequestThreshold"];
 const KNOWN_AGENT: [&str; 17] = [
@@ -628,7 +629,45 @@ fn validate_chat(raw: &Map<String, Value>, problems: &mut Problems) -> ChatConfi
             problems,
         ),
         request_budget: validate_request_budget(&source, problems),
+        identify_floor: count_or_zero(
+            &source,
+            "identifyFloor",
+            schema::defaults::IDENTIFY_FLOOR,
+            "chat",
+            problems,
+        ),
     }
+}
+
+/// A count that may be zero to turn a guard off, and otherwise must be a
+/// whole number that fits the count.
+fn count_or_zero(
+    source: &Map<String, Value>,
+    key: &str,
+    fallback: u64,
+    place: &str,
+    problems: &mut Problems,
+) -> u64 {
+    let Some(value) = source.get(key) else {
+        return fallback;
+    };
+    let Some(amount) = value.as_f64() else {
+        problems.add(format!(
+            "{place}.{key} must be a whole number of at least zero"
+        ));
+        return fallback;
+    };
+    if amount == 0.0 {
+        return 0;
+    }
+    if let Some(counted) = whole(amount) {
+        return counted;
+    }
+    problems.add(format!(
+        "{place}.{key} must be a whole number between 0 and {}",
+        u64::MAX
+    ));
+    fallback
 }
 
 /// Reads the daemon's chat pacing limits from the `requestBudget` object.

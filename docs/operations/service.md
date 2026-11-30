@@ -85,10 +85,20 @@ so they answer even in a thread whose session has ended without waking it.
 | 2 | The configuration, the sandbox backend, or the token was refused. | No |
 | 3 | The backend cannot enforce a guarantee the configuration demands. | No |
 | 4 | Another daemon already holds this state directory. | No |
+| 5 | The chat gateway has too few session starts left to start. | No |
 
 A sandbox backend that fails its startup isolation probe is refused with exit 2, and the refusal names the binary and the failing flag, such as bailey and `--isolate`.
 
-Both definitions restart on 1 and not on 2, 3, or 4, since restarting would
+Before opening the gateway connection the daemon asks the chat service how
+many session starts remain and when the window resets. If the count is below
+`chat.identifyFloor`, it refuses with exit 5 and names both the remaining count
+and the reset time. A floor of zero turns the refusal off, while the budget is
+still read and logged. A service that cannot report its budget produces a
+warning, not a refusal. Restarting before the window resets would only repeat
+the refusal, so the systemd unit suppresses restarts for exit 5 as well. The
+OpenRC unit cannot key on exit status and respawns regardless.
+
+Both definitions restart on 1 and not on 2, 3, 4, or 5, since restarting would
 only repeat the same refusal. Code 4 prevents two daemons on one bot token from
 both answering every message. A lock left by a process that is gone is taken
 over.

@@ -41,6 +41,7 @@ Chat connection and who may drive the bot.
 | `blockedUserIds` | `string[]` | none | Accounts refused before anything else is considered. |
 | `operatorUserIds` | `string[]` | none | Accounts that may control any session, not only their own. |
 | `startOnMention` | `boolean` | `false` | Require a message to mention the bot before it starts a session. |
+| `identifyFloor` | `number` | `5` | How many session starts must remain for the daemon to start. Zero turns the refusal off. The default of 5 is a configured choice, not a claim about a limit the chat service publishes. |
 
 ## chat.requestBudget
 
