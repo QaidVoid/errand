@@ -41,6 +41,7 @@ use crate::config::size::parse_size;
 use crate::log::{LogValue, Logger, fields};
 use crate::log::{chained, now_ms};
 use crate::memory::store::MemoryStore;
+use crate::net::public_address::{NoAddress, Resolve, public_addresses};
 use crate::provider::ask::{Endpoint, HttpSender};
 use crate::provider::discover::Catalog;
 use crate::provider::images::{Drawn, Endpoint as ImageEndpoint, image_mime};
@@ -3598,20 +3599,99 @@ const FETCH_TIMEOUT_MS: u64 = 30_000;
 /// them is the difference between a blip and a lost attachment.
 const FETCH_ATTEMPTS: u32 = 3;
 
+/// The addresses a fetch will connect to, fixed when the host is judged.
+///
+/// Reqwest resolves the name again when it opens the connection. Holding the
+/// judged addresses here means that later lookup cannot answer with a
+/// different, host-internal address: every resolve this client makes returns
+/// what was judged. The host is kept so a resolve for another name is
+/// refused rather than quietly reusing an address meant for this one.
+struct PinnedAddresses {
+    host: String,
+    addresses: Vec<std::net::SocketAddr>,
+}
+
+impl reqwest::dns::Resolve for PinnedAddresses {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let asked = name.as_str().trim_end_matches('.').to_ascii_lowercase();
+        let addresses = if asked == self.host {
+            self.addresses.clone()
+        } else {
+            Vec::new()
+        };
+        Box::pin(async move {
+            if addresses.is_empty() {
+                return Err(std::io::Error::other(format!("{asked} was not judged")).into());
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Judges a host and holds the addresses that passed, for the client to use.
+async fn pinned_addresses(
+    host: &str,
+    resolve: Option<&Resolve>,
+) -> Result<PinnedAddresses, String> {
+    let public = public_addresses(host, false, resolve)
+        .await
+        .map_err(|refused| match refused {
+            NoAddress::Internal => {
+                "the attachment host resolves only to host-internal addresses".to_owned()
+            }
+            NoAddress::Unresolved(why) => why,
+        })?;
+    let addresses = public
+        .iter()
+        .map(|address| {
+            address
+                .parse::<std::net::IpAddr>()
+                .map(|ip| std::net::SocketAddr::new(ip, 0))
+                .map_err(|_| format!("{address} is not an address"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(PinnedAddresses {
+        host: host.to_owned(),
+        addresses,
+    })
+}
+
 /// Sends one attachment GET with no automatic redirects.
 ///
+/// The host is judged once and the judged address is pinned for the client,
+/// so the connection cannot reach a private address through a second lookup.
 /// A transport failure is retried; an HTTP status is not, because a `403` on a
 /// signed URL is an answer, not a blip, and trying again only waits to be told
 /// no twice. When every attempt fails, the last error is reported with its
 /// whole cause chain: reqwest's own `Display` says only "error sending request
 /// for url", which names the symptom and hides the reason.
-fn default_http_fetch() -> FetchHttp {
-    Arc::new(|url: String| {
+fn http_fetch(resolve: Option<Resolve>) -> FetchHttp {
+    http_fetch_with(resolve, None)
+}
+
+/// A seam that wraps the resolver the attachment client is given, so a test
+/// can see the address a judgement fixed before the connection is made.
+type PinObserver =
+    dyn Fn(Arc<dyn reqwest::dns::Resolve>) -> Arc<dyn reqwest::dns::Resolve> + Send + Sync;
+
+fn http_fetch_with(resolve: Option<Resolve>, observe: Option<Arc<PinObserver>>) -> FetchHttp {
+    Arc::new(move |url: String| {
+        let resolve = resolve.clone();
+        let observe = observe.clone();
         Box::pin(async move {
+            let host = host_of(&url)
+                .ok_or_else(|| "the attachment URL has no host to check".to_owned())?;
+            let pinned = pinned_addresses(&host, resolve.as_ref()).await?;
+            let pinned = match observe {
+                Some(observe) => observe(Arc::new(pinned)),
+                None => Arc::new(pinned) as Arc<dyn reqwest::dns::Resolve>,
+            };
             let client = reqwest::Client::builder()
                 .user_agent(concat!("errand/", env!("CARGO_PKG_VERSION")))
                 .timeout(std::time::Duration::from_millis(FETCH_TIMEOUT_MS))
                 .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .dns_resolver(pinned)
                 .build()
                 .map_err(|error| chained(&error))?;
 
@@ -3654,6 +3734,10 @@ fn default_http_fetch() -> FetchHttp {
             Err(format!("{last} (after {FETCH_ATTEMPTS} attempts)"))
         })
     })
+}
+
+fn default_http_fetch() -> FetchHttp {
+    http_fetch(None)
 }
 
 mod answering;
