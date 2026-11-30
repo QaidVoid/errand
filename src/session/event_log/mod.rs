@@ -11,6 +11,15 @@
 //! says where the stream starts and ends. A reader starts from a sequence,
 //! not a byte offset, so an arbitrary point can be replayed without walking
 //! the whole history.
+//!
+//! One session keeps at most [`DEFAULT_SESSION_CAP_BYTES`] of segments. When
+//! that cap is exceeded the oldest whole segments are dropped, and a gap
+//! covering their sequences is written to `gaps.jsonl` before they go. Caps
+//! can also leave a hole without an eviction: a fresh log opened on a meta
+//! whose first sequence is ahead of its segment may already have lost the
+//! early events, usually because a previous process stopped between writing
+//! an event and writing the meta. A reader sees both kinds as a gap, so a
+//! replay can say where it starts instead of pretending the stream was whole.
 
 #[cfg(test)]
 use std::collections::HashMap;
@@ -26,8 +35,18 @@ use crate::session::event::SessionEvent;
 /// The largest segment, in bytes, before a new one is started.
 pub const SEGMENT_BYTES: u64 = 1024 * 1024;
 
+/// The default most of one session's segments that is kept.
+pub const DEFAULT_SESSION_CAP_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The cap used by the ordinary tests, small enough to rotate quickly.
+#[cfg(test)]
+pub(crate) const TEST_CAP_BYTES: u64 = 2 * SEGMENT_BYTES;
+
 /// The filename holding the stream's bounds.
 pub const META_FILENAME: &str = "meta.json";
+
+/// The filename holding gaps in the stream.
+pub const GAPS_FILENAME: &str = "gaps.jsonl";
 
 /// The prefix of a segment name. The starting sequence follows it.
 pub const SEGMENT_PREFIX: &str = "events-";
@@ -45,6 +64,24 @@ pub struct EventRecord {
     pub at: i64,
     /// The event itself, exactly as the session reported it.
     pub event: SessionEvent,
+}
+
+/// A range of sequences the log can no longer provide.
+///
+/// `from_seq` is included and `to_seq` is included. `summary` says why the
+/// range is gone, so a reader can tell a cap from a restart. A gap is written
+/// before the segments it covers are removed, and it never stands in for a
+/// withdrawn line: withdrawal changes a line in place in the transcript,
+/// leaving its sequence in the log exactly where it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Gap {
+    /// The first sequence that is gone.
+    pub from_seq: u64,
+    /// The last sequence that is gone.
+    pub to_seq: u64,
+    /// Why the range could not be kept.
+    pub summary: String,
 }
 
 /// The bounds written to the meta file.
@@ -112,6 +149,8 @@ pub trait Files: Send + Sync {
     fn append(&self, name: &str, bytes: &[u8]) -> io::Result<()>;
     /// Reads the whole of a file.
     fn read(&self, name: &str) -> io::Result<Vec<u8>>;
+    /// Removes a file.
+    fn remove(&self, name: &str) -> io::Result<()>;
     /// Renames one file to another.
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
     /// Lists the names of the files directly under the root.
@@ -152,6 +191,10 @@ impl Files for RealFiles {
         std::fs::read(self.path(name))
     }
 
+    fn remove(&self, name: &str) -> io::Result<()> {
+        std::fs::remove_file(self.path(name))
+    }
+
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         std::fs::rename(self.path(from), self.path(to))
     }
@@ -171,6 +214,16 @@ impl Files for RealFiles {
 /// caller: a session matters more than its history. A failure is warned about
 /// and the sequence is not advanced, so the event can be retried without a
 /// hole in the log.
+///
+/// Once the segments pass `cap_bytes`, whole oldest segments are removed,
+/// from the lowest sequence upwards, until the log is back under the cap.
+/// The gap goes into `gaps.jsonl` before a segment is removed, so a reader
+/// never sees a hole without a record of it. Removing a segment never
+/// removes a gap. The cap counts framed event lines only, not segments that
+/// were left torn by a crash, and it is checked on append, so the log can be
+/// slightly over the cap until the next event arrives.
+///
+/// The cap is per session, set by the byte limit given to one `EventLog`.
 pub struct EventLog {
     files: Box<dyn Files>,
     log: Option<Logger>,
@@ -178,6 +231,7 @@ pub struct EventLog {
     meta: Meta,
     segment: String,
     segment_bytes: u64,
+    cap_bytes: u64,
 }
 
 impl EventLog {
@@ -188,6 +242,23 @@ impl EventLog {
 
     /// The same log, reading the time from `now`.
     pub fn with_clock(files: Box<dyn Files>, log: Option<Logger>, now: fn() -> i64) -> Self {
+        Self::with_cap_and_clock(files, log, now, DEFAULT_SESSION_CAP_BYTES)
+    }
+
+    /// The same log, keeping at most `cap_bytes` of segments.
+    ///
+    /// A cap of zero means no cap, which lets a caller keep a whole session.
+    pub fn with_cap(files: Box<dyn Files>, log: Option<Logger>, cap_bytes: u64) -> Self {
+        Self::with_cap_and_clock(files, log, now_ms, cap_bytes)
+    }
+
+    /// The same log, with its own cap and clock.
+    pub fn with_cap_and_clock(
+        files: Box<dyn Files>,
+        log: Option<Logger>,
+        now: fn() -> i64,
+        cap_bytes: u64,
+    ) -> Self {
         let meta = read_meta(files.as_ref());
         let names = segment_names(files.as_ref());
         let segment = names
@@ -195,14 +266,17 @@ impl EventLog {
             .cloned()
             .unwrap_or_else(|| segment_name(meta.first_seq.max(1)));
         let segment_bytes = files.read(&segment).map_or(0, |bytes| bytes.len() as u64);
-        Self {
+        let mut log = Self {
             files,
             log,
             now,
             meta,
             segment,
             segment_bytes,
-        }
+            cap_bytes,
+        };
+        log.record_restart_gap();
+        log
     }
 
     /// The first sequence still held.
@@ -218,6 +292,11 @@ impl EventLog {
     /// How many bytes the segments hold.
     pub fn bytes(&self) -> u64 {
         self.meta.bytes
+    }
+
+    /// The most this log keeps before dropping oldest segments.
+    pub fn cap_bytes(&self) -> u64 {
+        self.cap_bytes
     }
 
     /// Records one event and returns its sequence.
@@ -246,8 +325,10 @@ impl EventLog {
                 }
                 self.meta.bytes += line.len() as u64;
                 self.save_meta();
+                self.enforce_cap();
             }
             Err(error) => {
+                self.record_gap(seq, seq, "the event could not be written to the log");
                 if let Some(log) = &self.log {
                     log.warn(
                         "an event could not be written to the log",
@@ -263,7 +344,8 @@ impl EventLog {
     ///
     /// A sequence before the stream's start begins at its first held record,
     /// and one past its end returns nothing. Torn lines and lines whose
-    /// checksum fails are skipped rather than ending the read.
+    /// checksum fails are skipped rather than ending the read. Gaps are not
+    /// events and are not returned here; read them with [`Self::gaps_from`].
     #[expect(
         clippy::wrong_self_convention,
         reason = "a reader names the sequence it starts from, not an object it converts"
@@ -287,6 +369,134 @@ impl EventLog {
         records
     }
 
+    /// Returns the gaps at or after `seq`, in sequence order.
+    ///
+    /// A gap before `seq` is omitted only when it ends before `seq`. A gap
+    /// that covers `seq` is kept, so a reader starting inside one can say why
+    /// the events just before it are missing.
+    pub fn gaps_from(&self, seq: u64) -> Vec<Gap> {
+        let Ok(bytes) = self.files.read(GAPS_FILENAME) else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|gap: &Gap| gap.to_seq >= seq)
+            .collect()
+    }
+
+    /// Note a hole left by a restart, when the meta says events were held but
+    /// the segment named by its first sequence is gone. The hole is written
+    /// down before the log is used again so replay can report it.
+    fn record_restart_gap(&mut self) {
+        if self.meta.first_seq == 0 || self.meta.first_seq >= self.meta.last_seq {
+            return;
+        }
+        if self.files.read(&segment_name(self.meta.first_seq)).is_ok() {
+            return;
+        }
+        let from = self.meta.first_seq;
+        let to = self.meta.last_seq;
+        self.meta.first_seq = to.saturating_add(1);
+        self.save_meta();
+        self.record_gap(from, to, "the earlier events were lost before a restart");
+    }
+
+    /// Drop oldest whole segments until the log fits under the cap.
+    fn enforce_cap(&mut self) {
+        if self.cap_bytes == 0 {
+            return;
+        }
+        while self.meta.bytes > self.cap_bytes && segment_names(self.files.as_ref()).len() > 1 {
+            let Some(name) = segment_names(self.files.as_ref()).into_iter().next() else {
+                break;
+            };
+            if name == self.segment {
+                break;
+            }
+            let Some(start) = segment_start(&name) else {
+                break;
+            };
+            let Ok(bytes) = self.files.read(&name) else {
+                break;
+            };
+            let Some(end) = Self::last_record_in(&bytes) else {
+                break;
+            };
+            self.record_gap(start, end, "the session log exceeded its byte cap");
+            if let Err(error) = self.files.remove(&name) {
+                self.warn("a capped segment could not be removed", &error);
+                break;
+            }
+            self.meta.bytes = self.meta.bytes.saturating_sub(bytes.len() as u64);
+            self.meta.first_seq = self.segment_start_after(start);
+            self.save_meta();
+        }
+    }
+
+    /// The last sequence in one segment, ignoring torn or invalid lines.
+    fn last_record_in(bytes: &[u8]) -> Option<u64> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter_map(Frame::parse)
+            .map(|record| record.seq)
+            .max()
+    }
+
+    /// The first sequence held after dropping the segment starting at `start`.
+    fn segment_start_after(&self, start: u64) -> u64 {
+        let remaining = segment_names(self.files.as_ref());
+        let Some(next) = remaining
+            .iter()
+            .filter_map(|name| segment_start(name))
+            .min()
+        else {
+            return self.meta.last_seq.saturating_add(1);
+        };
+        if next <= start {
+            return self.meta.first_seq;
+        }
+        remaining
+            .into_iter()
+            .filter_map(|name| self.files.read(&name).ok())
+            .filter_map(|bytes| Self::first_record_in(&bytes))
+            .min()
+            .unwrap_or(next)
+    }
+
+    /// The first valid sequence in one segment.
+    fn first_record_in(bytes: &[u8]) -> Option<u64> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter_map(Frame::parse)
+            .map(|record| record.seq)
+            .min()
+    }
+
+    /// Append one gap, warning once when it cannot be written.
+    fn record_gap(&self, from_seq: u64, to_seq: u64, summary: &str) {
+        let gap = Gap {
+            from_seq,
+            to_seq,
+            summary: summary.to_owned(),
+        };
+        let Ok(line) = serde_json::to_string(&gap) else {
+            return;
+        };
+        if let Err(error) = self
+            .files
+            .append(GAPS_FILENAME, format!("{line}\n").as_bytes())
+        {
+            self.warn("a gap could not be written to the log", &error);
+        }
+    }
+
+    fn warn(&self, what: &str, error: &io::Error) {
+        if let Some(log) = &self.log {
+            log.warn(what, &fields([("detail", error.to_string().into())]));
+        }
+    }
+
     fn save_meta(&self) {
         let body = serde_json::to_vec(&self.meta).expect("the log meta serializes");
         let temporary = format!("{META_FILENAME}.tmp");
@@ -294,12 +504,8 @@ impl EventLog {
             .files
             .write(&temporary, &body)
             .and_then(|()| self.files.rename(&temporary, META_FILENAME))
-            && let Some(log) = &self.log
         {
-            log.warn(
-                "the event log meta could not be written",
-                &fields([("detail", error.to_string().into())]),
-            );
+            self.warn("the event log meta could not be written", &error);
         }
     }
 }
@@ -395,6 +601,14 @@ impl Files for MemoryFiles {
             .expect("the memory filesystem lock")
             .get(name)
             .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name))
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        let mut inner = self.inner.lock().expect("the memory filesystem lock");
+        inner
+            .remove(name)
+            .map(|_| ())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name))
     }
 

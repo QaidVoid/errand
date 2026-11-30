@@ -1,4 +1,6 @@
 use std::future::Future;
+use std::io::{self, ErrorKind};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -7,10 +9,11 @@ use crate::session::event::{
     EndReason, NoticeLevel, REFUSAL, ReactionOutcome, SessionEvent, SessionUsage,
 };
 use crate::session::event_log::{
-    EventLog, EventRecord, Files, META_FILENAME, MemoryFiles, SEGMENT_BYTES, SEGMENT_PREFIX,
-    SEGMENT_SUFFIX, segment_name,
+    DEFAULT_SESSION_CAP_BYTES, EventLog, EventRecord, Files, GAPS_FILENAME, META_FILENAME,
+    MemoryFiles, SEGMENT_BYTES, SEGMENT_PREFIX, SEGMENT_SUFFIX, TEST_CAP_BYTES, segment_name,
 };
-use crate::session::transcript::{MAX_REPLAYED, Transcript};
+use crate::session::record::record_dir;
+use crate::session::transcript::{MAX_REPLAYED, TRANSCRIPT_FILENAME, Transcript};
 use crate::session::views::{Recorder, SessionView, ViewError, ViewFanOut};
 
 fn silent() -> Logger {
@@ -372,6 +375,42 @@ fn reopening_the_log_continues_the_sequence() {
     assert_eq!(reopened.from_seq(first + 1).len(), 1);
 }
 
+/// A filesystem that refuses a named write, for the gap-before-eviction test.
+#[derive(Clone)]
+struct RefusingAppend {
+    inner: MemoryFiles,
+    refused: &'static str,
+}
+
+impl Files for RefusingAppend {
+    fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.inner.write(name, bytes)
+    }
+
+    fn append(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        if name == self.refused {
+            return Err(io::Error::new(ErrorKind::PermissionDenied, name));
+        }
+        self.inner.append(name, bytes)
+    }
+
+    fn read(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.inner.read(name)
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+}
+
 fn segment_names(files: &MemoryFiles) -> Vec<String> {
     let mut names = files
         .list()
@@ -405,4 +444,246 @@ fn transcript_bytes_are_untouched_by_the_log() {
     let bytes = std::fs::read(&path).expect("the transcript");
     assert!(String::from_utf8_lossy(&bytes).contains("kept verbatim"));
     assert!(!String::from_utf8_lossy(&bytes).contains("seq"));
+}
+
+/// A capped log drops whole oldest segments and writes a gap covering their
+/// sequence range before they go. The newest segment is never evicted, so the
+/// sequence handed out next has somewhere to land.
+#[test]
+fn a_capped_log_evicts_old_segments_and_writes_a_gap() {
+    let files = MemoryFiles::new();
+    let mut log = EventLog::with_cap(Box::new(files.clone()), None, 1);
+    for index in 0..12 {
+        log.append(SessionEvent::Post {
+            text: format!("line {index}") + &"x".repeat(100_000),
+            card: None,
+        });
+    }
+    let evicted = log.first_seq();
+    assert!(evicted > 1, "old segments were evicted");
+    assert_eq!(log.last_seq(), 12, "the sequence keeps rising");
+    assert!(!segment_names(&files).contains(&segment_name(1)));
+
+    let gaps = log.gaps_from(1);
+    assert_eq!(gaps.first().expect("a gap").from_seq, 1);
+    assert_eq!(
+        gaps.first().expect("a gap").summary,
+        "the session log exceeded its byte cap"
+    );
+    assert_eq!(gaps.first().expect("a gap").to_seq, evicted - 1);
+    assert_eq!(log.first_seq(), evicted);
+    let on_disk: u64 = segment_names(&files)
+        .iter()
+        .map(|name| files.get(name).expect("a segment").len() as u64)
+        .sum();
+    assert_eq!(log.bytes(), on_disk);
+    assert_eq!(
+        log.from_seq(1).len(),
+        usize::try_from(13 - evicted).expect("a small count")
+    );
+}
+
+/// A gap lives in its own file, which is never removed with the segments it
+/// describes.
+#[test]
+fn a_gap_is_not_evicted_with_the_events_it_covers() {
+    let files = MemoryFiles::new();
+    let mut log = EventLog::with_cap(Box::new(files.clone()), None, TEST_CAP_BYTES);
+    for index in 0..12 {
+        log.append(SessionEvent::Thinking {
+            text: format!("thought {index}") + &"x".repeat(100_000),
+        });
+    }
+    for index in 0..12 {
+        log.append(SessionEvent::Thinking {
+            text: format!("later {index}") + &"y".repeat(100_000),
+        });
+    }
+    let gaps = log.gaps_from(1);
+    let first = gaps.first().expect("a cap gap");
+    assert_eq!(first.from_seq, 1);
+    assert_eq!(first.summary, "the session log exceeded its byte cap");
+    let written = files.get(GAPS_FILENAME).expect("the gaps file");
+    assert!(
+        String::from_utf8_lossy(&written)
+            .contains(&serde_json::to_string(first).expect("a gap serializes"))
+    );
+    assert!(!segment_names(&files).contains(&segment_name(1)));
+    assert!(log.first_seq() > 1);
+}
+
+#[test]
+fn gaps_from_starts_at_a_sequence_and_keeps_a_gap_that_covers_it() {
+    let files = MemoryFiles::new();
+    let mut log = EventLog::with_cap(Box::new(files.clone()), None, TEST_CAP_BYTES);
+    for index in 0..24 {
+        log.append(SessionEvent::Thinking {
+            text: format!("thought {index}") + &"x".repeat(100_000),
+        });
+    }
+    let all = log.gaps_from(1);
+    assert!(!all.is_empty(), "a capped log reports its gap");
+    let last = all.last().expect("a last gap");
+    assert!(!log.gaps_from(last.to_seq + 1).contains(last));
+    assert!(log.gaps_from(last.to_seq).contains(last));
+    assert_eq!(DEFAULT_SESSION_CAP_BYTES, 16 * 1024 * 1024);
+}
+
+#[test]
+fn gaps_survive_later_rotations() {
+    let files = MemoryFiles::new();
+    let mut log = EventLog::with_cap(Box::new(files.clone()), None, TEST_CAP_BYTES);
+    for index in 0..24 {
+        log.append(SessionEvent::Thinking {
+            text: format!("thought {index}") + &"x".repeat(100_000),
+        });
+    }
+    let before = log.gaps_from(1);
+    let count = before.len();
+    assert!(count > 0);
+
+    for index in 0..12 {
+        log.append(SessionEvent::Thinking {
+            text: format!("later {index}") + &"y".repeat(100_000),
+        });
+    }
+    let after = log.gaps_from(1);
+    assert!(after.len() > count);
+    for gap in &before {
+        assert!(
+            after.contains(gap),
+            "a gap vanished after rotation: {gap:?}"
+        );
+    }
+    let reopened = EventLog::with_cap(Box::new(files), None, TEST_CAP_BYTES);
+    assert_eq!(reopened.gaps_from(1), after);
+    assert_eq!(reopened.gaps_from(1).first(), before.first());
+}
+
+#[test]
+fn a_restart_gap_reports_events_lost_before_the_meta_was_written() {
+    let files = MemoryFiles::new();
+    {
+        let mut log = EventLog::new(Box::new(files.clone()), None);
+        for index in 0..5 {
+            log.append(SessionEvent::Thinking {
+                text: format!("thought {index}"),
+            });
+        }
+    }
+    files
+        .remove(&segment_name(1))
+        .expect("the first segment is gone");
+    files.set(META_FILENAME, br#"{"firstSeq":1,"lastSeq":5,"bytes":0}"#);
+
+    let mut log = EventLog::new(Box::new(files), None);
+    let gaps = log.gaps_from(1);
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert_eq!(gaps[0].from_seq, 1);
+    assert_eq!(gaps[0].to_seq, 5);
+    assert!(gaps[0].summary.contains("restart"));
+    assert_eq!(log.first_seq(), 6);
+    assert_eq!(log.append(SessionEvent::Busy { busy: true }), 6);
+    assert_eq!(log.gaps_from(1).len(), 1, "the restart gap is not repeated");
+}
+
+/// A withdrawal blanks a line in place in the transcript. It writes no gap,
+/// and it never makes a later line disappear from the log.
+#[test]
+fn a_gap_never_replaces_a_withdrawn_line() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let state = root.path().join("a-session");
+    let directory = record_dir(state.to_str().expect("a path"));
+    std::fs::create_dir_all(&directory).expect("the record directory");
+    let transcript = Path::new(&directory).join(TRANSCRIPT_FILENAME);
+    std::fs::write(
+        &transcript,
+        [
+            serde_json::json!({
+                "at": 1,
+                "entry": {
+                    "call": "prompt",
+                    "author": "amelia",
+                    "text": "please withdraw this",
+                    "id": "m-7",
+                    "withdrawn": false,
+                },
+            })
+            .to_string(),
+            serde_json::json!({
+                "at": 2,
+                "entry": { "call": "post", "text": "still here" },
+            })
+            .to_string(),
+        ]
+        .join("\n"),
+    )
+    .expect("the transcript");
+
+    let files = MemoryFiles::new();
+    let mut log = EventLog::with_cap(Box::new(files.clone()), None, TEST_CAP_BYTES);
+    log.append(SessionEvent::Prompt {
+        author: "amelia".to_owned(),
+        text: "please withdraw this".to_owned(),
+        id: Some("m-7".to_owned()),
+        withdrawn: false,
+        from_interface: false,
+    });
+    for index in 0..24 {
+        log.append(SessionEvent::Thinking {
+            text: format!("thought {index}") + &"z".repeat(100_000),
+        });
+    }
+    log.append(SessionEvent::Post {
+        text: "still here".to_owned(),
+        card: None,
+    });
+    let gaps_before = log.gaps_from(1);
+    assert!(!gaps_before.is_empty());
+
+    let withdrawn =
+        crate::session::record::withdraw_from_record(state.to_str().expect("a path"), "m-7")
+            .expect("the withdrawal is written");
+    assert_eq!(withdrawn.as_deref(), Some("please withdraw this"));
+    let text = std::fs::read_to_string(&transcript).expect("the transcript");
+    assert!(text.contains(r#""withdrawn":true"#));
+    assert!(text.contains("still here"));
+
+    assert_eq!(log.gaps_from(1), gaps_before, "withdrawal writes no gap");
+    assert!(
+        log.from_seq(1).iter().any(|record| matches!(
+            &record.event,
+            SessionEvent::Post { text, .. } if text == "still here"
+        )),
+        "a later line is still in the log"
+    );
+    assert!(!files.get(GAPS_FILENAME).expect("the gaps file").is_empty());
+}
+
+/// The gap is written first. If it cannot be written, the covered segment is
+/// left alone rather than becoming a hole nobody can explain.
+#[test]
+fn a_segment_is_not_evicted_before_its_gap_is_written() {
+    let files = MemoryFiles::new();
+    let mut log = EventLog::with_cap(Box::new(files.clone()), None, TEST_CAP_BYTES);
+    for index in 0..24 {
+        log.append(SessionEvent::Thinking {
+            text: format!("thought {index}") + &"x".repeat(100_000),
+        });
+    }
+    let before = segment_names(&files);
+    assert!(before.len() > 1);
+
+    let files = RefusingAppend {
+        inner: MemoryFiles::new(),
+        refused: GAPS_FILENAME,
+    };
+    let mut log = EventLog::with_cap(Box::new(files.clone()), None, TEST_CAP_BYTES);
+    for index in 0..24 {
+        log.append(SessionEvent::Thinking {
+            text: format!("thought {index}") + &"x".repeat(100_000),
+        });
+    }
+    assert_eq!(segment_names(&files.inner), before);
+    assert!(files.inner.get(GAPS_FILENAME).is_none());
 }
