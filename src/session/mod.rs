@@ -13,6 +13,12 @@ pub mod delegating;
 pub mod disk;
 /// Everything a session reports, as one enum.
 pub mod event;
+/// The sequenced record of a session's events.
+#[expect(
+    dead_code,
+    reason = "the log is built before the node owner that calls it exists"
+)]
+pub mod event_log;
 /// Reading the project from a thread.
 pub mod files;
 /// What the host knows about a GitHub checkout.
