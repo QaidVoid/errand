@@ -31,6 +31,94 @@ use crate::session::manager::StartPacer;
 /// fake clock rather than sleeping through a real rate.
 pub type Now = dyn Fn() -> Instant + Send + Sync;
 
+/// Receives the status of one chat HTTP response after the library has seen
+/// the response and taken its own ratelimit decision.
+///
+/// The observer is injected into the error classifier so a test can supply a
+/// counting double without a connection. The original error is always passed
+/// on unchanged, which leaves the library's backoff intact.
+pub trait ResponseObserver: Send + Sync + 'static {
+    /// Records one unsuccessful response for `route` with HTTP `status`.
+    fn observe(&self, route: &str, status: u16);
+}
+
+/// A shared observer, so every thread's classifier sees the same responses.
+pub type SharedObserver = Arc<dyn ResponseObserver>;
+
+/// The statuses the budget counts for one route.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RouteStatusCounts {
+    /// Responses with HTTP 401, meaning the credential was refused.
+    pub unauthorized: usize,
+    /// Responses with HTTP 403, meaning the request was not allowed.
+    pub forbidden: usize,
+    /// Responses with HTTP 429 that reached the daemon as an error.
+    pub rate_limited: usize,
+    /// Other 4xx responses, excluding 401, 403 and 429.
+    pub other_client_error: usize,
+}
+
+/// Counts the unsuccessful chat responses the daemon observes, keyed by route.
+///
+/// The counter is shared by every outbound call of one daemon. It observes
+/// only responses that surface to the daemon as a serenity HTTP error: a 401
+/// or 403 always does, but serenity handles a 429 inside its own ratelimiter
+/// and retries it before the daemon can see it, so a 429 the library retries
+/// internally is not counted here. Successful responses are not counted
+/// either. This is a record of what reached the daemon, not a total of every
+/// response the service sent.
+#[derive(Clone, Default)]
+pub struct ResponseCounter {
+    by_route: Arc<Mutex<HashMap<String, RouteStatusCounts>>>,
+}
+
+impl ResponseObserver for ResponseCounter {
+    fn observe(&self, route: &str, status: u16) {
+        let mut by_route = self.by_route.lock().expect("the response counter lock");
+        let counts = by_route.entry(route.to_owned()).or_default();
+        match status {
+            401 => counts.unauthorized += 1,
+            403 => counts.forbidden += 1,
+            429 => counts.rate_limited += 1,
+            400..=499 => counts.other_client_error += 1,
+            _ => {}
+        }
+    }
+}
+
+impl ResponseCounter {
+    /// A new, empty counter.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The counts recorded for `route`, or zero counts when none were seen.
+    #[allow(
+        dead_code,
+        reason = "read by tests that assert on observed responses; the daemon reports these later"
+    )]
+    pub fn counts_for(&self, route: &str) -> RouteStatusCounts {
+        self.by_route
+            .lock()
+            .expect("the response counter lock")
+            .get(route)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// A copy of every route's counts, for reporting.
+    #[allow(
+        dead_code,
+        reason = "read by tests that assert on observed responses; the daemon reports these later"
+    )]
+    pub fn snapshot(&self) -> HashMap<String, RouteStatusCounts> {
+        self.by_route
+            .lock()
+            .expect("the response counter lock")
+            .clone()
+    }
+}
+
 /// How the daemon waits out a delay. Injected so a test advances a fake
 /// clock instead of sleeping through a real rate.
 pub type BudgetSleep = dyn Fn(Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;

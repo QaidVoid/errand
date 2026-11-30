@@ -7,6 +7,7 @@ use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use super::{BudgetClass, BudgetSleep, Decision, Governor, Pending, StartGate, StartPacer};
+use crate::chat::threads::ChatBudget;
 use crate::config::schema::RequestBudgetConfig;
 
 struct FakeClock {
@@ -444,5 +445,224 @@ fn a_burst_of_starts_is_claimed_at_the_configured_start_rate() {
             interval * 3,
             interval * 4,
         ]
+    );
+}
+
+/// A fake serenity error for one unsuccessful response, built the way the
+/// library builds its own, so the classifier sees exactly what production
+/// hands it.
+async fn fake_http_error(
+    status: u16,
+    url: &str,
+    message: &str,
+) -> crate::chat::threads::ServiceError {
+    use http::response::Builder;
+    use reqwest012::ResponseBuilderExt;
+    use serenity::http::{ErrorResponse, HttpError};
+
+    let body = format!("{{\"code\": 0, \"message\": \"{message}\", \"errors\": []}}");
+    let builder = Builder::new()
+        .status(status)
+        .url(url.parse().expect("a test url"));
+    let response: reqwest012::Response = builder
+        .body(body.into_bytes())
+        .expect("a test response")
+        .into();
+    let error = ErrorResponse::from_response(response, reqwest012::Method::POST).await;
+    Box::new(serenity::Error::Http(HttpError::UnsuccessfulRequest(error)))
+}
+
+/// Every unsuccessful response is counted by route, and the error the
+/// classifier hands back is still the response the caller must see.
+#[tokio::test]
+async fn a_429_and_a_401_are_counted_and_the_response_is_still_delivered() {
+    use super::ResponseCounter;
+    use crate::chat::threads::classified;
+
+    let counter = ResponseCounter::new();
+
+    let limited = fake_http_error(
+        429,
+        "https://discord.com/channels/11/messages",
+        "rate limit",
+    )
+    .await;
+    let limited_text = limited.to_string();
+    let again = classified(&counter, limited);
+    assert_eq!(
+        again.to_string(),
+        limited_text,
+        "a 429 must reach the caller unchanged"
+    );
+    assert!(
+        again.downcast_ref::<serenity::Error>().is_some(),
+        "a 429 must stay a serenity error so the library still backs off"
+    );
+
+    let refused = fake_http_error(
+        401,
+        "https://discord.com/channels/11/typing",
+        "unauthorized",
+    )
+    .await;
+    let refused_text = refused.to_string();
+    let again = classified(&counter, refused);
+    assert_eq!(
+        again.to_string(),
+        refused_text,
+        "a 401 must reach the caller with its response intact"
+    );
+
+    let posts = counter.counts_for("POST /channels/{}/messages");
+    assert_eq!(posts.rate_limited, 1, "the 429 is counted on its route");
+    assert_eq!(posts.unauthorized, 0, "the 401 belongs to another route");
+    let typing = counter.counts_for("POST /channels/{}/typing");
+    assert_eq!(typing.unauthorized, 1, "the 401 is counted on its route");
+    assert_eq!(typing.rate_limited, 0, "the 429 belongs to another route");
+}
+
+/// Ids in a path do not split one route into many, and statuses outside the
+/// four counted classes do not change a route's counts.
+#[tokio::test]
+async fn counts_are_per_route_kind_and_other_statuses_are_ignored() {
+    use super::ResponseCounter;
+    use crate::chat::threads::classified;
+
+    let counter = ResponseCounter::new();
+    for (status, channel) in [(403, 11), (404, 22), (500, 33), (429, 44)] {
+        let error = fake_http_error(
+            status,
+            &format!("https://discord.com/channels/{channel}/messages"),
+            "a response",
+        )
+        .await;
+        drop(classified(&counter, error));
+    }
+
+    let posts = counter.counts_for("POST /channels/{}/messages");
+    assert_eq!(posts.forbidden, 1, "403 is counted");
+    assert_eq!(
+        posts.other_client_error, 1,
+        "a 4xx that is not 401, 403 or 429 is counted once"
+    );
+    assert_eq!(posts.rate_limited, 1, "every channel id shares one route");
+    assert_eq!(
+        counter.snapshot().len(),
+        1,
+        "the ids did not create separate routes"
+    );
+}
+
+/// A transport that answers its first send with a fake serenity error.
+struct RefusingTransport {
+    first: Arc<Mutex<Option<crate::chat::threads::ServiceError>>>,
+}
+
+impl RefusingTransport {
+    fn new(first: crate::chat::threads::ServiceError) -> Self {
+        Self {
+            first: Arc::new(Mutex::new(Some(first))),
+        }
+    }
+
+    fn next_error(&self) -> Option<crate::chat::threads::ServiceError> {
+        self.first.lock().unwrap().take()
+    }
+}
+
+impl crate::chat::threads::ThreadTransport for RefusingTransport {
+    fn send(
+        &self,
+        _message: crate::chat::threads::Outgoing,
+    ) -> crate::chat::threads::ServiceCall<crate::chat::threads::MessageHandle> {
+        match self.next_error() {
+            Some(error) => Box::pin(async move { Err(error) }),
+            None => Box::pin(async {
+                Ok(crate::chat::threads::MessageHandle {
+                    id: "sent".to_owned(),
+                })
+            }),
+        }
+    }
+
+    fn edit(&self, _message_id: String, _content: String) -> crate::chat::threads::ServiceCall<()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn edit_card(
+        &self,
+        _message_id: String,
+        _card: crate::session::event::Card,
+        _page: usize,
+    ) -> crate::chat::threads::ServiceCall<()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete(&self, _message_id: String) -> crate::chat::threads::ServiceCall<()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn fetch(
+        &self,
+        _message_id: String,
+    ) -> crate::chat::threads::ServiceCall<Option<crate::chat::threads::MessageHandle>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn react(&self, _message_id: String, _glyph: String) -> crate::chat::threads::ServiceCall<()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn remove_reaction(
+        &self,
+        _message_id: String,
+        _glyph: String,
+    ) -> crate::chat::threads::ServiceCall<()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn set_archived(&self, _archived: bool) -> crate::chat::threads::ServiceCall<()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn send_typing(&self) -> crate::chat::threads::ServiceCall<()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A thread whose sends are refused counts what the transport actually
+/// returned, and the refusal still reaches the outbox.
+#[tokio::test]
+async fn a_thread_counts_the_responses_its_transport_returns() {
+    use crate::chat::threads::ChatThread;
+    use crate::log::{LogFields, Logger};
+
+    let budget = ChatBudget::new(&config(40.0, 10_000.0, 5.0));
+    // A 429 stops the outbox until the gateway says the connection is back,
+    // so each response gets its own thread with its own queue.
+    for (status, message) in [(429, "slow down"), (401, "unauthorized")] {
+        let error =
+            fake_http_error(status, "https://discord.com/channels/11/messages", message).await;
+        let transport = Arc::new(RefusingTransport::new(error));
+        let port = ChatThread::new(
+            Arc::clone(&transport),
+            &budget,
+            format!("thread-{status}"),
+            Logger::new(LogFields::new(), Arc::new(|_level, _line| {})),
+            false,
+            false,
+        );
+        port.post("a post");
+        port.flush().await;
+    }
+
+    let posts = budget.responses().counts_for("POST /channels/{}/messages");
+    assert_eq!(
+        posts.rate_limited, 1,
+        "the 429 from the transport is counted"
+    );
+    assert_eq!(
+        posts.unauthorized, 1,
+        "the 401 from the transport is counted"
     );
 }
