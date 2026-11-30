@@ -30,6 +30,7 @@ use serenity::model::channel::ReactionType;
 use serenity::model::id::{ChannelId, MessageId};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
+pub use crate::chat::budget::BudgetSleep;
 use crate::chat::budget::{BudgetClass, Decision, Governor, Now, Pending};
 use crate::chat::chars::reaction;
 use crate::chat::diff::FileDiff;
@@ -146,10 +147,6 @@ pub trait ThreadTransport: Send + Sync + 'static {
     fn send_typing(&self) -> ServiceCall<()>;
 }
 
-/// How the governed transport waits for the next token. Injected so a test
-/// advances a fake clock instead of sleeping through a real rate.
-pub type BudgetSleep = dyn Fn(Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
-
 /// The budget state shared by every outbound call of one daemon.
 ///
 /// Every call submits to the governor before it takes the gate, so the
@@ -170,9 +167,8 @@ pub struct ChatBudget {
 impl ChatBudget {
     /// A budget over the configured rates, using the host clock and timer.
     pub fn new(config: &RequestBudgetConfig) -> Self {
-        let now: Box<Now> = Box::new(std::time::Instant::now);
-        let sleep: Arc<BudgetSleep> = Arc::new(|delay| Box::pin(tokio::time::sleep(delay)));
-        Self::build(config, now, sleep)
+        let governor = Arc::new(Governor::with_system_clock(config));
+        Self::build(governor)
     }
 
     /// A budget over the configured rates with an injected clock and timer.
@@ -185,12 +181,13 @@ impl ChatBudget {
         now: Box<Now>,
         sleep: Arc<BudgetSleep>,
     ) -> Self {
-        Self::build(config, now, sleep)
+        let governor = Arc::new(Governor::with_clock(config, now, sleep));
+        Self::build(governor)
     }
 
-    fn build(config: &RequestBudgetConfig, now: Box<Now>, sleep: Arc<BudgetSleep>) -> Self {
-        let governor = Arc::new(Governor::new(config, now));
+    fn build(governor: Arc<Governor>) -> Self {
         let pressure = governor.pressure();
+        let sleep = governor.sleep();
         Self {
             governor,
             gate: Arc::new(AsyncMutex::new(())),
@@ -221,6 +218,11 @@ impl ChatBudget {
     /// True while a queued send cannot get a token.
     fn under_pressure(&self) -> bool {
         *self.pressure.borrow()
+    }
+
+    /// The governor that orders this budget's sends.
+    pub fn governor(&self) -> Arc<Governor> {
+        Arc::clone(&self.governor)
     }
 
     /// Wraps a transport so each of its calls spends one token.

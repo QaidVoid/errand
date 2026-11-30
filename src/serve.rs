@@ -1669,6 +1669,7 @@ async fn run(
                 }),
             )
         }),
+        chat_budget: Arc::new(chat_budget.clone()),
     }));
     *sessions_holder.lock().await = Some(Arc::clone(&daemon));
 

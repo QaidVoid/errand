@@ -25,8 +25,8 @@ use crate::sandbox::paths;
 use crate::session::event::EndReason;
 use crate::session::event::SessionEvent;
 use crate::session::manager::{
-    CreatedThread, FoundView, MadeThread, ManagerOptions, SandboxPool, SessionManager,
-    ThreadFactory,
+    CreatedThread, FoundView, MadeThread, ManagerOptions, NoStartPacing, SandboxPool,
+    SessionManager, ThreadFactory,
 };
 use crate::session::registry::ThreadRegistry;
 use crate::session::session::{IncomingMessage, RunningBox};
@@ -419,6 +419,7 @@ async fn with_server_using(
         catalog: Catalog::default(),
         delegate_base_url: None,
         now: Some(Arc::new(|| 1_000)),
+        start_pacer: Arc::new(NoStartPacing),
     }));
 
     let server = WebServer::new(
@@ -1058,6 +1059,7 @@ async fn an_interface_asked_to_bind_publicly_refuses_to_start() {
         catalog: Catalog::default(),
         delegate_base_url: None,
         now: None,
+        start_pacer: Arc::new(NoStartPacing),
     }));
 
     let server = WebServer::new(
