@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -434,18 +435,30 @@ pub type Unavailable =
 pub type FetchBox =
     Pin<Box<dyn Future<Output = Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>> + Send>>;
 
-/// Fetches an attachment. Injected so tests need no network.
-pub type FetchAttachment = Arc<dyn Fn(String) -> FetchBox + Send + Sync>;
+/// Fetches an attachment up to a byte cap. Injected so tests need no network.
+pub type FetchAttachment = Arc<dyn Fn(String, u64) -> FetchBox + Send + Sync>;
+
+/// One chunk of a streamed HTTP body.
+pub type FetchChunk = Result<Vec<u8>, String>;
 
 /// What a fetch learns from an HTTP answer, without depending on `reqwest`.
-#[derive(Debug)]
 pub struct FetchReply {
     /// The status the service answered with.
     pub status: u16,
     /// The redirect target, when the answer named one.
     pub location: Option<String>,
-    /// The body of a successful answer.
-    pub body: Vec<u8>,
+    /// The body of a successful answer, as chunks as they arrive.
+    pub body: Pin<Box<dyn Stream<Item = FetchChunk> + Send>>,
+}
+
+impl std::fmt::Debug for FetchReply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FetchReply")
+            .field("status", &self.status)
+            .field("location", &self.location)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Sends one GET and reads the answer. Injected so tests can answer with a
@@ -1783,9 +1796,9 @@ impl Running {
                 max_bytes: self.options.config.output.max_attachment_bytes,
                 max_count: self.options.config.output.max_attachments_per_message,
             },
-            move |url: String| {
+            move |url: String, limit: u64| {
                 let fetch = Arc::clone(&fetch);
-                Box::pin(async move { fetch(url).await })
+                Box::pin(async move { fetch(url, limit).await })
             },
         )
         .await;
@@ -3522,7 +3535,7 @@ fn end_reason_name(why: EndReason) -> &'static str {
 /// The allowlist is checked on the host parsed from each URL, and no redirect
 /// is followed. Every refusal is written once to the session log.
 fn allowed_fetch(hosts: Arc<Vec<String>>, log: Logger, http: FetchHttp) -> FetchAttachment {
-    Arc::new(move |url: String| {
+    Arc::new(move |url: String, limit: u64| {
         let hosts = Arc::clone(&hosts);
         let log = log.clone();
         let http = Arc::clone(&http);
@@ -3543,7 +3556,7 @@ fn allowed_fetch(hosts: Arc<Vec<String>>, log: Logger, http: FetchHttp) -> Fetch
                 Ok(reply) if !(200..300).contains(&reply.status) => {
                     Err(format!("the chat service answered {}", reply.status))
                 }
-                Ok(reply) => Ok(reply.body),
+                Ok(reply) => read_up_to(reply.body, limit).await,
             };
             match outcome {
                 Ok(bytes) => Ok(bytes),
@@ -3557,6 +3570,29 @@ fn allowed_fetch(hosts: Arc<Vec<String>>, log: Logger, http: FetchHttp) -> Fetch
             }
         })
     })
+}
+
+/// Reads at most `limit` bytes from a body, stopping as soon as the cap is
+/// reached. A body still producing bytes past that point is refused, so the
+/// remainder is never read into memory.
+async fn read_up_to(
+    mut body: Pin<Box<dyn Stream<Item = FetchChunk> + Send>>,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.next().await {
+        let rest = limit.saturating_sub(bytes.len() as u64);
+        if rest == 0 {
+            return Err(format!("larger than the {limit} byte limit"));
+        }
+        let chunk =
+            chunk.map_err(|error| format!("the attachment body could not be read: {error}"))?;
+        if chunk.len() as u64 > rest {
+            return Err(format!("larger than the {limit} byte limit"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// The host parsed from a URL, compared with the allowlist without case or a
@@ -3705,15 +3741,16 @@ fn http_fetch_with(resolve: Option<Resolve>, observe: Option<Arc<PinObserver>>) 
                             .get(reqwest::header::LOCATION)
                             .and_then(|value| value.to_str().ok())
                             .map(str::to_owned);
-                        let body = if (200..300).contains(&status) {
-                            response
-                                .bytes()
-                                .await
-                                .map(|bytes| bytes.to_vec())
-                                .map_err(|error| chained(&error))?
-                        } else {
-                            Vec::new()
-                        };
+                        let body: Pin<Box<dyn Stream<Item = FetchChunk> + Send>> =
+                            if (200..300).contains(&status) {
+                                Box::pin(response.bytes_stream().map(|chunk| {
+                                    chunk
+                                        .map(|bytes| bytes.to_vec())
+                                        .map_err(|error| chained(&error))
+                                }))
+                            } else {
+                                Box::pin(futures_util::stream::empty())
+                            };
                         return Ok(FetchReply {
                             status,
                             location,

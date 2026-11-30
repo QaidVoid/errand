@@ -3384,7 +3384,7 @@ async fn stopping_says_so_so_the_thread_can_be_archived() {
 
 /// A fetcher that answers every url with the same small PNG.
 fn png_fetch() -> FetchAttachment {
-    Arc::new(|_url: String| Box::pin(async { Ok(PNG.to_vec()) }) as FetchBox)
+    Arc::new(|_url: String, _limit: u64| Box::pin(async { Ok(PNG.to_vec()) }) as FetchBox)
 }
 
 #[tokio::test(start_paused = true)]
@@ -3525,7 +3525,7 @@ async fn an_attachment_is_shown_as_the_picture_its_bytes_are() {
 
     with_session(
         SessionTestCase {
-            fetch_attachment: Some(Arc::new(|_url: String| {
+            fetch_attachment: Some(Arc::new(|_url: String, _limit: u64| {
                 Box::pin(async { Ok(b"not a picture".to_vec()) }) as FetchBox
             })),
             ..Default::default()
@@ -3571,30 +3571,69 @@ async fn a_model_that_can_see_is_handed_the_image_itself() {
     .await;
 }
 
-/// An HTTP double that records each URL it is asked to send.
-fn recording_http(reply: FetchReply) -> (FetchHttp, Arc<Mutex<Vec<String>>>) {
+/// An HTTP double that records each URL and how many body bytes a consumer
+/// took. Its stream fails if the consumer asks for a chunk past the declared
+/// body, which is how a reader that ignores the cap is caught.
+struct FakeBody {
+    bytes: Vec<u8>,
+    cap: usize,
+    taken: Arc<Mutex<usize>>,
+}
+
+impl futures_util::Stream for FakeBody {
+    type Item = super::FetchChunk;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let taken = *self.taken.lock().unwrap();
+        if taken >= self.bytes.len() {
+            return std::task::Poll::Ready(None);
+        }
+        if taken >= self.cap {
+            return std::task::Poll::Ready(Some(Err("the body was read past its cap".to_owned())));
+        }
+        let end = (taken + 4).min(self.bytes.len()).min(self.cap);
+        let chunk = self.bytes[taken..end].to_vec();
+        *self.taken.lock().unwrap() = end;
+        std::task::Poll::Ready(Some(Ok(chunk)))
+    }
+}
+
+/// The parts an HTTP double exposes: the fetcher, the URLs it was sent, and
+/// the bytes its body had consumed.
+type RecordedHttp = (FetchHttp, Arc<Mutex<Vec<String>>>, Arc<Mutex<usize>>);
+
+/// An HTTP double whose answers carry a streamed body, the bytes each body
+/// had consumed when the fetch finished, and the URL it was sent to.
+fn recording_http(status: u16, location: Option<&str>, body: &[u8], cap: usize) -> RecordedHttp {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&sent);
+    let taken = Arc::new(Mutex::new(0));
+    let consumed = Arc::clone(&taken);
+    let body = body.to_vec();
+    let location = location.map(str::to_owned);
     let fetch: FetchHttp = Arc::new(move |url: String| {
         captured.lock().unwrap().push(url);
         let reply = FetchReply {
-            status: reply.status,
-            location: reply.location.clone(),
-            body: reply.body.clone(),
+            status,
+            location: location.clone(),
+            body: Box::pin(FakeBody {
+                bytes: body.clone(),
+                cap,
+                taken: Arc::clone(&taken),
+            }),
         };
         Box::pin(async move { Ok(reply) })
     });
-    (fetch, sent)
+    (fetch, sent, consumed)
 }
 
 /// A host the service does not own is refused before any request goes out.
 #[tokio::test(start_paused = true)]
 async fn an_off_list_host_is_refused_before_a_request_is_sent() {
-    let (http, sent) = recording_http(FetchReply {
-        status: 200,
-        location: None,
-        body: PNG.to_vec(),
-    });
+    let (http, sent, _) = recording_http(200, None, PNG, PNG.len());
     let warnings = Arc::new(Mutex::new(Vec::new()));
     with_session(
         SessionTestCase {
@@ -3627,11 +3666,12 @@ async fn an_off_list_host_is_refused_before_a_request_is_sent() {
 /// request is sent even when the target is on the allowlist.
 #[tokio::test(start_paused = true)]
 async fn a_redirect_to_an_allowed_host_is_refused_without_a_second_request() {
-    let (http, sent) = recording_http(FetchReply {
-        status: 302,
-        location: Some("https://media.discordapp.net/other.png".to_owned()),
-        body: PNG.to_vec(),
-    });
+    let (http, sent, _) = recording_http(
+        302,
+        Some("https://media.discordapp.net/other.png"),
+        PNG,
+        PNG.len(),
+    );
     let warnings = Arc::new(Mutex::new(Vec::new()));
     with_session(
         SessionTestCase {
@@ -3664,11 +3704,12 @@ async fn a_redirect_to_an_allowed_host_is_refused_without_a_second_request() {
 /// A redirect to a private address names the address and is never fetched.
 #[tokio::test(start_paused = true)]
 async fn a_redirect_to_a_private_address_is_refused_without_a_second_request() {
-    let (http, sent) = recording_http(FetchReply {
-        status: 302,
-        location: Some("http://169.254.169.1/latest/meta-data".to_owned()),
-        body: PNG.to_vec(),
-    });
+    let (http, sent, _) = recording_http(
+        302,
+        Some("http://169.254.169.1/latest/meta-data"),
+        PNG,
+        PNG.len(),
+    );
     with_session(
         SessionTestCase {
             allowed_attachment_hosts: Some(vec!["cdn.discordapp.com".to_owned()]),
@@ -3689,6 +3730,68 @@ async fn a_redirect_to_a_private_address_is_refused_without_a_second_request() {
         },
     )
     .await;
+}
+
+/// A body larger than the configured cap is refused while it arrives, and
+/// the stream is not read past the cap. The fake body fails if it is asked
+/// for a chunk beyond that point, so a reader that kept going would fail the
+/// test rather than quietly buffering the rest.
+#[tokio::test(start_paused = true)]
+async fn a_body_past_the_cap_is_refused_without_reading_the_remainder() {
+    let config = config_with(&json!({
+        "output": { "maxAttachmentBytes": 8 }
+    }));
+    let (http, _, consumed) = recording_http(200, None, b"0123456789abcdef", 8);
+    with_session(
+        SessionTestCase {
+            config: Some(config),
+            fetch_http: Some(http),
+            ..Default::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                let mut sent = with_image("what is this?", "m2");
+                sent.attachments[0].size = 4;
+                harness.session.handle(sent).await;
+
+                let said = harness.thread.everything();
+                assert!(said.contains("8 byte limit"), "{said}");
+                assert_eq!(*consumed.lock().unwrap(), 8);
+            })
+        },
+    )
+    .await;
+}
+
+/// The injected fetch is handed the configured cap, so a test can assert the
+/// limit travels from the configuration into the fetch seam.
+#[tokio::test(start_paused = true)]
+async fn the_injected_fetch_is_given_the_configured_byte_cap() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&seen);
+    let fetch: FetchAttachment = Arc::new(move |_url: String, limit: u64| {
+        captured.lock().unwrap().push(limit);
+        Box::pin(async { Ok(PNG.to_vec()) }) as FetchBox
+    });
+    with_session(
+        SessionTestCase {
+            config: Some(config_with(&json!({
+                "output": { "maxAttachmentBytes": 64 }
+            }))),
+            fetch_attachment: Some(fetch),
+            ..Default::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                harness
+                    .session
+                    .handle(with_image("what is this?", "m2"))
+                    .await;
+            })
+        },
+    )
+    .await;
+    assert_eq!(*seen.lock().unwrap(), [64]);
 }
 
 /// One DNS answer the pinned resolver gave, as host and socket addresses.
@@ -3730,6 +3833,7 @@ impl reqwest::dns::Resolve for RecordingPinnedResolve {
 /// never become the one the connection uses.
 #[tokio::test]
 async fn a_second_resolution_cannot_move_a_fetch_to_a_private_address() {
+    use futures_util::TryStreamExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -3773,7 +3877,8 @@ async fn a_second_resolution_cannot_move_a_fetch_to_a_private_address() {
     .await
     .expect("a successful fetch");
 
-    assert_eq!(reply.body, b"body");
+    let drained: Vec<Vec<u8>> = reply.body.try_collect().await.expect("a readable body");
+    assert_eq!(drained.concat(), b"body");
     let request = served.await.expect("the server task");
     assert!(request.starts_with("GET /screenshot.png "), "{request}");
     assert_eq!(asked.lock().unwrap().len(), 1);
@@ -3806,11 +3911,7 @@ async fn the_configured_allowlist_is_the_one_the_fetcher_uses() {
     let config = config_with(&json!({
         "limits": { "allowedAttachmentHosts": ["attachments.example"] }
     }));
-    let (http, sent) = recording_http(FetchReply {
-        status: 200,
-        location: None,
-        body: PNG.to_vec(),
-    });
+    let (http, sent, _) = recording_http(200, None, PNG, PNG.len());
     with_session(
         SessionTestCase {
             config: Some(config),
