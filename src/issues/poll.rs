@@ -33,6 +33,23 @@ pub enum PollStatus {
     NotModified,
 }
 
+/// What the polls so far have done, for the fleet status line.
+#[allow(
+    dead_code,
+    reason = "the fleet status reader arrives in a later change"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollCounters {
+    /// When the last poll finished, in milliseconds since the epoch.
+    pub last_poll_at: Option<i64>,
+    /// What the last poll reported.
+    pub last_status: Option<PollStatus>,
+    /// How many polls have finished.
+    pub poll_count: u64,
+    /// How many polls answered 304.
+    pub not_modified_count: u64,
+}
+
 /// Something said to the bot on a forge, ready to hand to the daemon.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Heard {
@@ -96,6 +113,12 @@ pub struct Poller {
     /// The last status reported to the log, so a run of identical polls says
     /// nothing and a change says one line.
     pub last_status: Option<PollStatus>,
+    /// When the last poll finished, in the injected clock's milliseconds.
+    pub last_poll_at: Option<i64>,
+    /// How many polls have finished, whether or not they changed anything.
+    pub poll_count: u64,
+    /// How many polls answered 304, so the list had not changed.
+    pub not_modified_count: u64,
     /// The configured floor for the wait between polls, in seconds.
     pub base_interval: u64,
     /// Where the current time comes from, for the next poll's schedule.
@@ -152,8 +175,24 @@ impl Poller {
     /// say where the last reading stopped is remembered here, between polls.
     pub async fn poll(&mut self) -> Result<Vec<Heard>, String> {
         let outcome = self.poll_once().await;
+        self.poll_count += 1;
+        self.last_poll_at = Some(self.clock.now_ms());
         self.persist().await;
         outcome
+    }
+
+    /// The counts from the polls so far, for the fleet status line.
+    #[allow(
+        dead_code,
+        reason = "the fleet status reader arrives in a later change"
+    )]
+    pub fn counters(&self) -> PollCounters {
+        PollCounters {
+            last_poll_at: self.last_poll_at,
+            last_status: self.last_status,
+            poll_count: self.poll_count,
+            not_modified_count: self.not_modified_count,
+        }
     }
 
     /// One round of notifications and the reads they call for.
@@ -162,6 +201,7 @@ impl Poller {
         let Some(answer) = self.notifications().await? else {
             // A 304 says the list is unchanged, so nothing in it needs
             // reading. The validators it carried have already been kept.
+            self.not_modified_count += 1;
             self.report(PollStatus::NotModified);
             return Ok(Vec::new());
         };

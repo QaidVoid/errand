@@ -83,6 +83,9 @@ fn poller(api: Api) -> Poller {
         cursor: Cursor::first(since),
         save: Arc::new(|_cursor| Box::pin(async {})),
         last_status: None,
+        last_poll_at: None,
+        poll_count: 0,
+        not_modified_count: 0,
         base_interval: BASE_SECS,
         clock: Arc::new(FixedClock(1_800_000_000_000)),
         random: Arc::new(Seed(0)),
@@ -1528,6 +1531,68 @@ async fn a_change_after_a_304_is_logged_once() {
         1,
         "{lines:?}"
     );
+}
+
+/// Two changed polls and one 304 leave the counts and last state on the
+/// poller, with the time taken from the injected clock.
+#[tokio::test]
+async fn poll_counters_record_every_completed_poll() {
+    let seen = Arc::new(Mutex::new(0));
+    let recorded = Arc::clone(&seen);
+    let api: Api = Arc::new(move |_path, _init| {
+        let call = {
+            let mut call = recorded.lock().unwrap();
+            *call += 1;
+            *call
+        };
+        let reply = if call == 3 {
+            ApiReply {
+                status: 304,
+                body: json!({}),
+                headers: Vec::new(),
+            }
+        } else {
+            ApiReply {
+                status: 200,
+                body: json!([]),
+                headers: Vec::new(),
+            }
+        };
+        Box::pin(async move { reply })
+    });
+    let mut poller = poller(api);
+
+    assert_eq!(
+        poller.counters(),
+        super::PollCounters {
+            last_poll_at: None,
+            last_status: None,
+            poll_count: 0,
+            not_modified_count: 0,
+        }
+    );
+
+    poller.poll().await.expect("first poll");
+    let first = poller.counters();
+    assert_eq!(first.poll_count, 1);
+    assert_eq!(first.not_modified_count, 0);
+    assert_eq!(first.last_status, Some(super::PollStatus::Changed));
+    assert_eq!(first.last_poll_at, Some(1_800_000_000_000));
+
+    poller.poll().await.expect("second poll");
+    let second = poller.counters();
+    assert_eq!(second.poll_count, 2);
+    assert_eq!(second.not_modified_count, 0);
+    assert_eq!(second.last_status, Some(super::PollStatus::Changed));
+    assert_eq!(second.last_poll_at, Some(1_800_000_000_000));
+
+    poller.poll().await.expect("unchanged poll");
+    let third = poller.counters();
+    assert_eq!(third.poll_count, 3);
+    assert_eq!(third.not_modified_count, 1);
+    assert_eq!(third.last_status, Some(super::PollStatus::NotModified));
+    assert_eq!(third.last_poll_at, Some(1_800_000_000_000));
+    assert_eq!(*seen.lock().unwrap(), 3);
 }
 
 /// A poll that captured a server interval above the base waits for that
