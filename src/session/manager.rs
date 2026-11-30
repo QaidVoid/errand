@@ -1409,7 +1409,26 @@ impl SessionManager {
             .filter(|record| !record.stopped)
             .cloned();
         let Some(record) = record else { return false };
-        match withdraw_from_record(&record.state_dir, message_id) {
+        let fan_out = self
+            .state
+            .views
+            .lock()
+            .expect("the views map lock")
+            .get(&record.session_id)
+            .cloned();
+        let state_dir = record.state_dir.clone();
+        let record_dir = record_dir(&state_dir);
+        let result = match fan_out {
+            Some(fan_out) => {
+                fan_out.withdraw(message_id, || withdraw_from_record(&state_dir, message_id))
+            }
+            None => EventLog::new(
+                Box::new(RealFiles::new(&record_dir)),
+                Some(self.shared.log.clone()),
+            )
+            .withdraw(message_id, || withdraw_from_record(&state_dir, message_id)),
+        };
+        match result {
             Ok(said) => said.is_some(),
             Err(error) => {
                 self.options.log.warn(

@@ -54,16 +54,50 @@ pub const SEGMENT_PREFIX: &str = "events-";
 /// The suffix of a segment name.
 pub const SEGMENT_SUFFIX: &str = ".jsonl";
 
-/// One event in the log, with the order it was recorded in.
+/// The framed kind of a withdrawal, as a reader sees it in a segment.
+pub const RECORDED_WITHDRAW_KIND: &str = "withdraw";
+
+/// One thing recorded in the log, with the order it was recorded in.
+///
+/// An event is what a session reported. A withdrawal is an operation the log
+/// performs: it carries the id of the message taken back, and every reader
+/// applies it to the matching held prompt or aside in sequence order, so a
+/// blanked line cannot come back on replay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Recorded {
+    /// What a session reported, exactly as it reported it.
+    Event {
+        /// The event itself.
+        event: SessionEvent,
+    },
+    /// A message the person who sent it took back.
+    Withdraw {
+        /// The id the chat service gave the message.
+        message_id: String,
+    },
+}
+
+/// One entry in the log, with the order it was recorded in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventRecord {
-    /// The place of this event in the stream, starting at one.
+    /// The place of this entry in the stream, starting at one.
     pub seq: u64,
     /// When it happened, in milliseconds since the epoch.
     pub at: i64,
-    /// The event itself, exactly as the session reported it.
-    pub event: SessionEvent,
+    /// The entry itself.
+    pub entry: Recorded,
+}
+
+impl EventRecord {
+    /// The event this entry reported, when it reported one.
+    pub fn event(&self) -> Option<&SessionEvent> {
+        match &self.entry {
+            Recorded::Event { event } => Some(event),
+            Recorded::Withdraw { .. } => None,
+        }
+    }
 }
 
 /// A range of sequences the log can no longer provide.
@@ -301,11 +335,35 @@ impl EventLog {
 
     /// Records one event and returns its sequence.
     pub fn append(&mut self, event: SessionEvent) -> u64 {
+        self.write(Recorded::Event { event })
+    }
+
+    /// Records a withdrawal, patches the transcript, and returns the sequence.
+    ///
+    /// The patch runs while this owner is still held by the caller, between
+    /// writing the record and returning. A view attaching afterwards reads
+    /// the withdrawal from the log and applies it to the held line, so a
+    /// blanked line never comes back and a line recorded later keeps its
+    /// place. The transcript patch is the only file write made here, and its
+    /// result is passed back so the caller can reconcile the agent's own copy.
+    pub fn withdraw(
+        &mut self,
+        message_id: &str,
+        patch_transcript: impl FnOnce() -> io::Result<Option<String>>,
+    ) -> io::Result<Option<String>> {
+        self.write(Recorded::Withdraw {
+            message_id: message_id.to_owned(),
+        });
+        patch_transcript()
+    }
+
+    /// Writes one entry and returns its sequence.
+    fn write(&mut self, entry: Recorded) -> u64 {
         let seq = self.meta.last_seq + 1;
         let record = EventRecord {
             seq,
             at: (self.now)(),
-            event,
+            entry,
         };
         let line = Frame::wrap(&record).line();
         let mut current = &self.segment;

@@ -12,6 +12,7 @@
 //! than history.
 
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -19,7 +20,7 @@ use futures_util::future::join_all;
 
 use crate::log::{LogValue, Logger, fields, now_ms};
 use crate::session::event::{REFUSAL, ReactionOutcome, SessionEvent, SessionUsage};
-use crate::session::event_log::EventLog;
+use crate::session::event_log::{EventLog, EventRecord, Recorded};
 
 /// How much of a session's output is kept for a view that attaches later.
 pub const DEFAULT_TRANSCRIPT_LIMIT: usize = 400;
@@ -142,6 +143,18 @@ struct Snapshot {
     turn: u32,
 }
 
+/// Applies a recorded withdrawal to the held history, in sequence order.
+///
+/// A view attaching after the withdrawal must not be shown the words again.
+/// Blanking here, rather than rewriting the stored transcript, leaves the
+/// event and its sequence where they were and keeps the audit trail intact.
+fn apply_record(inner: &mut Inner, record: &EventRecord) {
+    match &record.entry {
+        Recorded::Event { .. } => {}
+        Recorded::Withdraw { message_id } => ViewFanOut::mark_withdrawn(inner, message_id),
+    }
+}
+
 /// What a failure was about, named as the event is.
 fn label_of(event: &SessionEvent) -> &'static str {
     match event {
@@ -225,6 +238,59 @@ impl ViewFanOut {
     pub fn with_event_log(mut self, event_log: EventLog) -> Self {
         self.event_log = Some(Mutex::new(event_log));
         self
+    }
+
+    /// Records a withdrawal, patches the transcript, and applies it to what a
+    /// later view will be shown.
+    ///
+    /// The log owner and the fan-out are taken together, in that order, before
+    /// the transcript is patched. A send waits for both, so a withdrawal and
+    /// an append cannot interleave: the held copy is marked in the same turn
+    /// the record is written, and the text is gone from both before a view
+    /// can attach.
+    pub fn withdraw(
+        &self,
+        message_id: &str,
+        patch_transcript: impl FnOnce() -> io::Result<Option<String>>,
+    ) -> io::Result<Option<String>> {
+        let Some(event_log) = &self.event_log else {
+            return patch_transcript();
+        };
+        let mut inner = self.inner.lock().expect("the view fan-out lock");
+        let mut owner = event_log.lock().expect("the event log lock");
+        let said = owner.withdraw(message_id, patch_transcript)?;
+        if said.is_some() {
+            Self::mark_withdrawn(&mut inner, message_id);
+        }
+        Ok(said)
+    }
+
+    /// Blanks a held entry in place, keeping its position in the history.
+    fn mark_withdrawn(inner: &mut Inner, message_id: &str) {
+        for held in &mut inner.held {
+            let blanked = match &mut held.entry {
+                SessionEvent::Prompt {
+                    id: Some(id),
+                    text,
+                    withdrawn,
+                    ..
+                }
+                | SessionEvent::Aside {
+                    id: Some(id),
+                    text,
+                    withdrawn,
+                    ..
+                } if id == message_id => {
+                    text.clear();
+                    *withdrawn = true;
+                    true
+                }
+                _ => false,
+            };
+            if blanked {
+                break;
+            }
+        }
     }
 
     /// The same fan-out, reading the time from `now`.
@@ -373,6 +439,12 @@ impl ViewFanOut {
     pub async fn attach(self: Arc<Self>, view: Arc<dyn SessionView>) -> Attached {
         let snapshot = {
             let mut inner = self.inner.lock().expect("the view fan-out lock");
+            if let Some(event_log) = &self.event_log {
+                let owner = event_log.lock().expect("the event log lock");
+                for record in owner.from_seq(1) {
+                    apply_record(&mut inner, &record);
+                }
+            }
             if !inner
                 .views
                 .iter()

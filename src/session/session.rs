@@ -2156,7 +2156,11 @@ impl Running {
     /// opening one. Only the rewrite of the agent's own copy waits for the
     /// settle, because the agent appends to that file while it works.
     fn withdraw(&mut self, message_id: &str) -> bool {
-        let said = match withdraw_from_record(&self.options.state_dir, message_id) {
+        let state_dir = self.options.state_dir.clone();
+        let said = match self
+            .views
+            .withdraw(message_id, || withdraw_from_record(&state_dir, message_id))
+        {
             Ok(Some(said)) => said,
             Ok(None) => return false,
             Err(error) => {
