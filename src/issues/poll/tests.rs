@@ -9,6 +9,7 @@ use super::{Heard, Poller, as_said, decide, mentions};
 use crate::chat::inbound::InboundDecision;
 use crate::config::schema::ForgeKind;
 use crate::issues::cursor::Cursor;
+use crate::issues::poll::timing::{BASE_SECS, Clock, RandomSource};
 use crate::log::{LogFields, Logger};
 use crate::session::pr::{Api, ApiReply};
 
@@ -82,6 +83,27 @@ fn poller(api: Api) -> Poller {
         cursor: Cursor::first(since),
         save: Arc::new(|_cursor| Box::pin(async {})),
         last_status: None,
+        base_interval: BASE_SECS,
+        clock: Arc::new(FixedClock(1_800_000_000_000)),
+        random: Arc::new(Seed(0)),
+    }
+}
+
+/// A clock held at one instant, so a schedule can be asserted exactly.
+struct FixedClock(i64);
+
+impl Clock for FixedClock {
+    fn now_ms(&self) -> i64 {
+        self.0
+    }
+}
+
+/// A random source that repeats one draw, so a schedule can be asserted.
+struct Seed(u64);
+
+impl RandomSource for Seed {
+    fn next_u64(&self) -> u64 {
+        self.0
     }
 }
 
@@ -1506,4 +1528,47 @@ async fn a_change_after_a_304_is_logged_once() {
         1,
         "{lines:?}"
     );
+}
+
+/// A poll that captured a server interval above the base waits for that
+/// interval, with the jitter applied around it.
+#[tokio::test]
+async fn a_larger_server_interval_sets_the_poll_delay() {
+    let mut poller = poller(api(BTreeMap::new()).0);
+    poller.poll_interval = Some(120);
+    poller.retry_after = None;
+    let delay = poller.poll_delay();
+    assert!(delay.wait.as_secs() >= 108 && delay.wait.as_secs() <= 132);
+}
+
+/// A server interval below the base cannot make the daemon poll faster, and
+/// one above the cap cannot stop it from polling.
+#[tokio::test]
+async fn the_delay_floors_and_caps_the_server_interval() {
+    let mut poller = poller(api(BTreeMap::new()).0);
+    poller.poll_interval = Some(5);
+    poller.random = Arc::new(Seed(0));
+    assert_eq!(poller.poll_delay().wait.as_millis(), 54_000);
+
+    poller.poll_interval = Some(60_000);
+    poller.random = Arc::new(Seed(u64::MAX));
+    assert_eq!(poller.poll_delay().wait.as_millis(), 300_000);
+}
+
+/// Two daemons that start together but draw different jitter seeds do not
+/// come back to poll in the same second.
+#[tokio::test]
+async fn two_seeds_started_together_poll_in_different_seconds() {
+    let mut first = poller(api(BTreeMap::new()).0);
+    let mut second = poller(api(BTreeMap::new()).0);
+    first.poll_interval = Some(60);
+    second.poll_interval = Some(60);
+    first.random = Arc::new(Seed(0x1111_1111_1111_1111));
+    second.random = Arc::new(Seed(0x8888_8888_8888_8888));
+
+    let one = first.poll_delay();
+    let two = second.poll_delay();
+    assert_eq!(one.at_ms / 1_000, 1_800_000_054);
+    assert_eq!(two.at_ms / 1_000, 1_800_000_060);
+    assert_ne!(one.at_ms / 1_000, two.at_ms / 1_000);
 }
