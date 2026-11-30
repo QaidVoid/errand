@@ -21,6 +21,7 @@ use crate::log::{LogFields, Logger};
 use crate::memory::store::MemoryStore;
 use crate::provider::discover::Catalog;
 use crate::provider::models::AvailableModel;
+use crate::provider::usage::SpentAccounts;
 use crate::sandbox::backend::{
     CapabilityReport, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
 };
@@ -467,6 +468,7 @@ struct Harness {
     threads: Arc<FakeThreads>,
     scheduler: Arc<Scheduler>,
     registry: Arc<Mutex<ThreadRegistry>>,
+    spent_accounts: SpentAccounts,
     root: tempfile::TempDir,
 }
 
@@ -640,6 +642,7 @@ async fn with_models_and_plan<O, P>(
         Some(build) => build(root.path(), &settings),
         None => Arc::new(Plan::for_host(&settings)),
     };
+    let spent_accounts = SpentAccounts::default();
     let manager = SessionManager::new(ManagerOptions {
         config: LiveConfig::new(settings),
         storage,
@@ -654,6 +657,7 @@ async fn with_models_and_plan<O, P>(
             format!("s{id}")
         })),
         unavailable,
+        spent_accounts: spent_accounts.clone(),
         operator_ids: None,
         memory: remembering.then(|| {
             Arc::new(MemoryStore::open(root.path().join("memory.db")).expect("the store opens"))
@@ -674,6 +678,7 @@ async fn with_models_and_plan<O, P>(
         threads,
         scheduler,
         registry,
+        spent_accounts,
         root,
     };
 
@@ -2763,6 +2768,90 @@ async fn a_spent_window_falls_back_to_the_first_model_with_room() {
             })
         },
     )
+    .await;
+}
+
+/// A provider a session has reported as permanently spent refuses the next
+/// start with that same message, even when a fallback is configured. A
+/// different provider still starts, since the spent account names one.
+#[tokio::test(start_paused = true)]
+async fn a_spent_account_refuses_without_falling_back() {
+    let overrides = json!({
+        "agent": {
+            "provider": "anthropic",
+            "providers": {
+                "anthropic": { "credentialName": "ANTHROPIC_API_KEY", "credential": "secret" },
+                "meta": { "baseUrl": "https://api.meta.example/v1" },
+            },
+            "fallback": ["meta/muse"],
+        },
+    });
+
+    with_manager_options(&overrides, None, |harness| {
+        Box::pin(async move {
+            let refusal = "anthropic has spent its budget, so this prompt cannot run; check billing. resets in 2 hours";
+            harness
+                .spent_accounts
+                .mark("anthropic", refusal.to_owned());
+
+            let outcome = harness.manager.start(message("just go", "m1")).await;
+            assert_eq!(refused_reason(&outcome), refusal);
+            assert!(harness.sandbox.launched.lock().unwrap().is_empty());
+        })
+    })
+    .await;
+
+    with_manager_options(&overrides, None, |harness| {
+        Box::pin(async move {
+            harness.spent_accounts.mark(
+                "anthropic",
+                "anthropic has spent its budget; check billing".to_owned(),
+            );
+
+            let started = harness
+                .manager
+                .start(message("--model meta/muse just go", "m1"))
+                .await;
+            assert!(
+                started.is_started(),
+                "a different provider was turned away: {}",
+                refused_reason(&started)
+            );
+            let launched = harness.sandbox.launched.lock().unwrap()[0].clone();
+            assert_eq!(launched.provider, "meta");
+            assert_eq!(launched.model.as_deref(), Some("muse"));
+        })
+    })
+    .await;
+}
+
+/// A resumed session refuses on a spent provider with the stored message,
+/// before a view or a sandbox is opened, just as a first start does. A
+/// different provider still resumes, since the spent account names one.
+#[tokio::test(start_paused = true)]
+async fn a_spent_account_refuses_a_resume_without_opening_a_sandbox() {
+    with_manager(|harness| {
+        Box::pin(async move {
+            harness.manager.start(message("go", "m1")).await;
+            harness
+                .manager
+                .end_thread("thread-1", EndReason::Idle)
+                .await;
+            settle().await;
+
+            let refusal = "anthropic has spent its budget; check billing";
+            harness.spent_accounts.mark("anthropic", refusal.to_owned());
+
+            let outcome = harness
+                .manager
+                .resume("thread-1", message("carry on", "m2"))
+                .await;
+            assert!(!outcome.is_started());
+            assert_eq!(refused_reason(&outcome), refusal);
+            assert_eq!(harness.sandbox.launched.lock().unwrap().len(), 1);
+            assert!(!harness.threads.made().is_empty());
+        })
+    })
     .await;
 }
 

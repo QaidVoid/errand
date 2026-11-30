@@ -24,6 +24,7 @@ use crate::provider::discover::Catalog;
 use crate::provider::images::Endpoint as ImageEndpoint;
 use crate::provider::models::AvailableModel;
 use crate::provider::speech::{Endpoint as SpeechEndpoint, Spoken};
+use crate::provider::usage::SpentAccounts;
 use crate::sandbox::backend::{SandboxLaunch, SandboxLaunchError};
 use crate::sandbox::paths;
 use crate::session::attachments::RawAttachment;
@@ -851,6 +852,7 @@ struct SessionTestCase {
     open_pull_request: Option<OpenPullRequest>,
     github_api: Option<crate::session::pr::Api>,
     unavailable: Option<Unavailable>,
+    spent_accounts: Option<SpentAccounts>,
     available_models: Vec<AvailableModel>,
     /// The catalog the session reads. Given one is held by the test, which is
     /// how a change to the configuration is simulated after the session is
@@ -878,6 +880,7 @@ impl Default for SessionTestCase {
             open_pull_request: None,
             github_api: None,
             unavailable: None,
+            spent_accounts: None,
             available_models: Vec::new(),
             catalog: None,
             start: true,
@@ -975,6 +978,7 @@ async fn with_session(
         }),
         delegate_base_url: None,
         unavailable: case.unavailable.clone(),
+        spent_accounts: case.spent_accounts.clone().unwrap_or_default(),
         operator_ids: Vec::new(),
         guest_ids: case.guest_ids.clone(),
         on_guests_changed: None,
@@ -1270,11 +1274,54 @@ async fn a_turn_that_failed_after_speaking_says_why() {
 }
 
 /// A spent provider is reported once, by name, with the reset the agent
-/// named and the action to take. It neither retries nor runs another prompt.
+/// named and the action to take. It neither retries nor runs another prompt,
+/// and the provider the session runs on is recorded as spent so later starts
+/// are refused.
 #[tokio::test(start_paused = true)]
 async fn a_spent_provider_is_reported_once_with_its_reset_and_billing_action() {
-    with_session(SessionTestCase::default(), |harness| {
+    let accounts = SpentAccounts::default();
+    let seen = accounts.clone();
+    let case = SessionTestCase {
+        config: Some(config_with(&json!({
+            "agent": {
+                "provider": "anthropic",
+                "providers": {
+                    "anthropic": { "credential": "secret" },
+                    "acme": { "credential": "secret" },
+                },
+                "aliases": { "muse": "acme/muse-lite:max" },
+            },
+        }))),
+        available_models: vec![AvailableModel {
+            provider: "acme".to_owned(),
+            id: "muse-lite".to_owned(),
+            default_level: None,
+        }],
+        spent_accounts: Some(accounts),
+        ..SessionTestCase::default()
+    };
+
+    with_session(case, |harness| {
         Box::pin(async move {
+            harness.controls().turn_end();
+            settle().await;
+            tokio::join!(
+                harness
+                    .session
+                    .handle(message_from("!model muse", OWNER, "m2")),
+                async {
+                    settle().await;
+                    harness.controls().answer(&json!({}));
+                }
+            );
+            settle().await;
+
+            harness
+                .session
+                .handle(message_from("go on", OWNER, "m3"))
+                .await;
+            settle().await;
+
             let controls = harness.controls();
             let prompt = controls
                 .written()
@@ -1282,7 +1329,7 @@ async fn a_spent_provider_is_reported_once_with_its_reset_and_billing_action() {
                 .rev()
                 .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                 .find(|frame| frame.get("method").and_then(Value::as_str) == Some("session/prompt"))
-                .expect("the first prompt");
+                .expect("the next prompt");
             controls.send(&json!({
                 "jsonrpc": "2.0", "id": prompt["id"],
                 "error": {
@@ -1299,12 +1346,18 @@ async fn a_spent_provider_is_reported_once_with_its_reset_and_billing_action() {
                 .collect();
             assert_eq!(lines.len(), 1, "{said}");
             let line = lines[0];
-            assert!(line.contains("anthropic"), "{line}");
+            assert!(line.contains("acme"), "{line}");
             assert!(line.contains("resets in 2 hours"), "{line}");
             assert_eq!(harness.scheduler.turns_in_flight(), 0);
             let before = harness.controls().prompts().len();
             settle().await;
             assert_eq!(harness.controls().prompts().len(), before);
+
+            let marked = seen
+                .is_spent("acme")
+                .expect("the switched provider is spent");
+            assert_eq!(marked, line);
+            assert_eq!(seen.is_spent("anthropic"), None);
         })
     })
     .await;

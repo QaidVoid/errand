@@ -380,6 +380,8 @@ pub struct DaemonOptions {
     pub operator_ids: Option<Vec<String>>,
     /// Why nothing can run yet, or none when it can.
     pub unavailable: Option<Unavailable>,
+    /// Providers recorded as spent by a permanent quota failure.
+    pub spent_accounts: crate::provider::usage::SpentAccounts,
     /// Restarts the daemon into its binary, or none when `!restart` is not
     /// offered.
     pub restart: Option<Restarter>,
@@ -456,6 +458,7 @@ impl Daemon {
             log: options.log.clone(),
             make_id: None,
             unavailable: options.unavailable.clone(),
+            spent_accounts: options.spent_accounts.clone(),
             operator_ids: options.operator_ids.clone(),
             memory: options.memory.clone(),
             describe_images: options.describe_images.clone(),

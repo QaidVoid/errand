@@ -10,7 +10,47 @@
 //! itself, how long an answer is worth holding, and what a spent one is
 //! called.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use serde_json::Value;
+
+/// Providers known to have spent their budget, with the message to show.
+///
+/// A provider's own refusal carries a one-line message naming the reset and
+/// the action to take. Once it has been seen, further starts on that provider
+/// are refused before a sandbox opens. The provider name is the account
+/// identity: a name covers every model served through it.
+///
+/// The handle is cloneable so the daemon can both record a refusal from a
+/// session and read it when the next start is considered.
+#[derive(Clone, Default)]
+pub struct SpentAccounts {
+    /// By provider name, the refusal to repeat for a start on that provider.
+    spent: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl SpentAccounts {
+    /// Records `provider` as spent, with `message` as the refusal to repeat.
+    ///
+    /// A later record replaces the earlier, so a refreshed refusal carries
+    /// the newest reset the provider named.
+    pub fn mark(&self, provider: &str, message: String) {
+        self.spent
+            .lock()
+            .expect("the spent accounts lock")
+            .insert(provider.to_owned(), message);
+    }
+
+    /// The refusal recorded for `provider`, or nothing when it is not spent.
+    pub fn is_spent(&self, provider: &str) -> Option<String> {
+        self.spent
+            .lock()
+            .expect("the spent accounts lock")
+            .get(provider)
+            .cloned()
+    }
+}
 
 /// What the provider says about the window a prompt would be charged to.
 #[derive(Debug, Clone, PartialEq)]
