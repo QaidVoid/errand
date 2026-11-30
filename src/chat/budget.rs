@@ -45,6 +45,10 @@ pub enum BudgetClass {
 
 impl BudgetClass {
     /// All classes in release order, most urgent first.
+    #[allow(
+        dead_code,
+        reason = "enumerated by tests; the ordered variants are the production contract"
+    )]
     pub const ALL: [Self; 4] = [Self::Post, Self::Reaction, Self::ActivityEdit, Self::Typing];
 }
 
@@ -137,35 +141,41 @@ impl Governor {
     }
 
     /// The sustained sends per second the bucket refills at.
+    #[allow(dead_code, reason = "read by tests, not needed to pace a send")]
     pub fn rate(&self) -> f64 {
         self.rate
     }
 
     /// The largest number of tokens the bucket holds.
+    #[allow(dead_code, reason = "read by tests, not needed to pace a send")]
     pub fn burst(&self) -> f64 {
         self.burst
     }
 
     /// The sends per second allowed while sessions start.
+    #[allow(dead_code, reason = "read by tests, not needed to pace a send")]
     pub fn start_rate(&self) -> f64 {
         self.start_rate
     }
 
     /// Tokens currently available, after refill up to this instant.
+    #[allow(dead_code, reason = "read by tests, not needed to pace a send")]
     pub fn available(&self) -> f64 {
         let mut state = self.state.lock().expect("the budget lock");
         self.refill(&mut state);
         state.tokens
     }
 
-    /// Queues a send and decides whether it or an earlier one may go now.
+    /// Queues a send and returns its sequence with the decision for it.
     ///
     /// Only the oldest unsent send of a thread can be at the head. Later
     /// sends from that thread stay behind it even when they are more
     /// urgent, so a reply cannot overtake the post it replies to. A Ready
     /// decision reserves a token for the chosen send in the same lock as
-    /// the refill, so a second caller cannot spend that token.
-    pub fn submit(&self, pending: Pending) -> Decision {
+    /// the refill, so a second caller cannot spend that token. Ready here
+    /// means the submitter's own send was chosen; a token spent on another
+    /// thread's send still leaves the submitter waiting.
+    pub fn submit(&self, pending: Pending) -> (u64, Decision) {
         let mut state = self.state.lock().expect("the budget lock");
         let at = (self.now)();
         self.refill_at(&mut state, at);
@@ -182,7 +192,8 @@ impl Governor {
             head,
             in_flight: false,
         });
-        self.take(&mut state, at)
+        let decision = self.take(&mut state, at);
+        (sequence, decision)
     }
 
     /// Reserves a token for the next queued send, or says how long to wait.
@@ -198,6 +209,7 @@ impl Governor {
 
     /// How long until the bucket can serve the next queued send, or nothing
     /// when there is no queued send.
+    #[allow(dead_code, reason = "read by tests, not needed to pace a send")]
     pub fn next_wait(&self) -> Option<Duration> {
         let state = self.state.lock().expect("the budget lock");
         let at = (self.now)();
@@ -208,23 +220,58 @@ impl Governor {
     }
 
     /// How many sends are waiting for a token.
+    #[allow(dead_code, reason = "read by tests, not needed to pace a send")]
     pub fn pending(&self) -> usize {
         self.state.lock().expect("the budget lock").waiting.len()
     }
 
-    /// Marks the most urgent in-flight send as done, so the next one from
-    /// that thread becomes eligible. Returns its class, or nothing when no
-    /// send is in flight. Spends no token: that happened when the send was
+    /// Whether a token has been reserved for the send with this sequence.
+    ///
+    /// A caller waits until this is true before making its send. A token
+    /// reserved for another thread's send does not let this caller go.
+    #[allow(dead_code, reason = "read by tests, not needed to pace a send")]
+    pub fn reserved(&self, sequence: u64) -> bool {
+        self.state
+            .lock()
+            .expect("the budget lock")
+            .waiting
+            .iter()
+            .any(|entry| entry.sequence == sequence && entry.in_flight)
+    }
+
+    /// The decision for one queued send: Ready once its token is reserved.
+    ///
+    /// While a send waits behind an in-flight one from the same thread, no
+    /// token can serve it yet, so the wait has a floor that keeps a caller
+    /// from spinning on an otherwise empty bucket.
+    pub fn decision_for(&self, sequence: u64) -> Decision {
+        let state = self.state.lock().expect("the budget lock");
+        let at = (self.now)();
+        if state
+            .waiting
+            .iter()
+            .any(|entry| entry.sequence == sequence && entry.in_flight)
+        {
+            return Decision::Ready;
+        }
+        let wait = self.wait_for(&state, at);
+        Decision::Wait(if wait.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            wait
+        })
+    }
+
+    /// Marks the in-flight send with this sequence as done, so the next one
+    /// from its thread becomes eligible. Returns its class, or nothing when
+    /// the entry is gone. Spends no token: that happened when the send was
     /// reserved.
-    pub fn complete(&self) -> Option<BudgetClass> {
+    pub fn complete_sequence(&self, sequence: u64) -> Option<BudgetClass> {
         let mut state = self.state.lock().expect("the budget lock");
         let chosen = state
             .waiting
             .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.in_flight)
-            .min_by_key(|(_, entry)| priority(entry))
-            .map(|(index, _)| index)?;
+            .position(|entry| entry.sequence == sequence && entry.in_flight)?;
         let entry = state.waiting.remove(chosen);
         state.heads.remove(&entry.pending.thread);
         if let Some(next) = state
@@ -247,6 +294,68 @@ impl Governor {
         Some(entry.pending.class)
     }
 
+    /// Marks the most urgent in-flight send as done.
+    ///
+    /// Kept for callers that drive the queue without per-send sequences,
+    /// such as the tests that drain a batch of reserved sends.
+    #[allow(dead_code, reason = "read by tests, not needed to pace a send")]
+    pub fn complete(&self) -> Option<BudgetClass> {
+        let sequence = self
+            .state
+            .lock()
+            .expect("the budget lock")
+            .waiting
+            .iter()
+            .filter(|entry| entry.in_flight)
+            .min_by_key(|entry| priority(entry))
+            .map(|entry| entry.sequence)?;
+        self.complete_sequence(sequence)
+    }
+
+    /// Removes a queued send that its caller no longer wants, by sequence.
+    ///
+    /// A send waiting for a token must not spend one after its caller is
+    /// gone. Only an entry that has not been reserved can be cancelled:
+    /// once a token is spent, the owner must finish or complete the send so
+    /// the next one from that thread can become eligible. Returns true when
+    /// an entry was removed. When the cancelled entry was its thread's head,
+    /// the oldest remaining send of that thread takes its place so the
+    /// thread keeps making progress.
+    pub fn cancel(&self, sequence: u64) -> bool {
+        let mut state = self.state.lock().expect("the budget lock");
+        let Some(chosen) = state
+            .waiting
+            .iter()
+            .position(|entry| entry.sequence == sequence && !entry.in_flight)
+        else {
+            return false;
+        };
+        let entry = state.waiting.remove(chosen);
+        if state.heads.get(&entry.pending.thread) == Some(&sequence) {
+            state.heads.remove(&entry.pending.thread);
+            if let Some(next) = state
+                .waiting
+                .iter()
+                .filter(|next| next.pending.thread == entry.pending.thread)
+                .min_by_key(|next| next.sequence)
+                .map(|next| next.sequence)
+            {
+                state.heads.insert(entry.pending.thread.clone(), next);
+                let promoted = state
+                    .waiting
+                    .iter_mut()
+                    .find(|candidate| {
+                        candidate.pending.thread == entry.pending.thread
+                            && candidate.sequence == next
+                    })
+                    .expect("the next send is still queued");
+                promoted.head = true;
+            }
+        }
+        true
+    }
+
+    #[allow(dead_code, reason = "read by tests, not needed to pace a send")]
     fn refill(&self, state: &mut State) {
         let at = (self.now)();
         self.refill_at(state, at);

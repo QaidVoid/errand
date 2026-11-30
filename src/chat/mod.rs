@@ -2,10 +2,6 @@
 //! that governs everything the daemon says.
 
 /// One demand bucket and the priority classes that share it.
-#[allow(
-    dead_code,
-    reason = "the governor is built here and wired into outbound sends by a later change"
-)]
 pub mod budget;
 /// Every glyph the daemon may use, enumerated by codepoint.
 pub mod chars;

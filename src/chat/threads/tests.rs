@@ -1,8 +1,12 @@
 //! Thread tests, ported from `threads_test.ts`.
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use super::{ChatThread, MessageHandle, Outgoing, ServiceCall, ThreadTransport};
+use super::{
+    BudgetSleep, ChatBudget, ChatThread, MessageHandle, Outgoing, ServiceCall, ThreadTransport,
+};
 use crate::log::LogFields;
 use crate::log::Logger;
 use crate::session::event::Card;
@@ -162,10 +166,22 @@ impl ThreadTransport for FakeChannel {
     }
 }
 
+fn test_budget() -> ChatBudget {
+    let config = crate::config::schema::RequestBudgetConfig {
+        rate: 40.0,
+        burst: 10_000.0,
+        start_rate: 5.0,
+    };
+    ChatBudget::new(&config)
+}
+
 fn thread(forward_tool_output: bool) -> (ChatThread<FakeChannel>, Arc<FakeChannel>) {
     let channel = FakeChannel::new();
+    let budget = test_budget();
     let port = ChatThread::new(
         Arc::clone(&channel),
+        &budget,
+        "test-thread".to_owned(),
         Logger::new(LogFields::new(), Arc::new(|_level, _line| {})),
         forward_tool_output,
         false,
@@ -176,13 +192,42 @@ fn thread(forward_tool_output: bool) -> (ChatThread<FakeChannel>, Arc<FakeChanne
 /// A thread that shows the agent's reasoning.
 fn thinking_thread() -> (ChatThread<FakeChannel>, Arc<FakeChannel>) {
     let channel = FakeChannel::new();
+    let budget = test_budget();
     let port = ChatThread::new(
         Arc::clone(&channel),
+        &budget,
+        "test-thread".to_owned(),
         Logger::new(LogFields::new(), Arc::new(|_level, _line| {})),
         false,
         true,
     );
     (port, channel)
+}
+
+/// A budget whose timer advances a fake clock instead of sleeping.
+fn ticking_budget() -> (ChatBudget, Arc<AtomicUsize>) {
+    let config = crate::config::schema::RequestBudgetConfig {
+        rate: 1.0,
+        burst: 1.0,
+        start_rate: 1.0,
+    };
+    let micros = Arc::new(AtomicU64::new(0));
+    let start = Instant::now();
+    let now_micros = Arc::clone(&micros);
+    let now: Box<super::Now> = Box::new(move || {
+        let elapsed = now_micros.load(Ordering::SeqCst);
+        start + Duration::from_micros(elapsed)
+    });
+    let waited = Arc::new(AtomicUsize::new(0));
+    let sleep_micros = Arc::clone(&micros);
+    let sleep_waited = Arc::clone(&waited);
+    let sleep: Arc<BudgetSleep> = Arc::new(move |delay| {
+        sleep_waited.fetch_add(1, Ordering::SeqCst);
+        let advance = u64::try_from(delay.as_micros()).unwrap_or(u64::MAX);
+        sleep_micros.fetch_add(advance, Ordering::SeqCst);
+        Box::pin(async {})
+    });
+    (ChatBudget::with_clock(&config, now, sleep), waited)
 }
 
 #[tokio::test]
@@ -1090,4 +1135,279 @@ async fn a_notice_with_its_own_card_names_only_whoever_it_addresses() {
 
     assert_eq!(channel.contents(), ["<@123456>"]);
     assert_eq!(channel.records()[0].lock().unwrap().card, Some(card));
+}
+
+/// A depleted bucket makes a later post wait for a token, and the post is
+/// still delivered in the order it was queued. Nothing is dropped.
+#[tokio::test]
+async fn posts_wait_for_a_token_and_keep_their_order() {
+    let (budget, waited) = ticking_budget();
+    let channel = FakeChannel::new();
+    let port = ChatThread::new(
+        Arc::clone(&channel),
+        &budget,
+        "paced".to_owned(),
+        Logger::new(LogFields::new(), Arc::new(|_level, _line| {})),
+        false,
+        false,
+    );
+
+    port.post("first");
+    port.post("second");
+    port.flush().await;
+
+    assert_eq!(channel.contents(), ["first", "second"]);
+    assert_eq!(waited.load(Ordering::SeqCst), 1);
+    assert_eq!(budget.governor.pending(), 0);
+}
+
+/// All ports of one daemon draw from the same bucket: a post in one thread
+/// spends the token a post in another thread needs.
+#[tokio::test]
+async fn threads_share_one_budget() {
+    let (budget, waited) = ticking_budget();
+    let first = FakeChannel::new();
+    let second = FakeChannel::new();
+    let make = |channel: Arc<FakeChannel>, name: &str| {
+        ChatThread::new(
+            channel,
+            &budget,
+            name.to_owned(),
+            Logger::new(LogFields::new(), Arc::new(|_level, _line| {})),
+            false,
+            false,
+        )
+    };
+    let one = make(Arc::clone(&first), "one");
+    let two = make(Arc::clone(&second), "two");
+
+    one.post("from one");
+    one.flush().await;
+    two.post("from two");
+    two.flush().await;
+
+    assert_eq!(first.contents(), ["from one"]);
+    assert_eq!(second.contents(), ["from two"]);
+    assert_eq!(waited.load(Ordering::SeqCst), 1);
+}
+
+/// A cancelled send gives its token back, so a later send still goes.
+#[tokio::test]
+async fn a_cancelled_send_releases_its_token() {
+    let (budget, _waited) = ticking_budget();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let running = Arc::clone(&started);
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let held_budget = budget.clone();
+    let held = tokio::spawn(async move {
+        held_budget
+            .call("held", super::BudgetClass::Post, async move {
+                running.notify_one();
+                let _ = release_rx.await;
+            })
+            .await;
+    });
+    started.notified().await;
+    held.abort();
+    let _ = held.await;
+    drop(release_tx);
+
+    assert_eq!(budget.governor.pending(), 0);
+    let result = budget
+        .call("after", super::BudgetClass::Post, async { 7_u8 })
+        .await;
+
+    assert_eq!(result, 7);
+    assert_eq!(budget.governor.pending(), 0);
+}
+
+/// Every method of the transport spends a token, so none of them can
+/// bypass the governor.
+#[tokio::test]
+async fn every_transport_call_waits_for_a_token() {
+    let (budget, waited) = ticking_budget();
+    let channel = FakeChannel::new();
+    let transport = budget.wrap(Arc::clone(&channel), "all".to_owned());
+
+    transport.send(Outgoing::plain("one")).await.unwrap();
+    transport
+        .edit("1".to_owned(), "two".to_owned())
+        .await
+        .unwrap();
+    transport
+        .edit_card(
+            "1".to_owned(),
+            crate::session::event::Card {
+                color: CardColor::Ready,
+                title: "card".to_owned(),
+                description: String::new(),
+                fields: Vec::new(),
+                footer: None,
+                pages: Vec::new(),
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    transport.delete("1".to_owned()).await.unwrap();
+    assert!(transport.fetch("1".to_owned()).await.unwrap().is_none());
+    transport
+        .react("1".to_owned(), "ok".to_owned())
+        .await
+        .unwrap();
+    transport
+        .remove_reaction("1".to_owned(), "ok".to_owned())
+        .await
+        .unwrap();
+    transport.set_archived(true).await.unwrap();
+    transport.send_typing().await.unwrap();
+
+    assert_eq!(waited.load(Ordering::SeqCst), 8);
+    assert_eq!(budget.governor.pending(), 0);
+}
+
+/// The shared helper spends exactly one token for the call it runs, which is
+/// how thread creation and the other factory calls are paced.
+#[tokio::test]
+async fn one_call_spends_one_token_and_keeps_no_pending_work() {
+    let (budget, waited) = ticking_budget();
+    let first = budget
+        .call("a", super::BudgetClass::Post, async { 1_u8 })
+        .await;
+    let second = budget
+        .call("b", super::BudgetClass::Reaction, async { 2_u8 })
+        .await;
+
+    assert_eq!((first, second), (1, 2));
+    assert_eq!(waited.load(Ordering::SeqCst), 1);
+    assert_eq!(budget.governor.pending(), 0);
+}
+
+/// A budget whose timer waits for a signal before advancing a fake clock.
+fn gated_budget() -> (ChatBudget, Arc<AtomicU64>, Arc<tokio::sync::Notify>) {
+    let config = crate::config::schema::RequestBudgetConfig {
+        rate: 1.0,
+        burst: 1.0,
+        start_rate: 1.0,
+    };
+    let micros = Arc::new(AtomicU64::new(0));
+    let start = Instant::now();
+    let clock = Arc::clone(&micros);
+    let now: Box<super::Now> =
+        Box::new(move || start + Duration::from_micros(clock.load(Ordering::SeqCst)));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let timer = Arc::clone(&notify);
+    let timer_clock = Arc::clone(&micros);
+    let sleep: Arc<BudgetSleep> = Arc::new(move |delay| {
+        let timer = Arc::clone(&timer);
+        let clock = Arc::clone(&timer_clock);
+        let advance = u64::try_from(delay.as_micros()).unwrap_or(u64::MAX);
+        Box::pin(async move {
+            timer.notified().await;
+            clock.fetch_add(advance, Ordering::SeqCst);
+        })
+    });
+    (ChatBudget::with_clock(&config, now, sleep), micros, notify)
+}
+
+/// A higher-priority call takes the next token even when a lower-priority
+/// call has been waiting for it longer. Both submit before either holds the
+/// gate, so the governor, not the order of arrival, decides who goes next.
+#[tokio::test]
+async fn a_waiting_post_is_served_before_a_waiting_typing_hint() {
+    let (budget, _clock, wake) = gated_budget();
+    let (holder_started_tx, holder_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+    let held = budget.clone();
+    let holder = tokio::spawn(async move {
+        held.call("holder", super::BudgetClass::Post, async move {
+            let _ = holder_started_tx.send(());
+            let _ = hold_rx.await;
+        })
+        .await;
+    });
+    holder_started_rx.await.unwrap();
+
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let low = {
+        let budget = budget.clone();
+        let order = Arc::clone(&order);
+        tokio::spawn(async move {
+            budget
+                .call("low", super::BudgetClass::Typing, async move {
+                    order.lock().unwrap().push("low");
+                })
+                .await;
+        })
+    };
+    let high = {
+        let budget = budget.clone();
+        let order = Arc::clone(&order);
+        tokio::spawn(async move {
+            budget
+                .call("high", super::BudgetClass::Post, async move {
+                    order.lock().unwrap().push("high");
+                })
+                .await;
+        })
+    };
+
+    for _ in 0..100 {
+        if budget.governor.pending() == 3 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(budget.governor.pending(), 3);
+
+    drop(hold_tx);
+    holder.await.unwrap();
+
+    for _ in 0..10 {
+        wake.notify_waiters();
+        tokio::task::yield_now().await;
+    }
+    low.await.unwrap();
+    high.await.unwrap();
+
+    assert_eq!(*order.lock().unwrap(), ["high", "low"]);
+    assert_eq!(budget.governor.pending(), 0);
+}
+
+/// A caller cancelled while waiting for a token leaves no queue entry behind
+/// and spends no token, so the next caller goes without an extra wait.
+#[tokio::test]
+async fn cancelling_a_waiting_send_removes_the_entry_and_spends_no_token() {
+    let (budget, clock, _wake) = gated_budget();
+    budget
+        .call("spent", super::BudgetClass::Post, async {})
+        .await;
+
+    let waiting = {
+        let budget = budget.clone();
+        tokio::spawn(async move {
+            budget
+                .call("dead", super::BudgetClass::Post, async { 1_u8 })
+                .await
+        })
+    };
+    for _ in 0..100 {
+        if budget.governor.pending() == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(budget.governor.pending(), 1);
+
+    waiting.abort();
+    let _ = waiting.await;
+    assert_eq!(budget.governor.pending(), 0);
+    assert_eq!(clock.load(Ordering::SeqCst), 0);
+
+    clock.fetch_add(1_000_000, Ordering::SeqCst);
+    let result = budget
+        .call("live", super::BudgetClass::Post, async { 7_u8 })
+        .await;
+    assert_eq!(result, 7);
+    assert_eq!(budget.governor.pending(), 0);
 }
