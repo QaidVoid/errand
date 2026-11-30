@@ -761,9 +761,17 @@ pub struct LimitsConfig {
     pub max_queue_wait_ms: u64,
     /// Hosts an attachment may be fetched from.
     ///
-    /// The URL comes from the chat service. The host is parsed out of it and
-    /// compared with these names, so a URL that only starts with an allowed
-    /// name does not pass. An empty list refuses every attachment.
+    /// The URL comes from the chat service, not from the agent. The host is
+    /// parsed out of it and compared with these names, so a URL that only
+    /// starts with an allowed name does not pass. An empty list refuses every
+    /// attachment.
+    ///
+    /// No redirect is followed: a 3xx answer is refused and its target named,
+    /// so a deliberate refetch is a separate request. The body is streamed up
+    /// to `output.maxAttachmentBytes` and read no further, because a
+    /// compromised service or a redirect can point at a private address. The
+    /// resolved address is checked before the request and pinned for it, so a
+    /// second lookup cannot reach that address.
     pub allowed_attachment_hosts: Vec<String>,
 }
 

@@ -43,6 +43,18 @@ The rest of the sandbox section, the egress broker, and its provider routes
 are rebuilt on reload, so the next session launches under them. The log names
 any changed setting that waits for a restart.
 
+## Attachment bytes
+
+The attachment URL comes from the chat service, not from the agent. The
+service, or a redirect it answers with, can point at a private address. So the
+host is parsed from the URL and matched against
+`limits.allowedAttachmentHosts`, the resolved address is checked and pinned for
+the request, and no redirect is followed. A 3xx answer is refused and its
+target named; fetching that target is a separate, deliberate request.
+
+The body is streamed only up to `output.maxAttachmentBytes` and read no
+further. The byte count is checked again once the stream ends.
+
 ## What is kept on disk
 
 Each session leaves a state directory, a record (its transcript, grants, and
