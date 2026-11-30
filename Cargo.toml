@@ -49,5 +49,6 @@ codegen-units = 1
 strip = true
 
 [dev-dependencies]
+reqwest012 = { version = "0.12", package = "reqwest", default-features = false }
 rustix = { version = "1.1.6", features = ["process"] }
 tokio = { version = "1.54.1", features = ["test-util"] }

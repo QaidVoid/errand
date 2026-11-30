@@ -31,7 +31,10 @@ use serenity::model::id::{ChannelId, MessageId};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 pub use crate::chat::budget::BudgetSleep;
-use crate::chat::budget::{BudgetClass, Decision, Governor, Now, Pending};
+use crate::chat::budget::{
+    BudgetClass, Decision, Governor, Now, Pending, ResponseCounter, ResponseObserver,
+    SharedObserver,
+};
 use crate::chat::chars::reaction;
 use crate::chat::diff::FileDiff;
 use crate::chat::diff::render_diff;
@@ -87,7 +90,18 @@ pub type ServiceError = Box<dyn std::error::Error + Send + Sync>;
 /// Marks a service failure that running the task again cannot fix, which is
 /// a response [`a_service_decision`] accepts. Anything else is worth another
 /// try.
-fn classified(error: ServiceError) -> TaskError {
+///
+/// The response is reported to `observer` before this decision is made, so a
+/// 401, 403 or 429 that reached the daemon is counted even when the decision
+/// here turns the error into a permanent failure. The original error is
+/// never replaced on the way to the caller: a 429 in particular must still
+/// reach serenity's backoff.
+pub(crate) fn classified(observer: &dyn ResponseObserver, error: ServiceError) -> TaskError {
+    if let Some(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(response))) =
+        error.downcast_ref::<serenity::Error>()
+    {
+        observer.observe(&route_of(response), response.status_code.as_u16());
+    }
     let permanent = matches!(
         error.downcast_ref::<serenity::Error>(),
         Some(serenity::Error::Http(
@@ -98,6 +112,33 @@ fn classified(error: ServiceError) -> TaskError {
         return Box::new(PermanentFailure(error.to_string()));
     }
     error
+}
+
+/// A stable key for one route, from the response serenity handed back.
+///
+/// The ids in a path identify one channel or message, not one kind of
+/// request, so every numeric segment is replaced with `{}`. The method is
+/// kept because the same path can carry more than one kind of request.
+fn route_of(response: &serenity::http::ErrorResponse) -> String {
+    let path = reqwest::Url::parse(&response.url)
+        .map(|url| {
+            url.path_segments()
+                .map(|segments| {
+                    segments
+                        .map(|segment| {
+                            if segment.parse::<u64>().is_ok() {
+                                "{}"
+                            } else {
+                                segment
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    format!("{} /{}", response.method, path.trim_start_matches('/'))
 }
 
 /// Whether that status is the service deciding about the request itself,
@@ -162,6 +203,7 @@ pub struct ChatBudget {
     sleep: Arc<BudgetSleep>,
     pressure: watch::Receiver<bool>,
     shed: Arc<AtomicUsize>,
+    observer: Arc<ResponseCounter>,
 }
 
 impl ChatBudget {
@@ -194,6 +236,7 @@ impl ChatBudget {
             sleep,
             pressure,
             shed: Arc::new(AtomicUsize::new(0)),
+            observer: Arc::new(ResponseCounter::new()),
         }
     }
 
@@ -208,6 +251,23 @@ impl ChatBudget {
     )]
     pub fn shed_typing(&self) -> usize {
         self.shed.load(Ordering::SeqCst)
+    }
+
+    /// The shared observer every classifier of this budget uses.
+    fn observer(&self) -> SharedObserver {
+        Arc::clone(&self.observer) as SharedObserver
+    }
+
+    /// The response counts this budget has observed, by route.
+    ///
+    /// See [`ResponseCounter`] for what is and is not counted. The snapshot
+    /// is a copy, so a caller can report it without holding the counter.
+    #[allow(
+        dead_code,
+        reason = "read by tests that assert on observed responses; the daemon reports these later"
+    )]
+    pub fn responses(&self) -> Arc<ResponseCounter> {
+        Arc::clone(&self.observer)
     }
 
     /// A signal that changes while the bucket is under pressure.
@@ -900,6 +960,11 @@ pub struct ChatThread<T: ThreadTransport> {
 }
 
 impl<T: ThreadTransport> ChatThread<T> {
+    /// The shared observer this thread's calls report their responses to.
+    fn observer(&self) -> SharedObserver {
+        self.budget.observer()
+    }
+
     /// A thread over `transport`, with every call paced by `budget`.
     ///
     /// The transport is wrapped before any task can hold it, so a send from
@@ -914,10 +979,13 @@ impl<T: ThreadTransport> ChatThread<T> {
         forward_thinking: bool,
     ) -> Self {
         let transport = budget.wrap(transport, thread);
+        let observer = budget.observer();
         let announcer: Arc<Announce> = {
             let transport = transport.clone();
+            let observer = Arc::clone(&observer);
             Arc::new(move |count| {
                 let transport = transport.clone();
+                let observer = Arc::clone(&observer);
                 Box::pin(async move {
                     transport
                         .send(Outgoing::plain(format!(
@@ -925,7 +993,7 @@ impl<T: ThreadTransport> ChatThread<T> {
                         )))
                         .await
                         .map(|_| ())
-                        .map_err(classified)
+                        .map_err(|error| classified(&*observer, error))
                 })
             })
         };
@@ -1059,18 +1127,21 @@ impl<T: ThreadTransport> ChatThread<T> {
         self.reset_activity();
         // A session asked for on a forge names its owner as a forge account,
         // which the chat cannot mention, so the login is written bare.
+        let observer = self.observer();
         for chunk in split_message(&logins_plainly(text), MESSAGE_LIMIT) {
             let transport = Arc::clone(&self.transport);
+            let observer = Arc::clone(&observer);
             let chunk = chunk.clone();
             self.outbox.enqueue(Box::new(move || {
                 let transport = Arc::clone(&transport);
+                let observer = Arc::clone(&observer);
                 let chunk = chunk.clone();
                 Box::pin(async move {
                     transport
                         .send(Outgoing::plain(chunk))
                         .await
                         .map(|_| ())
-                        .map_err(classified)
+                        .map_err(|error| classified(&*observer, error))
                 }) as Pin<Box<dyn Future<Output = Result<(), TaskError>> + Send>>
             }));
         }
@@ -1123,9 +1194,11 @@ impl<T: ThreadTransport> ChatThread<T> {
         self.flush_activity();
         self.reset_activity();
         let transport = Arc::clone(&self.transport);
+        let observer = self.observer();
         let card = card.clone();
         self.outbox.enqueue(Box::new(move || {
             let transport = Arc::clone(&transport);
+            let observer = Arc::clone(&observer);
             let card = card.clone();
             let said = said.clone();
             Box::pin(async move {
@@ -1133,7 +1206,7 @@ impl<T: ThreadTransport> ChatThread<T> {
                     .send(Outgoing::with_card(said, card))
                     .await
                     .map(|_| ())
-                    .map_err(classified)
+                    .map_err(|error| classified(&*observer, error))
             }) as Pin<Box<dyn Future<Output = Result<(), TaskError>> + Send>>
         }));
     }
@@ -1226,10 +1299,12 @@ impl<T: ThreadTransport> ChatThread<T> {
     fn enqueue_activity_flush(&self, opened_at: std::time::Instant) {
         let state = Arc::clone(&self.state);
         let transport = Arc::clone(&self.transport);
+        let observer = self.observer();
         let sleep = Arc::clone(&self.budget.sleep);
         self.outbox.enqueue(Box::new(move || {
             let state = Arc::clone(&state);
             let transport = Arc::clone(&transport);
+            let observer = Arc::clone(&observer);
             let sleep = Arc::clone(&sleep);
             Box::pin(async move {
                 let generation = state
@@ -1250,7 +1325,7 @@ impl<T: ThreadTransport> ChatThread<T> {
                     }
                 };
                 if !flushed && !text.is_empty() {
-                    return draw_activity(&*transport, &state, text).await;
+                    return draw_activity(&*transport, &*observer, &state, text).await;
                 }
                 Ok(())
             })
@@ -1269,7 +1344,13 @@ impl<T: ThreadTransport> ChatThread<T> {
             state.pending_activity.opened_at = None;
             std::mem::take(&mut state.pending_activity.text)
         };
-        enqueue_activity_draw(&self.transport, &self.outbox, &self.state, text);
+        enqueue_activity_draw(
+            &self.transport,
+            self.observer(),
+            &self.outbox,
+            &self.state,
+            text,
+        );
     }
 
     /// Buffers while the gateway is down and drains when it comes back.
@@ -1396,10 +1477,12 @@ impl<T: ThreadTransport> ChatThread<T> {
         self.flush_activity();
         self.reset_activity();
         let transport = Arc::clone(&self.transport);
+        let observer = self.observer();
         let name = name.to_owned();
         let caption = caption.to_owned();
         self.outbox.enqueue(Box::new(move || {
             let transport = Arc::clone(&transport);
+            let observer = Arc::clone(&observer);
             let name = name.clone();
             let bytes = bytes.clone();
             let caption = caption.clone();
@@ -1412,7 +1495,7 @@ impl<T: ThreadTransport> ChatThread<T> {
                     })
                     .await
                     .map(|_| ())
-                    .map_err(classified)
+                    .map_err(|error| classified(&*observer, error))
             })
         }));
     }
@@ -1453,9 +1536,11 @@ impl<T: ThreadTransport> ChatThread<T> {
     fn append_thought(&self, text: &str) {
         let text = text.to_owned();
         let transport = Arc::clone(&self.transport);
+        let observer = self.observer();
         let state = Arc::clone(&self.state);
         self.outbox.enqueue(Box::new(move || {
             let transport = Arc::clone(&transport);
+            let observer = Arc::clone(&observer);
             let state = Arc::clone(&state);
             let text = text.clone();
             Box::pin(async move {
@@ -1475,7 +1560,7 @@ impl<T: ThreadTransport> ChatThread<T> {
                         let sent = transport
                             .send(Outgoing::with_card(String::new(), card))
                             .await
-                            .map_err(classified)?;
+                            .map_err(|error| classified(&*observer, error))?;
                         let mut state = state.lock().expect("the thread state lock");
                         state.activity_message_id = None;
                         state.activity_text.clear();
@@ -1489,7 +1574,7 @@ impl<T: ThreadTransport> ChatThread<T> {
                         transport
                             .edit_card(id, card, last)
                             .await
-                            .map_err(classified)?;
+                            .map_err(|error| classified(&*observer, error))?;
                         true
                     }
                     Some(_) => false,
@@ -1513,9 +1598,11 @@ impl<T: ThreadTransport> ChatThread<T> {
     /// that it is going on.
     fn close_thought(&self) {
         let transport = Arc::clone(&self.transport);
+        let observer = self.observer();
         let state = Arc::clone(&self.state);
         self.outbox.enqueue(Box::new(move || {
             let transport = Arc::clone(&transport);
+            let observer = Arc::clone(&observer);
             let state = Arc::clone(&state);
             Box::pin(async move {
                 let thought = state.lock().expect("the thread state lock").thought.take();
@@ -1532,7 +1619,7 @@ impl<T: ThreadTransport> ChatThread<T> {
                 transport
                     .edit_card(id, card, last)
                     .await
-                    .map_err(classified)
+                    .map_err(|error| classified(&*observer, error))
             })
         }));
     }
@@ -1549,9 +1636,11 @@ impl<T: ThreadTransport> ChatThread<T> {
         }
         let paragraph = paragraph.to_owned();
         let transport = Arc::clone(&self.transport);
+        let observer = self.observer();
         let state = Arc::clone(&self.state);
         self.outbox.enqueue(Box::new(move || {
             let transport = Arc::clone(&transport);
+            let observer = Arc::clone(&observer);
             let state = Arc::clone(&state);
             let paragraph = paragraph.clone();
             Box::pin(async move {
@@ -1625,7 +1714,7 @@ impl<T: ThreadTransport> ChatThread<T> {
                     }
                     Ok(())
                 };
-                run.await.map_err(classified)
+                run.await.map_err(|error| classified(&*observer, error))
             })
         }));
     }
@@ -1634,14 +1723,18 @@ impl<T: ThreadTransport> ChatThread<T> {
     /// it grew since it was last drawn.
     fn close_speech(&self) {
         let transport = Arc::clone(&self.transport);
+        let observer = self.observer();
         let state = Arc::clone(&self.state);
         self.outbox.enqueue(Box::new(move || {
             let transport = Arc::clone(&transport);
+            let observer = Arc::clone(&observer);
             let state = Arc::clone(&state);
             Box::pin(async move {
                 let speech = state.lock().expect("the thread state lock").speech.take();
                 match speech {
-                    Some(speech) => finish_speech(&*transport, speech).await.map_err(classified),
+                    Some(speech) => finish_speech(&*transport, speech)
+                        .await
+                        .map_err(|error| classified(&*observer, error)),
                     None => Ok(()),
                 }
             })
@@ -1891,6 +1984,7 @@ async fn typing_loop<T: ThreadTransport>(
 /// Queues a block of activity lines for the outbox to draw in order.
 fn enqueue_activity_draw<T: ThreadTransport>(
     transport: &Arc<GovernedTransport<T>>,
+    observer: SharedObserver,
     outbox: &Outbox,
     state: &Arc<Mutex<ThreadState>>,
     text: String,
@@ -1899,9 +1993,10 @@ fn enqueue_activity_draw<T: ThreadTransport>(
     let state = Arc::clone(state);
     outbox.enqueue(Box::new(move || {
         let transport = Arc::clone(&transport);
+        let observer = Arc::clone(&observer);
         let state = Arc::clone(&state);
         let text = text.clone();
-        Box::pin(async move { draw_activity(&*transport, &state, text).await })
+        Box::pin(async move { draw_activity(&*transport, &*observer, &state, text).await })
     }));
 }
 
@@ -1909,6 +2004,7 @@ fn enqueue_activity_draw<T: ThreadTransport>(
 /// and posting a new one when it does not. Nothing in the block is dropped.
 async fn draw_activity<T: ThreadTransport + ?Sized>(
     transport: &T,
+    observer: &dyn ResponseObserver,
     state: &Mutex<ThreadState>,
     text: String,
 ) -> Result<(), TaskError> {
@@ -1944,7 +2040,7 @@ async fn draw_activity<T: ThreadTransport + ?Sized>(
         state.activity_text = pieces.last().cloned().unwrap_or_default();
         Ok(())
     };
-    run.await.map_err(classified)
+    run.await.map_err(|error| classified(observer, error))
 }
 
 #[cfg(test)]
