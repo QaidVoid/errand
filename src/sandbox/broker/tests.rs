@@ -341,6 +341,31 @@ async fn the_credential_is_put_on_at_the_broker_never_given_to_the_session() {
     broker.close();
 }
 
+/// A daemon that is no longer dumpable still starts session brokers that take
+/// the operator's credential and mint a stand-in for each one. The provider
+/// receives the credential, the session's stand-in is accepted, and a
+/// stand-in the broker did not mint is worth nothing.
+#[tokio::test]
+async fn broker_still_mints_a_stand_in_with_hardening_in_effect() {
+    let seen: Arc<Mutex<BTreeMap<String, String>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let upstream_port = start_upstream(Arc::clone(&seen), "one").await;
+    let template = template_for(upstream_port, silent());
+    let started = template
+        .start("s-hardened", None, BrokerListen::Tcp)
+        .await
+        .expect("a broker");
+    let nonce = started.nonces["zai"].clone();
+
+    assert!(!nonce.is_empty());
+    assert_ne!(nonce, "the-real-key");
+    assert_eq!(call_provider(started.port, &nonce).await, 200);
+    assert_eq!(
+        seen.lock().unwrap().get("one").map(String::as_str),
+        Some("Bearer the-real-key")
+    );
+    assert_eq!(call_provider(started.port, "not-the-nonce").await, 401);
+}
+
 /// The session's key arrives in whichever header its provider kind sends one
 /// in: `Authorization` for an OpenAI-shaped provider, `x-api-key` for an
 /// Anthropic-shaped one.
