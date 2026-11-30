@@ -157,7 +157,7 @@ pub async fn receive<F, Fut>(
     fetch_file: F,
 ) -> Outcome
 where
-    F: Fn(String) -> Fut,
+    F: Fn(String, u64) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>>,
 {
     let mut taken = Vec::new();
@@ -181,7 +181,7 @@ where
             continue;
         }
 
-        let bytes = match fetch_file(file.url.clone()).await {
+        let bytes = match fetch_file(file.url.clone(), limits.max_bytes).await {
             Ok(bytes) => bytes,
             Err(error) => {
                 refused.push(Refused {

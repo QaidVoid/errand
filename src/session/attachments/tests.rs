@@ -21,7 +21,10 @@ fn sent_as(name: &str, size: u64, content_type: Option<&str>) -> RawAttachment {
 
 const CONTENT: &[u8] = b"hello";
 
-async fn serve(_url: String) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+async fn serve(
+    _url: String,
+    _limit: u64,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     Ok(CONTENT.to_vec())
 }
 
@@ -108,9 +111,9 @@ async fn a_second_file_of_the_same_name_is_numbered_not_written_over() {
 async fn what_is_too_large_is_refused_by_its_claimed_size_before_it_is_fetched() {
     let root = project();
     let fetched = std::cell::Cell::new(0);
-    let counting = |url: String| {
+    let counting = |url: String, limit: u64| {
         fetched.set(fetched.get() + 1);
-        async move { serve(url).await }
+        async move { serve(url, limit).await }
     };
 
     let outcome = receive(
@@ -129,8 +132,7 @@ async fn what_is_too_large_is_refused_by_its_claimed_size_before_it_is_fetched()
 #[tokio::test]
 async fn a_file_that_arrives_larger_than_it_claimed_is_still_refused() {
     let root = project();
-    let oversized = |url: String| async move {
-        let _ = url;
+    let oversized = |_url: String, _limit: u64| async move {
         Ok::<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>(vec![b'x'; 5_000])
     };
 
@@ -145,6 +147,29 @@ async fn a_file_that_arrives_larger_than_it_claimed_is_still_refused() {
     assert!(outcome.taken.is_empty());
     assert!(outcome.refused[0].reason.contains("byte limit"));
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+/// The cap is passed into the fetch seam so the body can be bounded while it
+/// arrives, not only after it has been buffered.
+#[tokio::test]
+async fn the_byte_cap_reaches_the_fetcher() {
+    let root = project();
+    let seen = std::cell::Cell::new(0);
+    let fetch = |url: String, limit: u64| {
+        seen.set(limit);
+        async move { serve(url, limit).await }
+    };
+
+    let outcome = receive(
+        &[sent("notes.txt")],
+        root.path().to_str().unwrap(),
+        LIMITS,
+        fetch,
+    )
+    .await;
+
+    assert!(outcome.refused.is_empty());
+    assert_eq!(seen.get(), LIMITS.max_bytes);
 }
 
 #[tokio::test]
@@ -165,7 +190,7 @@ async fn more_files_than_allowed_leaves_the_ones_that_fit() {
 #[tokio::test]
 async fn a_file_that_cannot_be_fetched_is_reported_and_the_rest_are_kept() {
     let root = project();
-    let flaky = |url: String| async move {
+    let flaky = |url: String, _limit: u64| async move {
         if url.contains("gone") {
             Err::<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>("404".into())
         } else {
