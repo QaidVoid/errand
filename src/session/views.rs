@@ -19,6 +19,7 @@ use futures_util::future::join_all;
 
 use crate::log::{LogValue, Logger, fields, now_ms};
 use crate::session::event::{REFUSAL, ReactionOutcome, SessionEvent, SessionUsage};
+use crate::session::event_log::EventLog;
 
 /// How much of a session's output is kept for a view that attaches later.
 pub const DEFAULT_TRANSCRIPT_LIMIT: usize = 400;
@@ -183,10 +184,16 @@ fn set_reaction(
 }
 
 /// Delivers a session's output to every attached view.
+///
+/// The event log, when one is attached, is owned here: every event is
+/// appended under the fan-out's lock, before the transcript and the views see
+/// it. Nothing else holds the log, so an append and a later withdrawal cannot
+/// interleave.
 pub struct ViewFanOut {
     log: Logger,
     limit: usize,
     recorder: Option<Arc<dyn Recorder>>,
+    event_log: Option<Mutex<EventLog>>,
     now: fn() -> i64,
     inner: Mutex<Inner>,
 }
@@ -205,9 +212,19 @@ impl ViewFanOut {
             log,
             limit,
             recorder,
+            event_log: None,
             now: now_ms,
             inner: Mutex::new(Inner::default()),
         }
+    }
+
+    /// Attaches a sequenced event log owned by this fan-out.
+    ///
+    /// Every event sent afterwards is appended under the fan-out's lock, in
+    /// the order it is sent, before any view is told about it.
+    pub fn with_event_log(mut self, event_log: EventLog) -> Self {
+        self.event_log = Some(Mutex::new(event_log));
+        self
     }
 
     /// The same fan-out, reading the time from `now`.
@@ -333,9 +350,16 @@ impl ViewFanOut {
         };
         // Recorded and the audience read under one lock, so a view attaching
         // now either sees the event in its replay or live, never both and
-        // never neither.
+        // never neither. The sequenced log is written here too, before the
+        // transcript and the views, so its order matches the order events
+        // were sent in. An upload is logged as itself, with its bytes and
+        // caption, rather than as the attachment the transcript keeps.
         let views = {
             let mut inner = self.inner.lock().expect("the view fan-out lock");
+            if let Some(event_log) = &self.event_log {
+                let mut owner = event_log.lock().expect("the event log lock");
+                owner.append(event.clone());
+            }
             self.record(&mut inner, attachment.as_ref().unwrap_or(&event));
             inner.views.clone()
         };
