@@ -10,11 +10,12 @@ use crate::session::event::{
 };
 use crate::session::event_log::{
     DEFAULT_SESSION_CAP_BYTES, EventLog, EventRecord, Files, GAPS_FILENAME, META_FILENAME,
-    MemoryFiles, SEGMENT_BYTES, SEGMENT_PREFIX, SEGMENT_SUFFIX, TEST_CAP_BYTES, segment_name,
+    MemoryFiles, RECORDED_WITHDRAW_KIND, Recorded, SEGMENT_BYTES, SEGMENT_PREFIX, SEGMENT_SUFFIX,
+    TEST_CAP_BYTES, segment_name,
 };
-use crate::session::record::record_dir;
+use crate::session::record::{record_dir, withdraw_from_record};
 use crate::session::transcript::{MAX_REPLAYED, TRANSCRIPT_FILENAME, Transcript};
-use crate::session::views::{Recorder, SessionView, ViewError, ViewFanOut};
+use crate::session::views::{Recorder, SessionView, ViewError, ViewFanOut, WITHDRAWN_NOTE};
 
 fn silent() -> Logger {
     Logger::new(LogFields::new(), Arc::new(|_, _| {}))
@@ -111,12 +112,12 @@ async fn every_named_variant_gets_a_sequence_from_the_owner() {
     let seqs = records.iter().map(|record| record.seq).collect::<Vec<_>>();
     assert_eq!(seqs, (1..=8).collect::<Vec<_>>());
     for (index, record) in records.iter().enumerate() {
-        assert_eq!(record.event, events[index]);
+        assert_eq!(record.event().expect("an event"), &events[index]);
     }
     let calls = records
         .iter()
         .map(|record| {
-            serde_json::to_value(&record.event).unwrap()["call"]
+            serde_json::to_value(record.event().expect("an event")).unwrap()["call"]
                 .as_str()
                 .unwrap()
                 .to_owned()
@@ -173,10 +174,10 @@ async fn the_log_records_the_upload_and_leaves_transcript_bytes_unchanged() {
     let records = EventLog::new(Box::new(files), None).from_seq(1);
     assert_eq!(records.len(), events.len());
     for (index, record) in records.iter().enumerate() {
-        assert_eq!(record.event, events[index]);
+        assert_eq!(record.event().expect("an event"), &events[index]);
     }
     assert_eq!(
-        serde_json::to_value(&records[2].event).unwrap()["call"],
+        serde_json::to_value(records[2].event().expect("an event")).unwrap()["call"],
         "upload"
     );
 }
@@ -231,8 +232,8 @@ fn twenty_thousand_events_replay_from_several_sequences() {
         for record in &records {
             let index = record.seq - 1;
             assert_eq!(
-                record.event,
-                SessionEvent::Post {
+                record.event().expect("an event"),
+                &SessionEvent::Post {
                     text: format!("line {index}"),
                     card: None,
                 }
@@ -298,8 +299,10 @@ fn a_corrupt_line_is_skipped_and_its_neighbours_survive() {
         let record = EventRecord {
             seq,
             at: 1_000 + i64::try_from(seq).expect("a small sequence"),
-            event: SessionEvent::Thinking {
-                text: format!("thought {seq}"),
+            entry: Recorded::Event {
+                event: SessionEvent::Thinking {
+                    text: format!("thought {seq}"),
+                },
             },
         };
         let payload = serde_json::to_string(&record).expect("a record serializes");
@@ -641,9 +644,10 @@ fn a_gap_never_replaces_a_withdrawn_line() {
     let gaps_before = log.gaps_from(1);
     assert!(!gaps_before.is_empty());
 
-    let withdrawn =
-        crate::session::record::withdraw_from_record(state.to_str().expect("a path"), "m-7")
-            .expect("the withdrawal is written");
+    let state = state.to_str().expect("a path").to_owned();
+    let withdrawn = log
+        .withdraw("m-7", || withdraw_from_record(&state, "m-7"))
+        .expect("the withdrawal is written");
     assert_eq!(withdrawn.as_deref(), Some("please withdraw this"));
     let text = std::fs::read_to_string(&transcript).expect("the transcript");
     assert!(text.contains(r#""withdrawn":true"#));
@@ -652,8 +656,8 @@ fn a_gap_never_replaces_a_withdrawn_line() {
     assert_eq!(log.gaps_from(1), gaps_before, "withdrawal writes no gap");
     assert!(
         log.from_seq(1).iter().any(|record| matches!(
-            &record.event,
-            SessionEvent::Post { text, .. } if text == "still here"
+            record.event(),
+            Some(SessionEvent::Post { text, .. }) if text == "still here"
         )),
         "a later line is still in the log"
     );
@@ -686,4 +690,264 @@ fn a_segment_is_not_evicted_before_its_gap_is_written() {
     }
     assert_eq!(segment_names(&files.inner), before);
     assert!(files.inner.get(GAPS_FILENAME).is_none());
+}
+
+/// A withdrawal is an entry in the log, carrying only the message id. The
+/// transcript patch runs through the same call and its result comes back for
+/// the caller to reconcile the agent's own copy.
+#[test]
+fn a_withdrawal_is_an_entry_in_the_log() {
+    let files = MemoryFiles::new();
+    let mut log = EventLog::new(Box::new(files.clone()), None);
+    log.append(SessionEvent::Prompt {
+        author: "amelia".to_owned(),
+        text: "take this back".to_owned(),
+        id: Some("m-9".to_owned()),
+        withdrawn: false,
+        from_interface: false,
+    });
+    let patches = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let seen = patches.clone();
+    let said = log
+        .withdraw("m-9", move || {
+            seen.lock().unwrap().push("m-9".to_owned());
+            Ok(Some("take this back".to_owned()))
+        })
+        .expect("the patch ran");
+    assert_eq!(said.as_deref(), Some("take this back"));
+    assert_eq!(*patches.lock().unwrap(), ["m-9".to_owned()]);
+    log.append(SessionEvent::Post {
+        text: "a later line".to_owned(),
+        card: None,
+    });
+
+    let records = EventLog::new(Box::new(files.clone()), None).from_seq(1);
+    let seqs = records.iter().map(|record| record.seq).collect::<Vec<_>>();
+    assert_eq!(seqs, vec![1, 2, 3]);
+    assert_eq!(
+        records[1].entry,
+        Recorded::Withdraw {
+            message_id: "m-9".to_owned(),
+        }
+    );
+    assert!(records[1].event().is_none());
+    assert_eq!(
+        records[2].event().expect("the later line"),
+        &SessionEvent::Post {
+            text: "a later line".to_owned(),
+            card: None,
+        }
+    );
+    let line = String::from_utf8(
+        files
+            .get(&segment_name(1))
+            .expect("the segment holds all three entries"),
+    )
+    .expect("the segment is text");
+    assert!(line.contains(RECORDED_WITHDRAW_KIND));
+    assert!(line.contains("m-9"));
+}
+
+/// A filesystem that holds one append on a channel, so a writer can be kept
+/// in the middle of recording an event while a withdrawal and a second append
+/// are issued against the same owner.
+#[derive(Clone)]
+struct HeldWriter {
+    inner: MemoryFiles,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+    held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Files for HeldWriter {
+    fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.inner.write(name, bytes)
+    }
+
+    fn append(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        if name.starts_with(SEGMENT_PREFIX)
+            && !self.held.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let _ = self.entered.send(());
+            let receiver = self.release.lock().expect("the release lock");
+            let _ = receiver.recv();
+        }
+        self.inner.append(name, bytes)
+    }
+
+    fn read(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.inner.read(name)
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+}
+
+/// While a writer is held, neither a withdrawal nor a later append can get
+/// through. Once it is released both finish, and the log holds the first
+/// event, the withdrawal, and the later event in order. Nothing is silently
+/// missing, and a view attaching afterwards is shown the withdrawal marker
+/// rather than the words that were taken back.
+#[test]
+fn a_held_writer_serializes_a_withdrawal_and_an_append() {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let files = HeldWriter {
+        inner: MemoryFiles::new(),
+        entered: entered_tx,
+        release: Arc::new(Mutex::new(release_rx)),
+        held: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let fan = Arc::new(
+        ViewFanOut::with_recorder(silent(), 400, None)
+            .with_event_log(EventLog::new(Box::new(files.clone()), None)),
+    );
+
+    let first_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let withdraw_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let later_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let first_flag = first_done.clone();
+    let first_fan = fan.clone();
+    let first = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(first_fan.send(prompt("m-held", "the words")));
+        first_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the first writer was held");
+
+    let withdraw_flag = withdraw_done.clone();
+    let withdraw_fan = fan.clone();
+    let withdrawal = std::thread::spawn(move || {
+        let said = withdraw_fan
+            .withdraw("m-held", || Ok(Some("the words".to_owned())))
+            .expect("the patch ran");
+        withdraw_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        said
+    });
+
+    let later_flag = later_done.clone();
+    let later_fan = fan.clone();
+    let later = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(later_fan.send(SessionEvent::Post {
+                text: "a later line".to_owned(),
+                card: None,
+            }));
+        later_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(
+        !withdraw_done.load(std::sync::atomic::Ordering::SeqCst),
+        "the withdrawal waited for the log owner"
+    );
+    assert!(
+        !later_done.load(std::sync::atomic::Ordering::SeqCst),
+        "the append waited for the log owner"
+    );
+
+    let _ = release_tx.send(());
+    first.join().expect("the first writer finished");
+    assert_eq!(
+        withdrawal
+            .join()
+            .expect("the withdrawal finished")
+            .as_deref(),
+        Some("the words")
+    );
+    later.join().expect("the later append finished");
+    assert!(first_done.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(withdraw_done.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(later_done.load(std::sync::atomic::Ordering::SeqCst));
+
+    assert_held_writer_result(&files.inner, &fan);
+}
+
+/// Checks that nothing went missing and that replay shows the marker instead
+/// of the withdrawn words.
+fn assert_held_writer_result(files: &MemoryFiles, fan: &Arc<ViewFanOut>) {
+    let records = EventLog::new(Box::new(files.clone()), None).from_seq(1);
+    let seqs = records.iter().map(|record| record.seq).collect::<Vec<_>>();
+    assert_eq!(seqs, vec![1, 2, 3], "all three entries are in the log");
+    let kinds = records
+        .iter()
+        .map(|record| match &record.entry {
+            Recorded::Event { event } => match event {
+                SessionEvent::Prompt { .. } => "prompt",
+                SessionEvent::Post { .. } => "post",
+                _ => "event",
+            },
+            Recorded::Withdraw { .. } => "withdraw",
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, vec!["prompt", "withdraw", "post"]);
+    assert!(
+        EventLog::new(Box::new(files.clone()), None)
+            .gaps_from(1)
+            .is_empty(),
+        "nothing was lost to a gap"
+    );
+
+    let late = Arc::new(Texts(Mutex::new(Vec::new())));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime")
+        .block_on(fan.clone().attach(late.clone()));
+    let seen = late.0.lock().unwrap().clone();
+    let words = seen
+        .iter()
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(words.len(), 2, "the withdrawal is not replayed");
+    assert_eq!(words[0], WITHDRAWN_NOTE);
+    assert_eq!(words[1], "a later line");
+    assert!(!seen.iter().any(|line| line.contains("the words")));
+}
+
+/// What a replaying view is shown, so a withdrawn line's words can be checked.
+struct Texts(Mutex<Vec<String>>);
+
+impl SessionView for Texts {
+    fn observe<'a>(
+        &'a self,
+        event: &'a SessionEvent,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ViewError>> + Send + 'a>> {
+        self.0.lock().unwrap().push(match event {
+            SessionEvent::Prompt { text, .. }
+            | SessionEvent::Aside { text, .. }
+            | SessionEvent::Post { text, .. } => text.clone(),
+            _ => String::new(),
+        });
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn prompt(id: &str, text: &str) -> SessionEvent {
+    SessionEvent::Prompt {
+        author: "amelia".to_owned(),
+        text: text.to_owned(),
+        id: Some(id.to_owned()),
+        withdrawn: false,
+        from_interface: false,
+    }
 }
