@@ -25,6 +25,7 @@ use crate::provider::discover::Catalog;
 use crate::provider::images::{Drawn, Endpoint as ImageEndpoint};
 use crate::provider::models::AvailableModel;
 use crate::provider::speech::{Endpoint as SpeechEndpoint, Spoken};
+use crate::provider::usage::SpentAccounts;
 use crate::sandbox::Backend;
 use crate::sandbox::backend::{
     CapabilityReport, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
@@ -634,6 +635,7 @@ async fn with_daemon(
         delegate_base_url: None,
         operator_ids: None,
         unavailable: None,
+        spent_accounts: SpentAccounts::default(),
         restart: case.restart.clone(),
     });
 

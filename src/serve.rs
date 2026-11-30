@@ -70,7 +70,7 @@ use crate::provider::usage::QUOTA_TTL_MS;
 use crate::provider::usage::Quota;
 use crate::provider::usage::Window;
 use crate::provider::usage::{
-    FetchError, QuotaGate, UsageSource, is_spent, spent_message, usage_status,
+    FetchError, QuotaGate, SpentAccounts, UsageSource, is_spent, spent_message, usage_status,
 };
 use crate::provider::vision::HttpPost;
 use crate::provider::vision::image_describer;
@@ -1393,12 +1393,17 @@ async fn run(
         operator_ids.push(WEB_ACTOR.to_owned());
     }
 
+    let spent_accounts = SpentAccounts::default();
     let unavailable: Option<Unavailable> = {
         let sources = Arc::clone(&sources);
+        let spent_accounts = spent_accounts.clone();
         // Wrapping gates in Arc needs interior mutability per gate; the gates
         // are per provider and their caching is internal, so they are driven
         // through a mutex.
         Some(Arc::new(move |provider: &str| {
+            if let Some(spent) = spent_accounts.is_spent(provider) {
+                return Box::pin(async move { Some(spent) });
+            }
             let sources = Arc::clone(&sources);
             let provider = provider.to_owned();
             Box::pin(async move { refusal(&mut sources.lock().await, &provider).await })
@@ -1645,6 +1650,7 @@ async fn run(
         }),
         delegate_base_url,
         unavailable,
+        spent_accounts,
         restart: exe.as_ref().ok().map(|exe| {
             Restarter::new(
                 exe.clone(),

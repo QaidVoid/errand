@@ -529,6 +529,9 @@ pub struct SessionOptions {
     pub delegate_base_url: Option<String>,
     /// Why nothing can run yet, or none when it can.
     pub unavailable: Option<Unavailable>,
+    /// Records a provider as spent when its agent reports a permanent quota
+    /// failure, so later starts on it are refused before a sandbox opens.
+    pub spent_accounts: crate::provider::usage::SpentAccounts,
     /// Accounts that may control any session, not only their own.
     pub operator_ids: Vec<String>,
     /// Accounts the owner has invited to take part in this thread.
@@ -697,10 +700,7 @@ enum Signal {
     },
     Retry(String),
     /// The provider spent its budget, with the agent's detail.
-    QuotaSpent {
-        provider: String,
-        detail: String,
-    },
+    QuotaSpent(String),
     Dialog(DialogRequest),
     DialogTimeout,
     UnsupportedDialog,
@@ -1279,7 +1279,10 @@ impl Running {
                         })
                         .await;
                 }
-                Signal::QuotaSpent { provider, detail } => {
+                Signal::QuotaSpent(detail) => {
+                    let provider = self.provider();
+                    let message = quota_spent_line(&provider, &detail);
+                    self.options.spent_accounts.mark(&provider, message.clone());
                     self.log.warn(
                         "the provider's spend cap is exhausted",
                         &fields([
@@ -1287,7 +1290,7 @@ impl Running {
                             ("detail", LogValue::from(detail.as_str())),
                         ]),
                     );
-                    self.say(&quota_spent_line(&provider, &detail)).await;
+                    self.say(&message).await;
                     self.settle_turn(ReactionOutcome::Failed).await;
                     self.start_pending_turn().await;
                 }
@@ -2364,16 +2367,7 @@ impl Running {
             Signal::CommandRejected { command, detail }
         });
         on!(on_retry, String, Signal::Retry);
-        {
-            let commands = commands.clone();
-            let provider = self.provider();
-            handlers.on_quota_spent = Some(Box::new(move |detail: String| {
-                let _ = commands.try_send(Signal::QuotaSpent {
-                    provider: provider.clone(),
-                    detail,
-                });
-            }));
-        }
+        on!(on_quota_spent, String, Signal::QuotaSpent);
         on!(on_dialog, DialogRequest, Signal::Dialog);
         on!(on_dialog_timeout, DialogRequest, |_| Signal::DialogTimeout);
         on!(on_unsupported_dialog, String, |_| Signal::UnsupportedDialog);
