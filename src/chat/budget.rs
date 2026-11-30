@@ -147,6 +147,11 @@ impl Governor {
         }
     }
 
+    /// The current instant on the injected clock.
+    pub fn now(&self) -> Instant {
+        (self.now)()
+    }
+
     /// The sustained sends per second the bucket refills at.
     #[allow(dead_code, reason = "read by tests, not needed to pace a send")]
     pub fn rate(&self) -> f64 {

@@ -55,6 +55,21 @@ use crate::session::views::ViewError;
 /// The service expires a typing indicator after about ten seconds.
 pub const TYPING_REFRESH_MS: u64 = 8_000;
 
+/// The longest a run of tool lines waits before its block is drawn.
+///
+/// Several lines arriving in this window share one edit, so a burst of tool
+/// calls does not spend one edit a line against the service's edit limit.
+pub const ACTIVITY_COALESCE_WINDOW: Duration = Duration::from_secs(2);
+
+/// Tool lines held back for the next activity edit.
+#[derive(Default)]
+struct PendingActivity {
+    /// The lines joined by newlines, ready to be posted or edited.
+    text: String,
+    /// When the first held line arrived, or none when the buffer is empty.
+    opened_at: Option<std::time::Instant>,
+}
+
 /// The most characters a card's body may hold, as the service limits it.
 pub const CARD_DESCRIPTION_LIMIT: usize = 4_096;
 
@@ -822,6 +837,10 @@ struct ThreadState {
     reactions: HashMap<String, String>,
     activity_message_id: Option<String>,
     activity_text: String,
+    /// Lines waiting for the end of the coalescing window or the turn.
+    pending_activity: PendingActivity,
+    /// Incremented whenever pending activity is drawn early by a flush.
+    flush_generation: u64,
     typing: Option<tokio::task::JoinHandle<()>>,
     /// The run of reasoning being shown, until the agent acts.
     thought: Option<Live>,
@@ -874,6 +893,8 @@ pub struct ChatThread<T: ThreadTransport> {
     forward_thinking: bool,
     outbox: Outbox,
     state: Arc<Mutex<ThreadState>>,
+    /// The coalesced-line counter, shared with the timer task.
+    coalesced: Arc<AtomicUsize>,
 }
 
 impl<T: ThreadTransport> ChatThread<T> {
@@ -939,8 +960,11 @@ impl<T: ThreadTransport> ChatThread<T> {
                 thought: None,
                 speech: None,
                 activity_text: String::new(),
+                pending_activity: PendingActivity::default(),
+                flush_generation: 0,
                 typing: None,
             })),
+            coalesced: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -964,6 +988,18 @@ impl<T: ThreadTransport> ChatThread<T> {
     )]
     pub async fn flush(&self) {
         self.outbox.flush().await;
+    }
+
+    /// How many tool lines were folded into a later activity edit.
+    ///
+    /// The first line of a window opens a block and is not counted. Every
+    /// line that joins it before the edit goes out is one coalesced task.
+    #[allow(
+        dead_code,
+        reason = "read by tests that assert on coalescing; the daemon does not report it yet"
+    )]
+    pub fn coalesced_activity(&self) -> usize {
+        self.coalesced.load(Ordering::SeqCst)
     }
 
     /// Shows a typing indicator while the agent is working.
@@ -1009,12 +1045,15 @@ impl<T: ThreadTransport> ChatThread<T> {
         if let Some(running) = state.typing.take() {
             running.abort();
         }
+        drop(state);
+        self.flush_activity();
     }
 
     /// Posts the message, split into pieces the service will take.
     pub fn post(&self, text: &str) {
         // The agent speaking ends the current run of tool calls, so the next
         // one starts a fresh block rather than being appended below prose.
+        self.flush_activity();
         self.reset_activity();
         // A session asked for on a forge names its owner as a forge account,
         // which the chat cannot mention, so the login is written bare.
@@ -1079,6 +1118,7 @@ impl<T: ThreadTransport> ChatThread<T> {
         }
         // The agent speaking ends the current run of tool calls, so the next
         // one starts a fresh block rather than being appended below prose.
+        self.flush_activity();
         self.reset_activity();
         let transport = Arc::clone(&self.transport);
         let card = card.clone();
@@ -1146,67 +1186,88 @@ impl<T: ThreadTransport> ChatThread<T> {
         self.post(&format!("```\n{body}\n```"));
     }
 
-    /// Adds a line of tool activity, extending the current block when there
-    /// is one.
+    /// Adds a line of tool activity, drawing a run of them as one block.
     ///
-    /// A run of tool calls is one thing the agent is doing, not ten. Editing
-    /// one message keeps it as one block, and keeps a busy turn from pushing
-    /// the agent's own words off the screen.
+    /// Lines arriving inside [`ACTIVITY_COALESCE_WINDOW`] are held together
+    /// and sent in one edit when the window ends or the turn settles. The
+    /// window starts with the first line, so a slow stream keeps appearing
+    /// rather than waiting for a turn that may not end soon. The last line
+    /// of a turn flushes immediately, and every line after the first in a
+    /// window is counted as coalesced.
     pub fn append_activity(&self, line: &str) {
-        let line = line.to_owned();
-        let transport = Arc::clone(&self.transport);
+        let at = self.budget.governor.now();
+        let first = {
+            let mut state = self.state.lock().expect("the thread state lock");
+            let pending = &mut state.pending_activity;
+            let first = pending.opened_at.is_none();
+            if first {
+                pending.opened_at = Some(at);
+                line.clone_into(&mut pending.text);
+            } else {
+                pending.text.push('\n');
+                pending.text.push_str(line);
+                self.coalesced.fetch_add(1, Ordering::SeqCst);
+            }
+            first
+        };
+        if first {
+            self.enqueue_activity_flush(at);
+        }
+    }
+
+    /// Waits out a coalescing window in the outbox, then draws the block.
+    ///
+    /// The window is measured from the first line, so lines arriving during
+    /// it join the same block. A turn ending takes the block through
+    /// [`ChatThread::flush_activity`] and advances the generation, which
+    /// tells this task that its block is already on its way.
+    fn enqueue_activity_flush(&self, opened_at: std::time::Instant) {
         let state = Arc::clone(&self.state);
+        let transport = Arc::clone(&self.transport);
+        let sleep = Arc::clone(&self.budget.sleep);
         self.outbox.enqueue(Box::new(move || {
-            let transport = Arc::clone(&transport);
             let state = Arc::clone(&state);
-            let line = line.clone();
+            let transport = Arc::clone(&transport);
+            let sleep = Arc::clone(&sleep);
             Box::pin(async move {
-                let run = async {
-                    let (editable, extended) = {
-                        let state = state.lock().expect("the thread state lock");
-                        let extended = if state.activity_text.is_empty() {
-                            line.clone()
-                        } else {
-                            format!("{}\n{line}", state.activity_text)
-                        };
-                        let editable = state
-                            .activity_message_id
-                            .clone()
-                            .filter(|_| extended.encode_utf16().count() <= MESSAGE_LIMIT);
-                        (editable, extended)
-                    };
-
-                    if let Some(id) = editable {
-                        if let Err(error) = transport.edit(id, extended.clone()).await {
-                            // The block is left behind, so a retry or the next
-                            // line starts a fresh one rather than repeating
-                            // this line or failing on the same message again.
-                            let mut state = state.lock().expect("the thread state lock");
-                            state.activity_message_id = None;
-                            state.activity_text.clear();
-                            return Err(error);
-                        }
-                        state.lock().expect("the thread state lock").activity_text = extended;
-                        return Ok(());
-                    }
-
-                    // One entry can exceed a whole message on its own. Nothing is
-                    // dropped: it is split, and the block continues from the
-                    // final piece.
-                    let pieces = split_message(&line, MESSAGE_LIMIT);
-                    let mut last: Option<MessageHandle> = None;
-                    for piece in &pieces {
-                        let sent = transport.send(Outgoing::plain(piece.clone())).await?;
-                        last = Some(sent);
-                    }
+                let generation = state
+                    .lock()
+                    .expect("the thread state lock")
+                    .flush_generation;
+                let wait = ACTIVITY_COALESCE_WINDOW.saturating_sub(opened_at.elapsed());
+                sleep(wait).await;
+                let (flushed, text) = {
                     let mut state = state.lock().expect("the thread state lock");
-                    state.activity_message_id = last.map(|sent| sent.id);
-                    state.activity_text = pieces.last().cloned().unwrap_or_default();
-                    Ok(())
+                    let flushed = state.flush_generation != generation
+                        || state.pending_activity.opened_at != Some(opened_at);
+                    if flushed {
+                        (true, String::new())
+                    } else {
+                        state.pending_activity.opened_at = None;
+                        (false, std::mem::take(&mut state.pending_activity.text))
+                    }
                 };
-                run.await.map_err(classified)
+                if !flushed && !text.is_empty() {
+                    return draw_activity(&*transport, &state, text).await;
+                }
+                Ok(())
             })
         }));
+    }
+
+    /// Draws the lines held for this turn immediately, without waiting out
+    /// the rest of the window. The next piece of output needs the thread.
+    fn flush_activity(&self) {
+        let text = {
+            let mut state = self.state.lock().expect("the thread state lock");
+            if state.pending_activity.text.is_empty() {
+                return;
+            }
+            state.flush_generation += 1;
+            state.pending_activity.opened_at = None;
+            std::mem::take(&mut state.pending_activity.text)
+        };
+        enqueue_activity_draw(&self.transport, &self.outbox, &self.state, text);
     }
 
     /// Buffers while the gateway is down and drains when it comes back.
@@ -1330,6 +1391,7 @@ impl<T: ThreadTransport> ChatThread<T> {
     /// The bytes are taken by value and cloned into the queued task, so the
     /// caller keeps what it passed.
     pub fn upload(&self, name: &str, bytes: Vec<u8>, caption: &str) {
+        self.flush_activity();
         self.reset_activity();
         let transport = Arc::clone(&self.transport);
         let name = name.to_owned();
@@ -1592,6 +1654,7 @@ impl<T: ThreadTransport> ChatThread<T> {
                 let mut state = state.lock().expect("the thread state lock");
                 state.activity_message_id = None;
                 state.activity_text = String::new();
+                state.pending_activity = PendingActivity::default();
                 Ok(())
             })
         }));
@@ -1821,6 +1884,65 @@ async fn typing_loop<T: ThreadTransport>(
             }
         }
     }
+}
+
+/// Queues a block of activity lines for the outbox to draw in order.
+fn enqueue_activity_draw<T: ThreadTransport>(
+    transport: &Arc<GovernedTransport<T>>,
+    outbox: &Outbox,
+    state: &Arc<Mutex<ThreadState>>,
+    text: String,
+) {
+    let transport = Arc::clone(transport);
+    let state = Arc::clone(state);
+    outbox.enqueue(Box::new(move || {
+        let transport = Arc::clone(&transport);
+        let state = Arc::clone(&state);
+        let text = text.clone();
+        Box::pin(async move { draw_activity(&*transport, &state, text).await })
+    }));
+}
+
+/// Draws a block of activity text, extending the current message when it fits
+/// and posting a new one when it does not. Nothing in the block is dropped.
+async fn draw_activity<T: ThreadTransport + ?Sized>(
+    transport: &T,
+    state: &Mutex<ThreadState>,
+    text: String,
+) -> Result<(), TaskError> {
+    let run = async {
+        let editable = {
+            let state = state.lock().expect("the thread state lock");
+            state
+                .activity_message_id
+                .clone()
+                .filter(|_| text.encode_utf16().count() <= MESSAGE_LIMIT)
+        };
+
+        if let Some(id) = editable {
+            if let Err(error) = transport.edit(id, text.clone()).await {
+                // The block is left behind, so the next one starts a fresh
+                // message rather than failing on a message that is gone.
+                let mut state = state.lock().expect("the thread state lock");
+                state.activity_message_id = None;
+                state.activity_text.clear();
+                return Err(error);
+            }
+            state.lock().expect("the thread state lock").activity_text = text;
+            return Ok(());
+        }
+
+        let pieces = split_message(&text, MESSAGE_LIMIT);
+        let mut last: Option<MessageHandle> = None;
+        for piece in &pieces {
+            last = Some(transport.send(Outgoing::plain(piece.clone())).await?);
+        }
+        let mut state = state.lock().expect("the thread state lock");
+        state.activity_message_id = last.map(|sent| sent.id);
+        state.activity_text = pieces.last().cloned().unwrap_or_default();
+        Ok(())
+    };
+    run.await.map_err(classified)
 }
 
 #[cfg(test)]

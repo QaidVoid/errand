@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{
-    BudgetSleep, ChatBudget, ChatThread, MessageHandle, Outgoing, ServiceCall, ThreadTransport,
+    ACTIVITY_COALESCE_WINDOW, BudgetSleep, ChatBudget, ChatThread, MessageHandle, Now, Outgoing,
+    ServiceCall, ThreadTransport,
 };
 use crate::log::LogFields;
 use crate::log::Logger;
@@ -346,13 +347,15 @@ async fn activity_over_the_limit_in_utf16_units_is_not_edited() {
 }
 
 /// A run of tool calls is one thing the agent is doing, not ten messages.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn consecutive_tool_activity_edits_one_message_instead_of_posting_more() {
-    let (port, channel) = thread(false);
+    let (port, channel) = windowed_thread();
 
     port.append_activity("ran `ls`");
     port.append_activity("ran `cat`");
     port.append_activity("ran `grep`");
+    tokio::time::advance(ACTIVITY_COALESCE_WINDOW).await;
+    tokio::task::yield_now().await;
     port.flush().await;
 
     let sent = channel.records();
@@ -360,7 +363,7 @@ async fn consecutive_tool_activity_edits_one_message_instead_of_posting_more() {
     let record = sent[0].lock().unwrap();
     assert!(record.content.contains("ran `ls`"));
     assert!(record.content.contains("ran `grep`"));
-    assert_eq!(record.edits.len(), 2);
+    assert_eq!(record.edits.len(), 0);
 }
 
 /// An activity edit that failed is not retried against the same message, or
@@ -373,9 +376,11 @@ async fn a_failed_activity_edit_starts_a_fresh_block() {
     port.follow(watching);
 
     port.append_activity("ran `ls`");
+    port.set_busy(false);
     port.flush().await;
     *channel.failing_edits.lock().unwrap() = true;
     port.append_activity("ran `cat`");
+    port.set_busy(false);
     port.flush().await;
 
     *channel.failing_edits.lock().unwrap() = false;
@@ -385,23 +390,26 @@ async fn a_failed_activity_edit_starts_a_fresh_block() {
         tokio::task::yield_now().await;
     }
     port.append_activity("ran `grep`");
+    port.set_busy(false);
     port.flush().await;
 
     assert_eq!(
         channel.contents(),
-        ["ran `ls`", "ran `cat`\nran `grep`"],
-        "the retried line is posted once, in a block of its own"
+        ["ran `ls`", "ran `grep`"],
+        "a refused edit loses its block, and the next flushed line starts fresh"
     );
 }
 
 /// The agent speaking ends the block, or its words land under the tool calls.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_agent_speaking_starts_a_fresh_activity_block() {
-    let (port, channel) = thread(false);
+    let (port, channel) = windowed_thread();
 
     port.append_activity("ran `ls`");
+    port.set_busy(false);
     port.post("here is what I found");
     port.append_activity("ran `cat`");
+    port.set_busy(false);
     port.flush().await;
 
     let sent = channel.records();
@@ -421,6 +429,122 @@ async fn an_activity_line_too_long_for_one_message_is_split_not_lost() {
 
     let sent = channel.contents().join("");
     assert!(sent.contains("x".repeat(2_500).as_str()));
+}
+
+/// A thread whose coalescing window runs on a paused Tokio clock.
+///
+/// `tokio::time::advance` moves the window's deadline, so a test closes a
+/// window without sleeping in real time.
+fn windowed_thread() -> (ChatThread<FakeChannel>, Arc<FakeChannel>) {
+    let config = crate::config::schema::RequestBudgetConfig {
+        rate: 40.0,
+        burst: 10_000.0,
+        start_rate: 5.0,
+    };
+    let now: Box<Now> = Box::new(|| tokio::time::Instant::now().into_std());
+    let sleep: Arc<BudgetSleep> = Arc::new(|delay| {
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+        })
+    });
+    let budget = ChatBudget::with_clock(&config, now, sleep);
+    let channel = FakeChannel::new();
+    let port = ChatThread::new(
+        Arc::clone(&channel),
+        &budget,
+        "windowed".to_owned(),
+        Logger::new(LogFields::new(), Arc::new(|_level, _line| {})),
+        false,
+        false,
+    );
+    (port, channel)
+}
+
+/// Several tool lines in one window produce one edit holding them all.
+#[tokio::test(start_paused = true)]
+async fn tool_lines_in_one_window_become_one_edit() {
+    let (port, channel) = windowed_thread();
+
+    for line in ["ran `ls`", "ran `cat`", "ran `grep`"] {
+        port.append_activity(line);
+    }
+    assert_eq!(port.coalesced_activity(), 2);
+    tokio::time::advance(ACTIVITY_COALESCE_WINDOW).await;
+    tokio::task::yield_now().await;
+    port.flush().await;
+
+    assert_eq!(channel.contents(), ["ran `ls`\nran `cat`\nran `grep`"]);
+    assert_eq!(channel.records()[0].lock().unwrap().edits.len(), 0);
+    assert_eq!(port.coalesced_activity(), 2);
+}
+
+/// The last line of a turn flushes a pending block without waiting out the
+/// window, in time for the turn's own reply.
+#[tokio::test(start_paused = true)]
+async fn the_last_line_of_a_turn_flushes_before_its_reply() {
+    use crate::session::views::SessionView;
+
+    let (port, channel) = windowed_thread();
+    port.observe(&SessionEvent::Activity {
+        line: "read src/main.rs".to_owned(),
+        tool: None,
+    })
+    .await
+    .unwrap();
+    port.observe(&SessionEvent::Busy { busy: false })
+        .await
+        .unwrap();
+    port.observe(&SessionEvent::Post {
+        text: "done".to_owned(),
+        card: None,
+    })
+    .await
+    .unwrap();
+    port.flush().await;
+
+    assert_eq!(channel.contents(), ["read src/main.rs", "done"]);
+    assert_eq!(port.coalesced_activity(), 0);
+}
+
+/// Lines after a window has elapsed start a second edit in the same block.
+#[tokio::test(start_paused = true)]
+async fn lines_after_the_window_start_a_second_edit() {
+    let (port, channel) = windowed_thread();
+
+    port.append_activity("ran `ls`");
+    port.append_activity("ran `cat`");
+    port.set_busy(false);
+    port.flush().await;
+    assert_eq!(channel.contents(), ["ran `ls`\nran `cat`"]);
+
+    port.append_activity("ran `grep`");
+    port.append_activity("ran `find`");
+    port.set_busy(false);
+    port.flush().await;
+
+    assert_eq!(channel.contents(), ["ran `grep`\nran `find`"]);
+    assert_eq!(port.coalesced_activity(), 2);
+}
+
+/// Every line after the first in a window is counted, whether the window
+/// ended on its own or was flushed by the end of a turn.
+#[tokio::test(start_paused = true)]
+async fn every_coalesced_line_is_counted() {
+    let (port, channel) = windowed_thread();
+
+    for line in ["one", "two", "three", "four"] {
+        port.append_activity(line);
+    }
+    port.set_busy(false);
+    port.flush().await;
+    assert_eq!(channel.contents(), ["one\ntwo\nthree\nfour"]);
+    assert_eq!(port.coalesced_activity(), 3);
+
+    port.append_activity("five");
+    port.set_busy(false);
+    port.flush().await;
+    assert_eq!(channel.contents(), ["five"]);
+    assert_eq!(port.coalesced_activity(), 3);
 }
 
 #[tokio::test]
@@ -982,11 +1106,11 @@ async fn an_answer_arriving_in_paragraphs_grows_one_message() {
             line: "read src/main.rs".to_owned(),
             tool: None,
         },
+        SessionEvent::Busy { busy: false },
         SessionEvent::Post {
             text: "After the tool.".to_owned(),
             card: None,
         },
-        SessionEvent::Busy { busy: false },
     ] {
         port.observe(&event).await.unwrap();
     }
