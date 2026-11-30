@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -147,6 +148,8 @@ pub struct ChatBudget {
     governor: Arc<Governor>,
     gate: Arc<AsyncMutex<()>>,
     sleep: Arc<BudgetSleep>,
+    pressure: watch::Receiver<bool>,
+    shed: Arc<AtomicUsize>,
 }
 
 impl ChatBudget {
@@ -171,11 +174,38 @@ impl ChatBudget {
     }
 
     fn build(config: &RequestBudgetConfig, now: Box<Now>, sleep: Arc<BudgetSleep>) -> Self {
+        let governor = Arc::new(Governor::new(config, now));
+        let pressure = governor.pressure();
         Self {
-            governor: Arc::new(Governor::new(config, now)),
+            governor,
             gate: Arc::new(AsyncMutex::new(())),
             sleep,
+            pressure,
+            shed: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// How many typing tasks were shed while the bucket was under pressure.
+    ///
+    /// A task is shed either when a busy signal arrives under pressure or
+    /// when pressure begins while its typing loop is running. Posts and
+    /// thread creation are never shed.
+    #[allow(
+        dead_code,
+        reason = "read by tests that assert on shedding; the daemon does not need to report it yet"
+    )]
+    pub fn shed_typing(&self) -> usize {
+        self.shed.load(Ordering::SeqCst)
+    }
+
+    /// A signal that changes while the bucket is under pressure.
+    fn pressure_receiver(&self) -> watch::Receiver<bool> {
+        self.pressure.clone()
+    }
+
+    /// True while a queued send cannot get a token.
+    fn under_pressure(&self) -> bool {
+        *self.pressure.borrow()
     }
 
     /// Wraps a transport so each of its calls spends one token.
@@ -837,6 +867,7 @@ const LIVE_REDRAW: std::time::Duration = std::time::Duration::from_secs(3);
 /// should read as final state, not as a history of transitions.
 pub struct ChatThread<T: ThreadTransport> {
     transport: Arc<GovernedTransport<T>>,
+    budget: ChatBudget,
     log: Logger,
     forward_tool_output: bool,
     /// Whether the agent's reasoning is shown as it happens.
@@ -891,6 +922,7 @@ impl<T: ThreadTransport> ChatThread<T> {
         };
         Self {
             transport,
+            budget: budget.clone(),
             outbox: Outbox::new(
                 log.clone(),
                 announcer,
@@ -938,11 +970,20 @@ impl<T: ThreadTransport> ChatThread<T> {
     ///
     /// The service expires the indicator after about ten seconds, so holding
     /// it means repeating it. This is the only signal during a long tool loop
-    /// that the session is alive rather than stuck.
+    /// that the session is alive rather than stuck. A typing loop is shed
+    /// rather than started, or stopped once running, while the bucket is
+    /// under pressure; each shed is counted.
     pub fn set_busy(&self, busy: bool) {
         let mut state = self.state.lock().expect("the thread state lock");
         if busy {
-            if state.typing.is_some() {
+            if let Some(running) = state.typing.take()
+                && !running.is_finished()
+            {
+                state.typing = Some(running);
+                return;
+            }
+            if self.budget.under_pressure() {
+                self.budget.shed.fetch_add(1, Ordering::SeqCst);
                 return;
             }
             let transport = Arc::clone(&self.transport);
@@ -955,7 +996,13 @@ impl<T: ThreadTransport> ChatThread<T> {
                     );
                 }
             });
-            state.typing = Some(tokio::spawn(typing_loop(self.transport.clone())));
+            let shed = Arc::clone(&self.budget.shed);
+            let pressure = self.budget.pressure_receiver();
+            state.typing = Some(tokio::spawn(typing_loop(
+                Arc::clone(&self.transport),
+                pressure,
+                shed,
+            )));
             return;
         }
 
@@ -1743,18 +1790,35 @@ fn ends_thought(event: &SessionEvent) -> bool {
     }
 }
 
-/// Repeats the typing indicator for as long as the task lives.
-async fn typing_loop<T: ThreadTransport>(transport: Arc<T>) {
+/// Repeats the typing indicator until pressure arrives or the task is
+/// stopped. One shed is counted when pressure ends the loop.
+async fn typing_loop<T: ThreadTransport>(
+    transport: Arc<T>,
+    mut pressure: watch::Receiver<bool>,
+    shed: Arc<AtomicUsize>,
+) {
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(TYPING_REFRESH_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // The interval's first tick is immediate, and the ping already went out
     // when the turn started.
     tick.tick().await;
+    if *pressure.borrow_and_update() {
+        shed.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
     loop {
-        tick.tick().await;
-        // A missed refresh is cosmetic; the next tick is seconds away.
-        if transport.send_typing().await.is_err() {
-            return;
+        tokio::select! {
+            change = pressure.changed() => {
+                if change.is_err() || *pressure.borrow() {
+                    shed.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+            }
+            _ = tick.tick() => {
+                if transport.send_typing().await.is_err() {
+                    return;
+                }
+            }
         }
     }
 }
