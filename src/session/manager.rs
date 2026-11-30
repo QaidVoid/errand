@@ -867,6 +867,15 @@ impl SessionManager {
             on_model_changed: Some(on_model_changed(&self.shared.registry, &thread.id)),
             memory: self.shared.memory.clone(),
             fetch_attachment: None,
+            allowed_attachment_hosts: Arc::new(
+                self.options
+                    .config
+                    .get()
+                    .limits
+                    .allowed_attachment_hosts
+                    .clone(),
+            ),
+            fetch_http: None,
             describe_images: self.shared.describe_images.clone(),
             draw_image: self.shared.draw_image.clone(),
             speak_text: self.shared.speak_text.clone(),
@@ -1215,6 +1224,15 @@ impl SessionManager {
             on_model_changed: Some(on_model_changed(&self.shared.registry, thread_id)),
             memory: self.shared.memory.clone(),
             fetch_attachment: None,
+            allowed_attachment_hosts: Arc::new(
+                self.options
+                    .config
+                    .get()
+                    .limits
+                    .allowed_attachment_hosts
+                    .clone(),
+            ),
+            fetch_http: None,
             describe_images: self.shared.describe_images.clone(),
             draw_image: self.shared.draw_image.clone(),
             speak_text: self.shared.speak_text.clone(),
