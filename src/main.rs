@@ -398,6 +398,7 @@ fn node_stdio(level: LogLevel) -> Result<i32, ConfigError> {
     if let Err(error) = link.write_frame(&Frame::Hello {
         version: FRAME_VERSION,
         nonce,
+        applied_seq: BTreeMap::new(),
     }) {
         log.error(
             "the node could not announce itself",

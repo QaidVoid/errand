@@ -1,5 +1,6 @@
 //! Tests for the node runtime, driven by an injected control link and clock.
 
+use std::collections::BTreeMap;
 use std::io::{BufReader, Cursor};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -178,7 +179,7 @@ fn daemon_with_admission(
         chat_429: ResponseCounter::default(),
         identifies: Arc::default(),
         poll: PollSource::default(),
-        applied_seq: 0,
+        applied_seq: BTreeMap::new(),
         admission,
         log: silent(),
     };
@@ -232,6 +233,7 @@ fn attaching_a_link_announces_the_node_and_its_limits() {
             Frame::Hello {
                 version: FRAME_VERSION,
                 nonce: "node-1".to_owned(),
+                applied_seq: BTreeMap::new(),
             },
             Frame::Heartbeat {
                 version: FRAME_VERSION,
@@ -275,7 +277,7 @@ fn a_heartbeat_reports_each_producer_with_fake_state() {
         chat_429: crate::chat::budget::ResponseCounter::default(),
         identifies: Arc::clone(&identifies),
         poll: crate::node::daemon::PollSource::new(move || poll),
-        applied_seq: 0,
+        applied_seq: BTreeMap::new(),
         admission: Arc::new(Admission::new(["provider"], EgressMode::Proxy)),
         log: silent(),
     };
@@ -370,7 +372,7 @@ fn a_new_link_reports_the_same_session_and_replays_it() {
     let replay_link = buffered_link(
         &[Frame::Replay {
             version: FRAME_VERSION,
-            thread_id: "thread-1".to_owned(),
+            session: "thread-1".to_owned(),
             from_seq: 1,
         }],
         Arc::clone(&replay_written),
@@ -420,7 +422,7 @@ fn a_session_continues_while_the_link_future_is_gone_and_then_reconnects() {
     let second = buffered_link(
         &[Frame::Replay {
             version: FRAME_VERSION,
-            thread_id: "long-session".to_owned(),
+            session: "long-session".to_owned(),
             from_seq: 2,
         }],
         Arc::clone(&second_written),
@@ -538,6 +540,7 @@ fn a_hello_on_a_new_link_reannounces_the_node_without_losing_sessions() {
         &[Frame::Hello {
             version: FRAME_VERSION,
             nonce: "node-1".to_owned(),
+            applied_seq: BTreeMap::new(),
         }],
         Arc::clone(&second_written),
     );

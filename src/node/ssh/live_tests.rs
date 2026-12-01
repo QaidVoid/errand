@@ -25,6 +25,7 @@
 //! keeps running in the node runtime while the channel is gone; that seam is
 //! covered by the injected link tests in `node::daemon`.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -223,6 +224,7 @@ fn announce(argv: &[String], identity: &str, name: &str) -> Channel {
         .write(&Frame::Hello {
             version: FRAME_VERSION,
             nonce: identity.to_owned(),
+            applied_seq: BTreeMap::new(),
         })
         .expect("the Hello is written");
     let answer = channel.read().expect("the node answers its Hello");

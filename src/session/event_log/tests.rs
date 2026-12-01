@@ -11,7 +11,7 @@ use crate::session::event::{
 use crate::session::event_log::{
     DEFAULT_SESSION_CAP_BYTES, EventLog, EventRecord, FORMAT_VERSION, Files, GAPS_FILENAME,
     LEGACY_FORMAT_VERSION, META_FILENAME, MemoryFiles, RECORDED_WITHDRAW_KIND, Recorded,
-    SEGMENT_BYTES, SEGMENT_PREFIX, SEGMENT_SUFFIX, Seq, TEST_CAP_BYTES, segment_name,
+    ReplayQueue, SEGMENT_BYTES, SEGMENT_PREFIX, SEGMENT_SUFFIX, Seq, TEST_CAP_BYTES, segment_name,
 };
 use crate::session::record::{record_dir, withdraw_from_record};
 use crate::session::transcript::{MAX_REPLAYED, TRANSCRIPT_FILENAME, Transcript};
@@ -1077,4 +1077,92 @@ fn framed_records_read_with_and_without_a_version_marker() {
     let records = log.from_seq(1);
     assert_eq!(records.len(), 2);
     assert!(records.iter().all(|item| item == &record));
+}
+
+/// A small batch of replay records, so the fairness budget can be observed
+/// without filling a log.
+fn replay_records(count: u64) -> Vec<EventRecord> {
+    (1..=count)
+        .map(|seq| EventRecord {
+            seq,
+            at: 0,
+            entry: Recorded::Event {
+                event: SessionEvent::Thinking {
+                    text: format!("record {seq}"),
+                },
+            },
+        })
+        .collect()
+}
+
+/// Replay never runs ahead of live events. With a budget of four, four live
+/// events are needed before one replay record is released, and the credit is
+/// spent on that one record.
+#[test]
+fn replay_advances_once_per_four_live_events() {
+    let mut queue = ReplayQueue::new(4);
+    queue.push_back(replay_records(8));
+    assert_eq!(queue.budget(), 4);
+    assert_eq!(queue.len(), 8);
+
+    for _ in 0..3 {
+        queue.observe_live();
+        assert!(
+            queue.next_replay().is_none(),
+            "three live events are not a batch"
+        );
+    }
+    queue.observe_live();
+    let first = queue
+        .next_replay()
+        .expect("the fourth live event releases one");
+    assert_eq!(first.seq, 1);
+    assert!(queue.next_replay().is_none(), "the credit was spent");
+
+    for _ in 0..4 {
+        queue.observe_live();
+    }
+    let second = queue.next_replay().expect("a second batch releases one");
+    assert_eq!(second.seq, 2);
+    assert_eq!(queue.len(), 6);
+}
+
+/// Under a continuous stream of live events replay still advances. Each
+/// batch of `budget` live events releases exactly one record, never more, so
+/// replay cannot starve and cannot overtake new events.
+#[test]
+fn replay_keeps_advancing_under_continuous_live_events() {
+    let budget = 4;
+    let live_events = 80;
+    let mut queue = ReplayQueue::new(budget);
+    queue.push_back(replay_records(
+        u64::try_from(live_events).expect("a small count"),
+    ));
+
+    let mut released = Vec::new();
+    for _ in 0..live_events {
+        queue.observe_live();
+        if let Some(record) = queue.next_replay() {
+            released.push(record.seq);
+        }
+    }
+
+    let expected = (1..=20).collect::<Vec<u64>>();
+    assert_eq!(
+        released, expected,
+        "one replay record per batch of live events"
+    );
+    assert_eq!(queue.len(), 60, "the remaining records are still queued");
+}
+
+/// A budget of zero would never spend a credit, so it reads as one and replay
+/// advances after a single live event.
+#[test]
+fn a_zero_budget_still_releases_one_record_per_live_event() {
+    let mut queue = ReplayQueue::new(0);
+    assert_eq!(queue.budget(), 1);
+    queue.push_back(replay_records(3));
+    queue.observe_live();
+    assert_eq!(queue.next_replay().map(|record| record.seq), Some(1));
+    assert!(queue.next_replay().is_none());
 }

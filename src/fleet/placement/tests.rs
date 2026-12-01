@@ -1,5 +1,6 @@
 //! Tests for static placement, driven by fake nodes and scripted answers.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use super::{ConfiguredNode, Dial, PlacementFailure, Placer, SessionLink};
@@ -142,6 +143,7 @@ impl Dial for FakeDial {
             Frame::Hello {
                 version: FRAME_VERSION,
                 nonce: "node".to_owned(),
+                applied_seq: BTreeMap::new(),
             }
         } else {
             answers.remove(0)
@@ -168,6 +170,7 @@ fn the_first_node_admits_the_start() {
     let dial = FakeDial::with(vec![Frame::Hello {
         version: FRAME_VERSION,
         nonce: "node".to_owned(),
+        applied_seq: BTreeMap::new(),
     }]);
     let placer = Placer::new(fleet(&["build-1", "build-2"]).as_ref(), &dial, silent());
 
@@ -191,6 +194,7 @@ fn a_rejection_retries_the_next_node_and_reports_the_reason() {
         Frame::Hello {
             version: FRAME_VERSION,
             nonce: "node".to_owned(),
+            applied_seq: BTreeMap::new(),
         },
     ]);
     let placer = Placer::new(fleet(&["build-1", "build-2"]).as_ref(), &dial, silent());
@@ -262,6 +266,7 @@ fn a_rejection_does_not_leave_a_phantom_session() {
         Frame::Hello {
             version: FRAME_VERSION,
             nonce: "node".to_owned(),
+            applied_seq: BTreeMap::new(),
         },
     ]);
     let placer = Placer::new(fleet(&["build-1", "build-2"]).as_ref(), &dial, silent());

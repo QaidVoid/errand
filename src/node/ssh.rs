@@ -13,6 +13,7 @@
     reason = "the head that drives the link arrives in later work"
 )]
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -484,6 +485,7 @@ impl<P: Process> SshSession<P> {
         let frame = Frame::Hello {
             version: FRAME_VERSION,
             nonce: self.identity.fingerprint().to_owned(),
+            applied_seq: BTreeMap::new(),
         };
         let mut link = StdioLink::new(std::io::empty(), self.process.stdin());
         link.write_frame(&frame).map_err(|error| SshError::Io {
