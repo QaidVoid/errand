@@ -305,6 +305,56 @@ fn configuration_names_the_no_redirect_rule_and_the_streaming_cap() {
 }
 
 #[test]
+fn configuration_documents_the_session_link_overflow_policy() {
+    let text = std::fs::read_to_string(repo_root().join("docs/operations/configuration.md"))
+        .expect("the configuration page is readable");
+    let section = text
+        .split_once("## Session link queue bounds\n")
+        .map(|(_, rest)| rest)
+        .expect("the session link queue section is present")
+        .split_once("\n## ")
+        .map(|(body, _)| body)
+        .expect("the session link queue section ends before the next heading");
+
+    assert!(section.is_ascii(), "the queue text must be ASCII only");
+    assert!(
+        !section.contains('\u{2014}'),
+        "the queue text must not use em-dashes"
+    );
+
+    let lower = section.to_ascii_lowercase();
+    for word in lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        assert!(
+            !looks_like_identifier(word),
+            "the queue text must not carry identifier {word:?}"
+        );
+    }
+
+    let prose = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    for fact in [
+        "at most 256 events and 4 MiB",
+        "A session never waits for the link",
+        "two event classes: durable and live display",
+        "A durable event changes the conversation or its recorded state",
+        "A live display event presents current state",
+        "the queue reports an overflow and counts it once",
+        "A live display event is dropped on overflow and counted",
+        "replay brings it back later from the sequenced log",
+        "closes the link to that session",
+        "the head relies on replay from the sequenced log to recover it",
+        "The sequenced log keeps every event whatever its class",
+    ] {
+        assert!(
+            prose.contains(fact),
+            "the queue text must state {fact:?}, got: {section}"
+        );
+    }
+}
+
+#[test]
 fn configuration_documents_the_forge_poll_guarantee() {
     let text = std::fs::read_to_string(repo_root().join("docs/operations/configuration.md"))
         .expect("the configuration page is readable");
