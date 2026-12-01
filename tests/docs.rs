@@ -630,6 +630,56 @@ fn event_log_documents_segments_caps_and_replay() {
 }
 
 #[test]
+fn fleet_documents_the_head_and_node_split() {
+    let text = std::fs::read_to_string(repo_root().join("docs/operations/fleet.md"))
+        .expect("the fleet page is readable");
+
+    assert!(text.is_ascii(), "the fleet text must be ASCII only");
+    assert!(
+        !text.contains('\u{2014}'),
+        "the fleet text must not use em-dashes"
+    );
+
+    let lower = text.to_ascii_lowercase();
+    for word in lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        assert!(
+            !looks_like_identifier(word),
+            "the fleet text must not carry identifier {word:?}"
+        );
+    }
+
+    let prose = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for fact in [
+        "A deployment splits into two roles",
+        "The head holds the chat token",
+        "The node holds the provider keys and runs the sessions",
+        "Role validation enforces the boundary when the configuration is read",
+        "A head requires chat and refuses every `agent.providers.<name>.credential`",
+        "A node refuses chat and requires at least one provider credential",
+        "the forced command `errand node stdio`",
+        "The node's standard output carries one JSON frame per line and nothing else",
+        "Every node log line goes to stderr",
+        "The ssh runner opens no control socket and forwards nothing",
+        "an errand-owned `known_hosts` file in the state directory",
+        "`ServerAliveInterval=15` and `ServerAliveCountMax=3`",
+        "The node is the final admitter",
+        "A `Rejected` answer records that node's reason and moves to the next",
+        "the node's advertised caps",
+        "the fleet's summed cap",
+        "`errand fleet status` reports from the head's local registry only",
+        "No node is contacted, so the report still answers with every node down",
+    ] {
+        assert!(
+            prose.contains(fact),
+            "the fleet text must state {fact:?}, got: {text}"
+        );
+    }
+}
+
+#[test]
 fn every_exported_item_says_what_it_is() {
     let root = repo_root();
     let mut undocumented = Vec::new();
