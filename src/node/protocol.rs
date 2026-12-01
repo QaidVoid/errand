@@ -1,0 +1,255 @@
+//! The versioned frames a head and a node exchange over the link.
+//!
+//! A frame says what should happen to a session or reports what happened in
+//! one. It carries names, identifiers, counts and event data, and nothing
+//! else. A chat token, a provider credential, an address, a header and an
+//! egress setting all stay on the side that owns them: the head keeps chat,
+//! the node keeps provider routes, and neither sends them across the link.
+//! That boundary is structural, so a frame has no field to put any of them
+//! in, rather than a rule a sender has to remember.
+//!
+//! Every frame carries a version. A reader can refuse a frame it does not
+//! understand instead of treating new bytes as an older message.
+
+use serde::{Deserialize, Serialize};
+
+use crate::session::event::SessionEvent;
+
+/// The version written into every new frame.
+pub const FRAME_VERSION: u8 = 1;
+
+/// What a session is started with, as the node needs to see it.
+///
+/// The provider here is a name the node looks up in its own routes. It is not
+/// a credential, an address or a header: those never leave the node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Spec {
+    /// The project the agent works in.
+    pub project: String,
+    /// The model the session asked for.
+    pub model: String,
+    /// The name of the provider the node must use.
+    pub provider: String,
+    /// The first thing said to the session.
+    pub initial_prompt: String,
+}
+
+/// The capacity a node says it can carry, as plain counts.
+///
+/// Only the three admission bounds cross the link. A node judges egress and
+/// routes from its own configuration, so neither appears here.
+#[expect(
+    clippy::struct_field_names,
+    reason = "the names carry the admission keys they stand for"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Limits {
+    /// Turns the node may run at once.
+    pub max_concurrent_turns: u32,
+    /// Sessions the node may hold at once.
+    pub max_live_sessions: u32,
+    /// Prompts the node may queue at once.
+    pub max_queue_length: u32,
+}
+
+/// Why a start was refused, without naming anything the node must keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RejectReason {
+    /// The node has no route under the name the start gave.
+    UnknownProvider,
+    /// The session cannot run under the node's own egress rules.
+    NonProxyEgress,
+    /// The node has no room for another session.
+    AtCapacity,
+}
+
+/// Why a range of a session's events cannot be replayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GapReason {
+    /// The log dropped the events to keep under a cap.
+    Cap,
+    /// The events were lost before a restart.
+    Restart,
+    /// An event could not be written to the log.
+    WriteFailure,
+}
+
+/// Why a node is no longer on the link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LostReason {
+    /// The link went away while the node was running.
+    Disconnected,
+    /// The node stopped on purpose.
+    Shutdown,
+}
+
+/// How the link treats one session event.
+///
+/// The sequenced log keeps every event whatever its class, so a live display
+/// event that has to be dropped under link pressure can still be recovered by
+/// replay. The class decides what may be dropped on the link, not what the
+/// log records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionViewClass {
+    /// The event changes the conversation or its durable state, so the link
+    /// must carry it and a gap has to be reported if it cannot.
+    Durable,
+    /// The event is a presentation of current state, so the link may drop it
+    /// under overflow and let replay bring it back later.
+    Live,
+}
+
+/// The class of one event, decided by what the event means.
+///
+/// A conversation, its result and its recorded state are durable. Progress
+/// lines, turn markers and the current busy, waiting and agent counts are
+/// display state: they describe a moment rather than add to the history.
+#[must_use]
+pub fn class_of(event: &SessionEvent) -> SessionViewClass {
+    match event {
+        SessionEvent::Thinking { .. }
+        | SessionEvent::Activity { .. }
+        | SessionEvent::Waiting { .. }
+        | SessionEvent::Busy { .. }
+        | SessionEvent::BackgroundAgents { .. } => SessionViewClass::Live,
+        SessionEvent::Post { .. }
+        | SessionEvent::Prompt { .. }
+        | SessionEvent::Aside { .. }
+        | SessionEvent::Notice { .. }
+        | SessionEvent::Question { .. }
+        | SessionEvent::Reply { .. }
+        | SessionEvent::ToolResult { .. }
+        | SessionEvent::Delegation { .. }
+        | SessionEvent::Diff { .. }
+        | SessionEvent::Attachment { .. }
+        | SessionEvent::Upload { .. }
+        | SessionEvent::Usage { .. }
+        | SessionEvent::Reaction { .. }
+        | SessionEvent::BeginTurn { .. }
+        | SessionEvent::Close { .. } => SessionViewClass::Durable,
+    }
+}
+
+/// One message on the link between a head and a node.
+///
+/// The tag names the message and every variant carries its own format
+/// version. Descriptions of why something failed are enumerated rather than
+/// written as free text, so nothing the node owns can ride along in one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Frame {
+    /// Asks a node to start a session under the given spec.
+    Start {
+        /// The format version of this frame.
+        version: u8,
+        /// The thread the session belongs to.
+        thread_id: String,
+        /// What the session starts with.
+        spec: Spec,
+    },
+    /// Refuses a start, with the reason the node found.
+    Rejected {
+        /// The format version of this frame.
+        version: u8,
+        /// The thread whose start was refused.
+        thread_id: String,
+        /// Why the start was refused.
+        reason: RejectReason,
+    },
+    /// Announces a node and the nonce it will sign frames with.
+    Hello {
+        /// The format version of this frame.
+        version: u8,
+        /// The nonce that identifies this node on the link.
+        nonce: String,
+    },
+    /// Reports how much work and history a node is carrying.
+    Heartbeat {
+        /// The format version of this frame.
+        version: u8,
+        /// Sessions currently running on the node.
+        sessions: u32,
+        /// Prompts waiting for a turn.
+        queue: u32,
+        /// Sequences the node has that the head has not applied.
+        bytes_behind: u64,
+        /// Invalid chat responses counted on the head.
+        chat_429: u64,
+        /// Provider rate-limit responses counted on the node.
+        provider_429: u64,
+        /// Gateway identifies counted on the head.
+        identify_count: u64,
+        /// Forge polls counted on the head.
+        poll_count: u64,
+        /// Forge polls that found no change, counted on the head.
+        not_modified_count: u64,
+        /// The node's own admission bounds.
+        limits: Limits,
+    },
+    /// Reports a range of sequences that can no longer be replayed.
+    Gap {
+        /// The format version of this frame.
+        version: u8,
+        /// The thread whose stream has a hole.
+        thread_id: String,
+        /// The first sequence that is gone.
+        from_seq: u64,
+        /// The last sequence that is gone.
+        to_seq: u64,
+        /// Why the range is gone.
+        reason: GapReason,
+    },
+    /// Takes back a message that was sent to a thread.
+    Withdraw {
+        /// The format version of this frame.
+        version: u8,
+        /// The thread the message belonged to.
+        thread_id: String,
+        /// The id the chat service gave the message.
+        message_id: String,
+    },
+    /// Asks for a thread's events from one sequence onwards.
+    Replay {
+        /// The format version of this frame.
+        version: u8,
+        /// The thread whose events are wanted.
+        thread_id: String,
+        /// The first sequence to send.
+        from_seq: u64,
+    },
+    /// Carries one sequenced event from a session.
+    Event {
+        /// The format version of this frame.
+        version: u8,
+        /// The thread the event belongs to.
+        thread_id: String,
+        /// The event's place in the session's stream.
+        seq: u64,
+        /// What the session reported.
+        event: SessionEvent,
+    },
+    /// Tells the other side that the link is closing.
+    Shutdown {
+        /// The format version of this frame.
+        version: u8,
+    },
+    /// Reports that a node is no longer reachable.
+    NodeLost {
+        /// The format version of this frame.
+        version: u8,
+        /// How the node was lost.
+        reason: LostReason,
+    },
+}
+
+#[cfg(test)]
+mod tests;

@@ -40,6 +40,7 @@ mod lock;
 mod log;
 mod memory;
 mod net;
+mod node;
 mod provider;
 mod sandbox;
 mod serve;
