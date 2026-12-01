@@ -678,6 +678,96 @@ fn withdraw_reaches_the_runtime_and_the_recorded_event() {
     );
 }
 
+/// A withdrawn line keeps its sequence and carries the withdrawn mark, and
+/// the later line still arrives after it. A head showing the record replaces
+/// the marked text with the withdrawal note, so the words never come back.
+#[test]
+fn replay_after_a_withdrawal_never_shows_the_words_and_keeps_the_later_line() {
+    let ops = Arc::new(FakeOps::default());
+    let (daemon, _) = daemon(Arc::clone(&ops), Arc::new(AtomicI64::new(1)));
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let first = buffered_link(
+        &[Frame::Start {
+            version: FRAME_VERSION,
+            thread_id: "thread-1".to_owned(),
+            spec: spec(),
+        }],
+        Arc::clone(&written),
+    );
+    daemon.attach_link(first).expect("the first link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+
+    ops.pending.lock().expect("the pending lock").extend([
+        SessionEvent::Prompt {
+            author: "amelia".to_owned(),
+            text: "the words".to_owned(),
+            id: Some("message-1".to_owned()),
+            withdrawn: false,
+            from_interface: false,
+        },
+        SessionEvent::Busy { busy: true },
+    ]);
+    daemon.advance();
+    assert_eq!(daemon.sessions()[0].events, 3);
+
+    let second = buffered_link(
+        &[Frame::Withdraw {
+            version: FRAME_VERSION,
+            thread_id: "thread-1".to_owned(),
+            message_id: "message-1".to_owned(),
+        }],
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    daemon
+        .attach_link(second)
+        .expect("the second link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+    assert_eq!(
+        ops.withdrawn.lock().expect("the withdrawn lock").as_slice(),
+        &[("thread-1".to_owned(), "message-1".to_owned())]
+    );
+
+    let replay_written = Arc::new(Mutex::new(Vec::new()));
+    let replay = buffered_link(&[replay_request(1)], Arc::clone(&replay_written));
+    daemon
+        .attach_link(replay)
+        .expect("the replay link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+
+    let sent = frames(&replay_written);
+    assert_eq!(event_seqs(&sent), vec![1, 2, 3]);
+    let replayed: Vec<SessionEvent> = sent
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Event { event, .. } => Some(event.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        replayed[1],
+        SessionEvent::Prompt {
+            author: "amelia".to_owned(),
+            text: "the words".to_owned(),
+            id: Some("message-1".to_owned()),
+            withdrawn: true,
+            from_interface: false,
+        },
+        "the withdrawal was not applied in sequence order: {replayed:?}"
+    );
+    assert_eq!(replayed[2], SessionEvent::Busy { busy: true });
+    let shown = match &replayed[1] {
+        SessionEvent::Prompt {
+            text, withdrawn, ..
+        }
+        | SessionEvent::Aside {
+            text, withdrawn, ..
+        } => crate::session::views::shown_text(*withdrawn, text),
+        _ => panic!("the withdrawn line was not a prompt or aside"),
+    };
+    assert_ne!(shown, "the words", "the withdrawn words were posted again");
+    assert_eq!(shown, crate::session::views::WITHDRAWN_NOTE);
+}
+
 #[test]
 fn shutdown_ends_every_session_and_stops_the_runtime() {
     let ops = Arc::new(FakeOps::default());
