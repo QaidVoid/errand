@@ -9,8 +9,11 @@
 //! The sequenced log remains the durable record, and the recorder still runs
 //! synchronously in the fan-out's existing delivery, so nothing here changes
 //! when an event is logged or written to the transcript. Event classes come
-//! from the link protocol: under overflow a live display event is dropped,
-//! while a durable event is reported so replay can recover it.
+//! from the link protocol: under overflow a live display event is dropped and
+//! counted, while a durable event closes the queue and is reported so replay
+//! can recover it. The queue holds at most a named number of events and a
+//! named number of bytes, so neither a busy turn nor a large upload can pin
+//! unbounded memory on the node.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -25,6 +28,63 @@ use crate::session::views::{SessionView, ViewError};
 
 /// Events held for one session before the writer drains them.
 pub const DEFAULT_QUEUE_LIMIT: usize = 256;
+
+/// Bytes held for one session before the writer drains them.
+///
+/// Four MiB bounds the memory a session can pin while the node-level writer
+/// is behind, including the bytes of an upload it has not sent yet.
+pub const DEFAULT_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Charge for the fields of an event that do not grow with its payload.
+const EVENT_OVERHEAD: usize = 64;
+
+/// Estimates the memory an event holds while it waits in a queue.
+///
+/// A large upload dominates the bound, and long posts are next. Measuring the
+/// lengths of the fields avoids serializing an event, which would allocate a
+/// second copy of an upload on the session's path.
+fn queued_bytes(event: &SessionEvent) -> usize {
+    let payload = match event {
+        SessionEvent::Post { text, card } => {
+            text.len()
+                + card.as_ref().map_or(0, |card| {
+                    card.title.len()
+                        + card.description.len()
+                        + card
+                            .fields
+                            .iter()
+                            .map(|field| field.name.len() + field.value.len())
+                            .sum::<usize>()
+                        + card.footer.as_ref().map_or(0, String::len)
+                        + card
+                            .pages
+                            .iter()
+                            .map(|page| page.label.len() + page.description.len())
+                            .sum::<usize>()
+                })
+        }
+        SessionEvent::Prompt { text, .. }
+        | SessionEvent::Aside { text, .. }
+        | SessionEvent::Notice { text, .. }
+        | SessionEvent::Thinking { text }
+        | SessionEvent::Activity { line: text, .. } => text.len(),
+        SessionEvent::Question { text, title, .. } => text.len() + title.len(),
+        SessionEvent::Reply { text, command, .. } => text.len() + command.len(),
+        SessionEvent::ToolResult { result } => result.output.len() + result.name.len(),
+        SessionEvent::Delegation { delegated } => delegated.question.len(),
+        SessionEvent::Diff { body, .. } => body.len(),
+        SessionEvent::Attachment { name, .. } => name.len(),
+        SessionEvent::Upload { bytes, .. } => bytes.len(),
+        SessionEvent::Waiting { text } => text.as_ref().map_or(0, String::len),
+        SessionEvent::Reaction { message_id, .. } => message_id.len(),
+        SessionEvent::Usage { .. }
+        | SessionEvent::Busy { .. }
+        | SessionEvent::BackgroundAgents { .. }
+        | SessionEvent::BeginTurn { .. }
+        | SessionEvent::Close { .. } => 0,
+    };
+    EVENT_OVERHEAD.saturating_add(payload)
+}
 
 /// A queue of events waiting for the node-level writer.
 ///
@@ -42,23 +102,29 @@ pub struct LinkQueue {
 /// What the two halves of a queue share.
 #[derive(Debug)]
 struct QueueState {
-    pending: VecDeque<SessionEvent>,
+    pending: VecDeque<(SessionEvent, usize)>,
     limit: usize,
+    byte_limit: usize,
+    queued_bytes: usize,
     overflow: usize,
     closed: bool,
 }
 
 impl LinkQueue {
-    /// Creates a queue that holds at most `limit` events.
+    /// Creates a queue with explicit event and byte bounds.
     ///
-    /// A limit of zero would drop every event, so it reads as one.
+    /// Zero bounds would drop every event, so each reads as one.
     #[must_use]
-    pub fn new(limit: usize) -> Self {
+    pub fn with_limits(limit: usize, byte_limit: usize) -> Self {
         let limit = limit.max(1);
+        let byte_limit = byte_limit.max(1);
+        let capacity = limit.min(DEFAULT_QUEUE_LIMIT);
         Self {
             state: Arc::new(Mutex::new(QueueState {
-                pending: VecDeque::with_capacity(limit),
+                pending: VecDeque::with_capacity(capacity),
                 limit,
+                byte_limit,
+                queued_bytes: 0,
                 overflow: 0,
                 closed: false,
             })),
@@ -67,10 +133,19 @@ impl LinkQueue {
         }
     }
 
-    /// Creates a queue with the default bound.
+    /// Creates a queue that holds at most `limit` events, with a generous
+    /// byte bound so the event bound is the one that decides.
+    ///
+    /// A limit of zero would drop every event, so it reads as one.
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self::with_limits(limit, usize::MAX)
+    }
+
+    /// Creates a queue with the default bounds.
     #[must_use]
     pub fn with_default_limit() -> Self {
-        Self::new(DEFAULT_QUEUE_LIMIT)
+        Self::with_limits(DEFAULT_QUEUE_LIMIT, DEFAULT_QUEUE_BYTES)
     }
 
     /// Takes the sending half used by a view.
@@ -97,7 +172,8 @@ impl LinkQueue {
                 if state.closed {
                     return None;
                 }
-                if let Some(event) = state.pending.pop_front() {
+                if let Some((event, bytes)) = state.pending.pop_front() {
+                    state.queued_bytes -= bytes;
                     return Some(event);
                 }
             }
@@ -111,7 +187,12 @@ impl LinkQueue {
     /// woken for, without waiting for another event.
     #[must_use]
     pub fn drain(&self) -> Vec<SessionEvent> {
-        std::mem::take(&mut self.state.lock().expect("the link queue lock").pending).into()
+        let mut state = self.state.lock().expect("the link queue lock");
+        state.queued_bytes = 0;
+        std::mem::take(&mut state.pending)
+            .into_iter()
+            .map(|(event, _)| event)
+            .collect()
     }
 
     /// Takes at most `limit` events waiting now, leaving the rest queued.
@@ -122,7 +203,11 @@ impl LinkQueue {
     pub fn drain_up_to(&self, limit: usize) -> Vec<SessionEvent> {
         let mut state = self.state.lock().expect("the link queue lock");
         let count = limit.min(state.pending.len());
-        state.pending.drain(..count).collect()
+        let drained = state.pending.drain(..count).collect::<Vec<_>>();
+        for (_, bytes) in &drained {
+            state.queued_bytes -= bytes;
+        }
+        drained.into_iter().map(|(event, _)| event).collect()
     }
 
     /// How many events are waiting.
@@ -141,7 +226,10 @@ impl LinkQueue {
         self.len() == 0
     }
 
-    /// How many events were refused because the queue was full.
+    /// How many events were refused because a bound was reached.
+    ///
+    /// An overflow is counted once, whether it was a live event that was
+    /// dropped or a durable event that closed the link.
     #[must_use]
     pub fn overflow_count(&self) -> usize {
         self.state.lock().expect("the link queue lock").overflow
@@ -159,14 +247,23 @@ impl LinkQueue {
                 .expect("the link queue lock")
                 .pending
                 .front(),
-            Some(SessionEvent::Attachment { .. })
+            Some((SessionEvent::Attachment { .. }, _))
         )
     }
 
-    /// Whether `close` has been called on the shared queue.
+    /// Whether the queue is closed to further events.
+    ///
+    /// A durable overflow closes the queue so the writer stops sending and
+    /// the head relies on replay instead.
+    #[must_use]
+    pub fn closed(&self) -> bool {
+        self.state.lock().expect("the link queue lock").closed
+    }
+
+    /// Whether the queue is closed to further events.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.state.lock().expect("the link queue lock").closed
+        self.closed()
     }
 
     /// Waits until an event is queued or the queue is closed.
@@ -202,17 +299,23 @@ impl LinkSender {
     /// Copies an event into the queue and returns without waiting for the
     /// writer.
     ///
-    /// Returns false when the queue is full. The caller decides what the
-    /// class of a refused event requires: a durable event must be reported
-    /// so replay can recover it, while a live display event may be dropped.
+    /// Returns false when either bound is reached or the queue is closed. A
+    /// refused event is counted once. The caller decides what its class
+    /// requires: a durable event must be reported so replay can recover it,
+    /// while a live display event may be dropped.
     #[must_use]
     pub fn try_send(&self, event: SessionEvent) -> bool {
+        let bytes = queued_bytes(&event);
         let mut state = self.state.lock().expect("the link queue lock");
-        if state.pending.len() >= state.limit {
+        if state.closed
+            || state.pending.len() >= state.limit
+            || bytes > state.byte_limit.saturating_sub(state.queued_bytes)
+        {
             state.overflow += 1;
             return false;
         }
-        state.pending.push_back(event);
+        state.queued_bytes += bytes;
+        state.pending.push_back((event, bytes));
         drop(state);
         self.arriving.notify_one();
         self.wake.notify_waiters();
@@ -247,10 +350,10 @@ impl LinkView {
         }
     }
 
-    /// Creates a view and the queue its writer drains, with a named bound.
+    /// Creates a view and the queue its writer drains, with named bounds.
     #[must_use]
-    pub fn paired(limit: usize) -> (Self, LinkQueue) {
-        let queue = LinkQueue::new(limit);
+    pub fn paired(limit: usize, byte_limit: usize) -> (Self, LinkQueue) {
+        let queue = LinkQueue::with_limits(limit, byte_limit);
         (Self::new(&queue), queue)
     }
 }
@@ -264,13 +367,27 @@ impl SessionView for LinkView {
         let result = if accepted || class_of(event) == SessionViewClass::Live {
             Ok(())
         } else {
-            Err(Box::new(std::io::Error::other(
-                "the link queue is full and the event must be replayed",
-            )) as ViewError)
+            self.sender.close();
+            Err(Box::new(LinkOverflow) as ViewError)
         };
         Box::pin(std::future::ready(result))
     }
 }
+
+/// The reason the link stopped carrying a session's events.
+///
+/// A durable event could not be queued, so the head must replay it from the
+/// sequenced log rather than expect it on the live link.
+#[derive(Debug)]
+struct LinkOverflow;
+
+impl std::fmt::Display for LinkOverflow {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the link queue overflowed and the event must be replayed")
+    }
+}
+
+impl std::error::Error for LinkOverflow {}
 
 #[cfg(test)]
 mod tests;
