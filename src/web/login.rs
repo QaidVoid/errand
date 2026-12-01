@@ -264,10 +264,15 @@ impl Logins {
             active.remove(&token);
             return None;
         }
-        let chat = self.live.get().chat;
+        let may_act = self
+            .live
+            .get()
+            .chat
+            .as_ref()
+            .is_some_and(|chat| is_permitted(chat, &login.visitor.id));
         Some(Signed {
             visitor: login.visitor.clone(),
-            may_act: login.member && is_permitted(&chat, &login.visitor.id),
+            may_act: login.member && may_act,
         })
     }
 

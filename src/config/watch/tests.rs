@@ -113,7 +113,14 @@ fn a_file_that_says_something_impossible_is_refused_rather_than_applied() {
 
     assert!(matches!(outcome, Reloaded::Rejected(_)), "{outcome:?}");
     assert_eq!(live.get().agent.model.as_deref(), Some("first"));
-    assert_eq!(live.get().chat.channel_id, "chan");
+    assert_eq!(
+        live.get()
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .channel_id,
+        "chan"
+    );
 }
 
 /// An edit naming a provider the installed kage reserves would end every

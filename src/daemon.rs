@@ -663,9 +663,8 @@ impl Daemon {
             .config
             .get()
             .chat
-            .operator_user_ids
-            .iter()
-            .any(|id| id == author_id)
+            .as_ref()
+            .is_some_and(|chat| chat.operator_user_ids.iter().any(|id| id == author_id))
     }
 
     /// Answers `!drain`, `!undrain`, and `!restart`, for an operator.
@@ -1991,7 +1990,7 @@ pub async fn probe_sandbox(
     log: &Logger,
 ) -> Result<CapabilityReport, StartError> {
     let report = sandbox.probe().await?;
-    for line in render_startup_report(&report, &inert_settings(config), Some(&config.chat)) {
+    for line in render_startup_report(&report, &inert_settings(config), config.chat.as_ref()) {
         log.info(&line, &fields([]));
     }
 

@@ -18,6 +18,7 @@ use crate::chat::inbound::{InboundDecision, RawMessage};
 use crate::chat::threads::ChatBudget;
 use crate::config::live::LiveConfig;
 use crate::config::schema::Config;
+use crate::config::schema::RequestBudgetConfig;
 use crate::config::schema::SandboxBackend;
 use crate::config::validate::validate_config;
 use crate::log::{LogFields, LogLevel, Logger};
@@ -557,6 +558,10 @@ impl Default for DaemonCase {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture wires every injected transport the daemon needs"
+)]
 async fn with_daemon(
     case: DaemonCase,
     run: impl FnOnce(&Harness) -> Pin<Box<dyn Future<Output = ()> + '_>>,
@@ -638,7 +643,15 @@ async fn with_daemon(
         unavailable: None,
         spent_accounts: SpentAccounts::default(),
         restart: case.restart.clone(),
-        chat_budget: Arc::new(ChatBudget::new(&config.get().chat.request_budget)),
+        chat_budget: Arc::new(ChatBudget::new(
+            &config
+                .get()
+                .chat
+                .as_ref()
+                .map_or_else(RequestBudgetConfig::default, |chat| {
+                    chat.request_budget.clone()
+                }),
+        )),
     });
 
     let harness = Harness {
@@ -1890,7 +1903,7 @@ fn an_open_allowlist_is_reported_as_the_decision_it_is() {
             kage_providers: KageProviders::default(),
         },
         &[],
-        Some(&config.chat),
+        config.chat.as_ref(),
     )
     .join("\n");
 
@@ -1920,7 +1933,7 @@ fn startup_report_names_budget() {
             kage_providers: KageProviders::default(),
         },
         &[],
-        Some(&config.chat),
+        config.chat.as_ref(),
     )
     .join("\n");
 
@@ -2600,7 +2613,11 @@ async fn a_change_to_the_file_reaches_a_decision_the_daemon_already_made() {
 
                 // The file is edited to make them an operator.
                 let mut edited = harness.config.get();
-                edited.chat.operator_user_ids = vec![stranger.to_owned()];
+                edited
+                    .chat
+                    .as_mut()
+                    .expect("the test configuration has chat")
+                    .operator_user_ids = vec![stranger.to_owned()];
                 assert!(harness.config.replace(edited), "the change was not applied");
 
                 harness

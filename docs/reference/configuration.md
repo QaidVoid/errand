@@ -31,13 +31,13 @@ The fully resolved configuration the daemon runs on.
 
 ## chat
 
-Chat connection and who may drive the bot.
+Chat connection and who may drive the bot, or none when this daemon serves no chat channel and starts no gateway.  The whole section is optional. When it is present, token, channelId and allowedUserIds are all required, since a partial gateway cannot be started. Without it, answers go to the web view and forge threads.
 
 | field | type | default | what it does |
 | --- | --- | --- | --- |
-| `token` | `string` | required | Bot token. Secret. Never enters a sandbox. At least 8 bytes, so it can be scrubbed from what is posted. |
-| `channelId` | `string` | required | The single channel the daemon serves. Everything else is ignored. |
-| `allowedUserIds` | `string[]` | required | Accounts permitted to drive sessions. Must not be empty. |
+| `token` | `string` | none | Bot token. Secret. Never enters a sandbox. At least 8 bytes, so it can be scrubbed from what is posted. |
+| `channelId` | `string` | none | The single channel the daemon serves. Everything else is ignored. |
+| `allowedUserIds` | `string[]` | none | Accounts permitted to drive sessions. Must not be empty. |
 | `blockedUserIds` | `string[]` | none | Accounts refused before anything else is considered. |
 | `operatorUserIds` | `string[]` | none | Accounts that may control any session, not only their own. |
 | `startOnMention` | `boolean` | `false` | Require a message to mention the bot before it starts a session. |
@@ -229,7 +229,7 @@ How much of the agent's activity reaches the thread.
 
 ## web
 
-The local web interface.  Absent means no listener at all. The address it binds to is always checked rather than trusted. Without `login` that address is the whole access control; with it, changing anything takes a Discord login.
+The local web interface.  Absent means no listener at all. The address it binds to is always checked rather than trusted. Without `login` that address is the whole access control; with it, changing anything takes a Discord login. A `login` needs the chat section, since membership is checked through the bot there.
 
 | field | type | default | what it does |
 | --- | --- | --- | --- |

@@ -113,7 +113,12 @@ impl Default for RequestBudgetConfig {
     }
 }
 
-/// Chat connection and who may drive the bot.
+/// Chat connection and who may drive the bot, or none when this daemon serves
+/// no chat channel and starts no gateway.
+///
+/// The whole section is optional. When it is present, token, channelId and
+/// allowedUserIds are all required, since a partial gateway cannot be
+/// started. Without it, answers go to the web view and forge threads.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatConfig {
@@ -756,7 +761,8 @@ pub struct OutputConfig {
 ///
 /// Absent means no listener at all. The address it binds to is always checked
 /// rather than trusted. Without `login` that address is the whole access
-/// control; with it, changing anything takes a Discord login.
+/// control; with it, changing anything takes a Discord login. A `login` needs
+/// the chat section, since membership is checked through the bot there.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebConfig {
@@ -914,8 +920,9 @@ pub struct StorageRoot {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
-    /// Chat connection and who may drive the bot.
-    pub chat: ChatConfig,
+    /// Chat connection and who may drive the bot, or none when this daemon
+    /// serves no chat channel and starts no gateway.
+    pub chat: Option<ChatConfig>,
     /// Which model the agent talks to, and the credential it reaches it with.
     pub agent: AgentConfig,
     /// How a session reaches its forge, GitHub or a Forgejo instance, or none

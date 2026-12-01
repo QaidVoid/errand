@@ -83,7 +83,9 @@ pub fn secret_values(config: &Config) -> Vec<String> {
             values.push(value.to_owned());
         }
     };
-    hold(Some(&config.chat.token));
+    if let Some(chat) = &config.chat {
+        hold(Some(&chat.token));
+    }
     if let Some(forge) = &config.forge {
         hold(Some(&forge.token));
     }
