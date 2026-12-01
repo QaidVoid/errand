@@ -1,18 +1,21 @@
 //! Tests for the fair node-level writer.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
 use super::{FrameSink, LinkWriter};
+use crate::log::{LogFields, Logger};
 use crate::node::protocol::FRAME_VERSION;
 use crate::node::protocol::Frame;
 use crate::session::event::SessionEvent;
 use crate::session::event_log::{EventRecord, Recorded};
-use crate::session::link_view::{LinkQueue, LinkSender};
+use crate::session::link_view::{LinkQueue, LinkSender, LinkView};
+use crate::session::views::ViewFanOut;
 
 /// A frame reduced to what the tests need to see.
 #[derive(Debug, Clone, PartialEq)]
@@ -314,6 +317,7 @@ async fn a_sleeping_sink_does_not_block_enqueue() {
     let entered = Arc::new(Notify::new());
     let sleeping = SleepingSink {
         entered: Arc::clone(&entered),
+        received: Arc::new(Mutex::new(Vec::new())),
     };
     let running = tokio::spawn(async move {
         let mut writer = writer;
@@ -379,17 +383,135 @@ async fn a_slow_writer_keeps_event_order() {
     assert_eq!(texts, ["event-0", "event-1", "event-2"]);
 }
 
-/// A sink that sleeps on each frame, standing in for a slow socket.
+/// Delay each frame stands in for on a slow socket.
+const DRAIN_SLEEP: Duration = Duration::from_millis(500);
+
+/// Sends one batch through a fan-out and reports how long the caller waited.
+async fn send_turn(fan: &ViewFanOut, texts: &[&str]) -> Duration {
+    let started = Instant::now();
+    for text in texts {
+        fan.send(post(text)).await;
+    }
+    started.elapsed()
+}
+
+/// Collects frames at the far end while sleeping on each send.
 struct SleepingSink {
     entered: Arc<Notify>,
+    received: Arc<Mutex<Vec<Sent>>>,
 }
 
 impl FrameSink for SleepingSink {
-    fn send(&mut self, _frame: Frame) -> Result<(), String> {
-        self.entered.notify_one();
-        std::thread::sleep(Duration::from_millis(500));
+    fn send(&mut self, frame: Frame) -> Result<(), String> {
+        self.entered.notify_waiters();
+        std::thread::sleep(DRAIN_SLEEP);
+        self.received
+            .lock()
+            .expect("the received frame lock")
+            .push(sent(frame));
         Ok(())
     }
+}
+
+/// A fan-out that stamps the record with a fixed time.
+fn fixed_fan() -> ViewFanOut {
+    let log = Logger::new(LogFields::new(), Arc::new(|_level, _line| {}));
+    ViewFanOut::new(log).with_clock(|| 0)
+}
+
+/// A view that waits for the sink, standing in for a link in the fan-out.
+struct BlockingView {
+    entered: Arc<Notify>,
+}
+
+impl crate::session::views::SessionView for BlockingView {
+    fn observe<'a>(
+        &'a self,
+        _event: &'a SessionEvent,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<(), crate::session::views::ViewError>> + Send + 'a>,
+    > {
+        let entered = Arc::clone(&self.entered);
+        Box::pin(async move {
+            entered.notify_waiters();
+            tokio::time::sleep(DRAIN_SLEEP).await;
+            Ok(())
+        })
+    }
+}
+
+/// Times a turn with a slow writer behind it, then times the same turn with
+/// no link view attached. The two must agree within one drain sleep, while
+/// the frames still reach the far end in the order sent. A view that blocks
+/// inside the fan-out is timed too, to show this test would catch a stall.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sleeping_writer_does_not_change_turn_wall_time() {
+    const TURN: [&str; 3] = ["first", "second", "third"];
+    let quiet = send_turn(&fixed_fan(), &TURN).await;
+
+    let blocking = Arc::new(fixed_fan());
+    let entered = Arc::new(Notify::new());
+    let waiting = blocking
+        .clone()
+        .attach(Arc::new(BlockingView {
+            entered: Arc::clone(&entered),
+        }))
+        .await;
+    let slow_view = send_turn(&blocking, &TURN).await;
+    waiting.detach();
+    assert!(
+        slow_view >= DRAIN_SLEEP,
+        "a view that waits inside the fan-out must show up in the turn: {slow_view:?}"
+    );
+
+    let (view, queue) = LinkView::paired(16, usize::MAX);
+    let fan = Arc::new(fixed_fan());
+    let attached = fan.clone().attach(Arc::new(view)).await;
+    let sender = queue.sender();
+    let mut writer = LinkWriter::new();
+    writer.add("thread", queue.clone());
+
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let sink = SleepingSink {
+        entered: Arc::clone(&entered),
+        received: Arc::clone(&received),
+    };
+    let running = tokio::spawn(async move {
+        let mut writer = writer;
+        let mut sink = sink;
+        writer.run(&mut sink).await
+    });
+
+    let busy = send_turn(&fan, &TURN).await;
+    assert_eq!(queue.len(), TURN.len());
+    assert!(
+        busy < quiet + DRAIN_SLEEP,
+        "the turn waited for the sleeping writer: {busy:?} versus {quiet:?}"
+    );
+
+    sender.close();
+    let result = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("the writer must finish draining");
+    assert!(result.is_ok(), "the writer task must not fail");
+
+    let frames = received.lock().expect("the received frame lock").clone();
+    assert_eq!(frames.len(), TURN.len());
+    assert_eq!(
+        frames
+            .iter()
+            .map(|item| match &item.kind {
+                Kind::Post(text) => text.as_str(),
+                _ => panic!("expected a post"),
+            })
+            .collect::<Vec<_>>(),
+        TURN
+    );
+    assert_eq!(
+        frames.iter().map(|item| item.seq).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    attached.detach();
 }
 
 /// A sink that records frames after a short sleep on each one.
