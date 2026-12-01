@@ -2020,6 +2020,24 @@ fn startup_report_names_the_role() {
         node.role,
     );
     assert_eq!(node_lines.first().map(String::as_str), Some("ROLE: node"));
+
+    let combined = config_with(&json!({}));
+    assert_eq!(combined.role, Role::Combined);
+    let combined_lines = render_startup_report(
+        &CapabilityReport {
+            backend: SandboxBackend::Bailey,
+            gaps: Vec::new(),
+            notes: Vec::new(),
+            kage_providers: KageProviders::default(),
+        },
+        &[],
+        combined.chat.as_ref(),
+        combined.role,
+    );
+    assert_eq!(
+        combined_lines.first().map(String::as_str),
+        Some("ROLE: combined")
+    );
 }
 
 #[test]

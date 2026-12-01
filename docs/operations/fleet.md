@@ -7,9 +7,10 @@ crosses to a node, and no provider key reaches a head.
 
 ## The two roles
 
-`config.role` is either `head` or `node`. Omitting it keeps the older shape,
-with both a gateway and a session runtime in one daemon, so an existing
-configuration keeps working. Setting it makes the split explicit.
+`config.role` is `combined`, `head` or `node`. A combined daemon runs the
+session runtime and, when chat is configured, the gateway, which is the shape
+every existing configuration has. It is the default, so a file that names no
+role keeps working. Setting `head` or `node` makes the split explicit.
 
 A head holds chat, the gateway, the thread index, the forge poller and the
 node registry. It constructs no session runtime and starts no sandbox. A node

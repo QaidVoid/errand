@@ -6,11 +6,12 @@
     "role": {
       "type": "string",
       "enum": [
+        "combined",
         "head",
         "node"
       ],
-      "default": "head",
-      "description": "Which half of the deployment this daemon serves. Omitted means `head`, the shape existing configurations already have with chat present."
+      "default": "combined",
+      "description": "Which part of the deployment this daemon serves. `combined` is one daemon that runs sessions and, when chat is configured, the gateway, the shape existing configurations already have. `head` and `node` split the two."
     },
     "fleet": {
       "type": "object",

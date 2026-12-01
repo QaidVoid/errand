@@ -48,11 +48,20 @@ fn problems_contain(raw: &Value, needle: &str) -> bool {
 }
 
 #[test]
-fn role_defaults_to_the_head_shape_of_existing_configurations() {
-    let config = validate_config(&valid(json!({}))).expect("a minimal file resolves");
+fn an_omitted_role_keeps_the_combined_shape_of_existing_configurations() {
+    let config = validate_config(&valid(json!({})))
+        .expect("an existing file with chat and a provider key resolves");
 
-    assert_eq!(config.role, Role::Head);
-    assert_eq!(config.role.to_string(), "head");
+    assert_eq!(config.role, Role::Combined);
+    assert!(config.chat.is_some());
+}
+
+#[test]
+fn a_file_can_name_the_combined_role() {
+    let config = validate_config(&valid(json!({ "role": "combined" })))
+        .expect("an explicit combined role resolves");
+
+    assert_eq!(config.role, Role::Combined);
 }
 
 /// The head half of the split: chat present, no provider key.
@@ -110,7 +119,8 @@ fn a_head_with_a_provider_credential_is_refused() {
 
     assert!(
         problems.iter().any(|problem| problem
-            .contains("config.role is head, which refuses agent.providers.anthropic.credential")),
+            .contains("config.role is head, which refuses agent.providers.anthropic.credential")
+            && problem.contains("set config.role to combined")),
         "{problems:?}"
     );
 }
@@ -191,11 +201,11 @@ fn an_explicit_head_without_chat_is_refused() {
 fn an_unknown_role_is_refused() {
     assert!(problems_contain(
         &valid(json!({ "role": "gateway" })),
-        "config.role must be one of head, node"
+        "config.role must be one of combined, head, node"
     ));
     assert!(problems_contain(
         &valid(json!({ "role": 7 })),
-        "config.role must be one of head, node"
+        "config.role must be one of combined, head, node"
     ));
 }
 

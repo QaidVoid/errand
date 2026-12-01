@@ -2806,11 +2806,10 @@ pub fn forge_deprecations(parsed: &Value) -> Vec<String> {
     ]
 }
 
-/// Whether this daemon starts sessions. An omitted role keeps the shape
-/// existing files had, with both a gateway and a session runtime; only an
-/// explicit head gives the session runtime up.
-fn starts_sessions(raw: &Map<String, Value>, role: Role) -> bool {
-    role != Role::Head || !raw.contains_key("role")
+/// Whether this daemon starts sessions. Only a head gives the session
+/// runtime up.
+fn starts_sessions(role: Role) -> bool {
+    role != Role::Head
 }
 
 /// Checks the coupling between the role and the chat and credential sections.
@@ -2818,17 +2817,15 @@ fn starts_sessions(raw: &Map<String, Value>, role: Role) -> bool {
 /// Called after each section is read so a file that violates several rules
 /// reports all of them in one pass. A head holds chat but no provider key;
 /// a node holds a provider key but no chat. A file that omits the role keeps
-/// the shape it always had, since the default is there for existing files.
+/// the combined shape it always had, so nothing is checked for it.
 fn validate_role(
     raw: &Map<String, Value>,
     role: Role,
     agent: &AgentConfig,
     problems: &mut Problems,
 ) {
-    if !raw.contains_key("role") {
-        return;
-    }
     match role {
+        Role::Combined => {}
         Role::Head => {
             if !raw.contains_key("chat") {
                 problems.add(
@@ -2846,8 +2843,9 @@ fn validate_role(
                     if definition.get("credential").is_some() {
                         problems.add(format!(
                             "config.role is head, which refuses \
-                             agent.providers.{name}.credential: remove the credential, or set \
-                             config.role to node and keep it there"
+                             agent.providers.{name}.credential: remove the credential, set \
+                             config.role to node and keep it there, or set config.role to \
+                             combined to run chat and sessions in one daemon"
                         ));
                     }
                 }
@@ -2891,14 +2889,14 @@ pub fn validate_config(parsed: &Value) -> Result<Config, ConfigError> {
         raw,
         "role",
         parse_role,
-        "head, node",
+        "combined, head, node",
         Role::default(),
         "config",
         &mut problems,
     );
     let fleet = validate_fleet(raw, &mut problems);
     let chat = validate_chat(raw, &mut problems);
-    let agent = validate_agent(raw, starts_sessions(raw, role), &mut problems);
+    let agent = validate_agent(raw, starts_sessions(role), &mut problems);
     let forge = validate_forge(raw, &mut problems);
     let project_root = directory(raw, "projectRoot", &mut problems);
     let state_dir = directory(raw, "stateDir", &mut problems);
@@ -3026,6 +3024,7 @@ fn is_egress_host(value: &str) -> bool {
 
 fn parse_role(value: &str) -> Option<Role> {
     match value {
+        "combined" => Some(Role::Combined),
         "head" => Some(Role::Head),
         "node" => Some(Role::Node),
         _ => None,

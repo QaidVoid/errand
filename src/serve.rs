@@ -976,7 +976,7 @@ pub(crate) fn check_no_provider_credentials(
     log.error(
         &format!(
             "a head must not hold a provider credential: {}; move the provider definition to a \
-             node",
+             node, or set config.role to combined to run chat and sessions in one daemon",
             detail.join(" and ")
         ),
         &fields([]),

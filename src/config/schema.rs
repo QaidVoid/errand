@@ -11,35 +11,30 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use serde_json::Map;
 
-/// Which half of a deployment this daemon runs as.
+/// Which part of a deployment this daemon runs as.
 ///
 /// A head holds chat and routes sessions to nodes; a node runs sessions and
 /// holds the provider credentials. The two roles split the credentials so no
-/// host holds both chat and provider keys.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// host holds both chat and provider keys. A file that names no role keeps
+/// the single-daemon shape it always had.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
+    /// Runs sessions and, when chat is configured, the gateway, in one
+    /// daemon. It is the default, so existing files that name no role keep
+    /// working.
+    #[default]
+    Combined,
     /// Holds chat and dispatches sessions to nodes.
     Head,
     /// Runs sessions without ever seeing chat.
     Node,
 }
 
-#[expect(
-    clippy::derivable_impls,
-    reason = "the default is a documented choice about existing configurations"
-)]
-impl Default for Role {
-    fn default() -> Self {
-        // Existing configurations describe a head: they carry chat. Default
-        // to that shape so adding this field changes nothing for them.
-        Role::Head
-    }
-}
-
 impl std::fmt::Display for Role {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Role::Combined => write!(f, "combined"),
             Role::Head => write!(f, "head"),
             Role::Node => write!(f, "node"),
         }
@@ -1009,8 +1004,10 @@ pub struct NodeConfig {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
-    /// Which half of the deployment this daemon serves. Omitted means `head`,
-    /// the shape existing configurations already have with chat present.
+    /// Which part of the deployment this daemon serves. `combined` is one
+    /// daemon that runs sessions and, when chat is configured, the gateway,
+    /// the shape existing configurations already have. `head` and `node`
+    /// split the two.
     pub role: Role,
     /// The nodes a head may place sessions on, or none when no fleet is
     /// configured. Inert on a node, which is described by its own file.

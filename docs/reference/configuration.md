@@ -26,7 +26,7 @@ The fully resolved configuration the daemon runs on.
 
 | field | type | default | what it does |
 | --- | --- | --- | --- |
-| `role` | `Role` | `"head"` | Which half of the deployment this daemon serves. Omitted means `head`, the shape existing configurations already have with chat present. |
+| `role` | `Role` | `"combined"` | Which part of the deployment this daemon serves. `combined` is one daemon that runs sessions and, when chat is configured, the gateway, the shape existing configurations already have. `head` and `node` split the two. |
 | `projectRoot` | `string` | required | Absolute path under which every session's project directory lives. |
 | `stateDir` | `string` | required | Where per-session state directories are created on the host.  Neither this nor `projectRoot` may sit inside the other. A session may write both, and the transcript is kept beside this directory precisely so that it cannot. |
 

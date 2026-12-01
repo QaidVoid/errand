@@ -90,6 +90,7 @@ fn a_head_with_a_provider_credential_in_config_is_refused() {
         line.contains("move the provider definition to a node"),
         "{line}"
     );
+    assert!(line.contains("set config.role to combined"), "{line}");
 }
 
 /// A credential can reach a head through its environment without appearing in
@@ -217,6 +218,35 @@ fn head_config() -> crate::config::schema::Config {
         "stateDir": "/tmp/s",
     }))
     .expect("a head with no credential resolves")
+}
+
+/// A file that names no role is the single daemon existing deployments run:
+/// it holds chat and the provider keys together, so the head's refusal must
+/// not apply to it.
+#[test]
+fn a_combined_daemon_keeps_its_provider_credentials() {
+    let config = validate_config(&json!({
+        "chat": { "token": "chat-token", "channelId": "c", "allowedUserIds": ["u"] },
+        "agent": {
+            "provider": "gateway",
+            "providers": {
+                "gateway": {
+                    "baseUrl": "https://gateway.example/v1",
+                    "credentialName": "GATEWAY_API_KEY",
+                    "credential": "provider-secret",
+                    "models": [{ "id": "m" }],
+                },
+            },
+        },
+        "projectRoot": "/tmp/p",
+        "stateDir": "/tmp/s",
+    }))
+    .expect("a file without a role resolves");
+    let env = BTreeMap::from([("GATEWAY_API_KEY".to_owned(), "provider-secret".to_owned())]);
+
+    assert_eq!(config.role, Role::Combined);
+    let (result, lines) = checked_head_with_lines(&config, &env);
+    assert!(result.is_ok(), "{lines:?}");
 }
 
 /// Runs the startup check with a captured log and returns its exit and one

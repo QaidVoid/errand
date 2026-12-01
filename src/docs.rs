@@ -355,7 +355,7 @@ fn defaults_table() -> BTreeMap<&'static str, Value> {
         "allowedAttachmentHosts": defaults::ALLOWED_ATTACHMENT_HOSTS,
     });
     BTreeMap::from([
-        ("root/role", Value::from("head")),
+        ("root/role", Value::from("combined")),
         ("fleet/epoch", Value::from(defaults::FLEET_EPOCH)),
         ("node/limits", node_limits),
         (
@@ -665,7 +665,9 @@ fn json_type(type_: &str, sections: &[Section]) -> Value {
             "type": "object",
             "additionalProperties": { "type": "string" },
         }),
-        "Role" => json!({ "type": "string", "enum": ["head", "node"], "default": "head" }),
+        "Role" => {
+            json!({ "type": "string", "enum": ["combined", "head", "node"], "default": "combined" })
+        }
         "SandboxBackend" => json!({ "type": "string", "enum": ["podman", "bailey", "incus"] }),
         "NetworkMode" => json!({ "type": "string", "enum": ["restricted", "none"] }),
         "ForgeKind" => json!({ "type": "string", "enum": ["github", "forgejo"] }),
