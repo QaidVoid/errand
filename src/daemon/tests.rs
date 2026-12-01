@@ -642,6 +642,7 @@ async fn with_daemon(
         operator_ids: None,
         unavailable: None,
         spent_accounts: SpentAccounts::default(),
+        provider429: crate::provider::usage::Provider429Counter::default(),
         restart: case.restart.clone(),
         chat_budget: Arc::new(ChatBudget::new(
             &config

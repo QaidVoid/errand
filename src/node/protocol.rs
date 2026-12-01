@@ -54,6 +54,16 @@ pub struct Limits {
     pub max_queue_length: u32,
 }
 
+/// How much of a session's log the head has not applied yet.
+///
+/// The log numbers its records from one, so a head that has applied one
+/// sequence is behind by every record after it. A head that is ahead of the
+/// node, which a resumed session can make, is never behind.
+#[must_use]
+pub fn bytes_behind(last_seq: u64, applied_seq: u64) -> u64 {
+    last_seq.saturating_sub(applied_seq)
+}
+
 /// Why a start was refused, without naming anything the node must keep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -176,6 +186,8 @@ pub enum Frame {
     Heartbeat {
         /// The format version of this frame.
         version: u8,
+        /// The configured name this node reports itself under.
+        node: String,
         /// Sessions currently running on the node.
         sessions: u32,
         /// Prompts waiting for a turn.

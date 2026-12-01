@@ -195,6 +195,7 @@ fn frames() -> Vec<Frame> {
         },
         Frame::Heartbeat {
             version: FRAME_VERSION,
+            node: "node".to_owned(),
             sessions: 1,
             queue: 2,
             bytes_behind: 3,
@@ -252,6 +253,7 @@ fn allowed_keys() -> &'static [&'static str] {
         "initialPrompt",
         "reason",
         "nonce",
+        "node",
         "sessions",
         "queue",
         "bytesBehind",

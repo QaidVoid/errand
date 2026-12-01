@@ -6,13 +6,16 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use super::{
-    Admission, AdmissionRules, Clock, DriveOutcome, Link, NodeDaemon, NodeDaemonOptions, SessionOps,
+    Admission, AdmissionRules, Clock, DriveOutcome, Link, NodeDaemon, NodeDaemonOptions,
+    PollSource, SessionOps,
 };
+use crate::chat::budget::{ResponseCounter, ResponseObserver};
 use crate::config::schema::{Config, EgressMode, NetworkMode};
 use crate::config::validate::validate_config;
 use crate::log::{LogFields, Logger};
 use crate::node::protocol::{FRAME_VERSION, Frame, Limits, RejectReason, Spec};
 use crate::node::stdio::StdioLink;
+use crate::provider::usage::Provider429Counter;
 use crate::session::event::{NoticeLevel, SessionEvent};
 
 fn limits() -> Limits {
@@ -171,6 +174,11 @@ fn daemon_with_admission(
         clock: clock(at),
         ops,
         limits: limits(),
+        provider429: Provider429Counter::default(),
+        chat_429: ResponseCounter::default(),
+        identifies: Arc::default(),
+        poll: PollSource::default(),
+        applied_seq: 0,
         admission,
         log: silent(),
     };
@@ -227,6 +235,7 @@ fn attaching_a_link_announces_the_node_and_its_limits() {
             },
             Frame::Heartbeat {
                 version: FRAME_VERSION,
+                node: "node-1".to_owned(),
                 sessions: 0,
                 queue: 0,
                 bytes_behind: 0,
@@ -239,6 +248,68 @@ fn attaching_a_link_announces_the_node_and_its_limits() {
             },
         ]
     );
+}
+
+/// A heartbeat reads its counters from the producers injected into the node.
+#[test]
+fn a_heartbeat_reports_each_producer_with_fake_state() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let counter = Provider429Counter::default();
+    counter.increment();
+    counter.increment();
+    let identifies = Arc::new(AtomicU64::new(4));
+    let now = Arc::new(AtomicI64::new(1));
+    let poll = crate::issues::poll::PollCounters {
+        poll_count: 5,
+        not_modified_count: 6,
+        ..Default::default()
+    };
+    let options = NodeDaemonOptions {
+        nonce: "node-1".to_owned(),
+        clock: clock(Arc::clone(&now)),
+        ops: Arc::new(FakeOps::default()),
+        limits: limits(),
+        provider429: counter,
+        chat_429: crate::chat::budget::ResponseCounter::default(),
+        identifies: Arc::clone(&identifies),
+        poll: crate::node::daemon::PollSource::new(move || poll),
+        applied_seq: 0,
+        admission: Arc::new(Admission::new(["provider"], EgressMode::Proxy)),
+        log: silent(),
+    };
+    let chat = options.chat_429.clone();
+    chat.observe("channels/1/messages", &[], 429);
+    identifies.store(7, Ordering::Relaxed);
+
+    let daemon = NodeDaemon::new(options);
+    let link = buffered_link(&[], Arc::clone(&written));
+    daemon.attach_link(link).expect("the node announces itself");
+    let sent = frames(&written);
+    let heartbeat = sent
+        .iter()
+        .find(|frame| matches!(frame, Frame::Heartbeat { .. }))
+        .expect("a heartbeat was written");
+    match heartbeat {
+        Frame::Heartbeat {
+            node,
+            provider_429,
+            chat_429,
+            identify_count,
+            poll_count,
+            not_modified_count,
+            ..
+        } => {
+            assert_eq!(node, "node-1");
+            assert_eq!(*provider_429, 2);
+            assert_eq!(*chat_429, 1);
+            assert_eq!(*identify_count, 7);
+            assert_eq!(*poll_count, 5);
+            assert_eq!(*not_modified_count, 6);
+        }
+        _ => unreachable!(),
+    }
 }
 
 #[test]

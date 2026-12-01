@@ -6,9 +6,22 @@ use std::future::Future;
 use tokio::sync::mpsc;
 
 use super::{
-    QUOTA_TTL_MS, Quota, QuotaGate, STATUS_LIMIT, SpentAccounts, Window, is_spent, spent_message,
-    usage_status,
+    Provider429Counter, QUOTA_TTL_MS, Quota, QuotaGate, STATUS_LIMIT, SpentAccounts, Window,
+    is_spent, spent_message, usage_status,
 };
+
+/// A provider 429 starts at zero and every handle sees the same count.
+#[test]
+fn provider_429_counter_is_shared_and_starts_empty() {
+    let counter = Provider429Counter::default();
+    let other = counter.clone();
+    assert_eq!(counter.get(), 0);
+    counter.increment();
+    other.increment();
+    counter.increment();
+    assert_eq!(counter.get(), 3);
+    assert_eq!(other.get(), 3);
+}
 
 /// A spent account holds its message, and a clone sees the same record.
 #[test]
