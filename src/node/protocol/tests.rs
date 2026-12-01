@@ -499,6 +499,24 @@ fn a_replay_asks_for_one_session_by_name() {
 }
 
 #[test]
+fn an_unposted_gap_names_the_range_the_head_must_skip() {
+    let frame = Frame::Gap {
+        version: FRAME_VERSION,
+        thread_id: "thread-1".to_owned(),
+        from_seq: 4,
+        to_seq: 6,
+        reason: super::GapReason::Unposted,
+    };
+    let bytes = serde_json::to_string(&frame).expect("the gap serializes");
+    let back: Frame = serde_json::from_str(&bytes).expect("the gap deserializes");
+    assert_eq!(back, frame);
+    let value: Value = serde_json::from_str(&bytes).expect("the gap is JSON");
+    assert_eq!(value["fromSeq"], 4);
+    assert_eq!(value["toSeq"], 6);
+    assert_eq!(value["reason"], "unposted");
+}
+
+#[test]
 fn a_card_is_still_only_event_data() {
     let card = Card {
         color: CardColor::Ready,

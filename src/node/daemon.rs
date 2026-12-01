@@ -20,7 +20,9 @@ use crate::chat::budget::ResponseCounter;
 use crate::config::schema::{Config, EgressMode, NetworkMode};
 use crate::issues::poll::PollCounters;
 use crate::log::{LogValue, Logger, fields};
-use crate::node::protocol::{FRAME_VERSION, Frame, Limits, RejectReason, Spec, bytes_behind};
+use crate::node::protocol::{
+    FRAME_VERSION, Frame, GapReason, Limits, RejectReason, Spec, bytes_behind,
+};
 use crate::node::stdio::StdioLink;
 use crate::provider::usage::Provider429Counter;
 use crate::session::event::SessionEvent;
@@ -300,6 +302,11 @@ impl SessionRecord {
 struct State {
     link: Option<Box<dyn Link>>,
     sessions: BTreeMap<String, SessionRecord>,
+    /// The last sequence recorded as applied for each session.
+    applied_seq: BTreeMap<String, u64>,
+    /// The last sequence actually posted to a link for each session, or the
+    /// applied sequence restored at startup when nothing has been posted yet.
+    posted_seq: BTreeMap<String, u64>,
     stopped: bool,
 }
 
@@ -316,11 +323,15 @@ impl NodeDaemon {
     /// Builds a daemon with its clock, session runtime and logger injected.
     #[must_use]
     pub fn new(options: NodeDaemonOptions) -> Self {
+        let applied_seq = options.applied_seq.clone();
+        let posted_seq = options.applied_seq.clone();
         Self {
             options,
             state: Mutex::new(State {
                 link: None,
                 sessions: BTreeMap::new(),
+                applied_seq,
+                posted_seq,
                 stopped: false,
             }),
         }
@@ -337,8 +348,9 @@ impl NodeDaemon {
     pub fn attach_link(&self, link: Box<dyn Link>) -> Result<(), String> {
         let mut state = self.state.lock().expect("the daemon state lock");
         state.link = Some(link);
-        let hello = Self::hello(&self.options.nonce, &self.options.applied_seq);
+        let hello = Self::hello(&self.options.nonce, &state.applied_seq);
         Self::write_link(&mut state, &hello)?;
+        Self::report_unposted_gaps(&mut state)?;
         let heartbeat = Self::heartbeat(&state, &self.options);
         Self::write_link(&mut state, &heartbeat)
     }
@@ -467,7 +479,8 @@ impl NodeDaemon {
                 );
             }
             Frame::Hello { .. } => {
-                let hello = Self::hello(&self.options.nonce, &self.options.applied_seq);
+                Self::report_unposted_gaps(&mut state)?;
+                let hello = Self::hello(&self.options.nonce, &state.applied_seq);
                 Self::write_link(&mut state, &hello)?;
                 let heartbeat = Self::heartbeat(&state, &self.options);
                 Self::write_link(&mut state, &heartbeat)?;
@@ -507,6 +520,12 @@ impl NodeDaemon {
         Ok(None)
     }
 
+    /// Sends one session's records from `from_seq` onwards, in order.
+    ///
+    /// A sequence is recorded as applied before its frame is posted, so a
+    /// sequence that was already recorded is never posted twice. Recording
+    /// first also creates a visible gap if the post fails: the head will not
+    /// see the frame, and the next Hello reports the range as unposted.
     fn replay(state: &mut State, thread_id: &str, from_seq: u64) -> Result<(), String> {
         let events: Vec<(u64, SessionEvent)> = state
             .sessions
@@ -521,6 +540,11 @@ impl NodeDaemon {
             })
             .unwrap_or_default();
         for (seq, event) in events {
+            let applied = state.applied_seq.get(thread_id).copied().unwrap_or(0);
+            if seq <= applied {
+                continue;
+            }
+            state.applied_seq.insert(thread_id.to_owned(), seq);
             let frame = Frame::Event {
                 version: FRAME_VERSION,
                 thread_id: thread_id.to_owned(),
@@ -528,6 +552,37 @@ impl NodeDaemon {
                 event,
             };
             Self::write_link(state, &frame)?;
+            state.posted_seq.insert(thread_id.to_owned(), seq);
+        }
+        Ok(())
+    }
+
+    /// Reports sequences that were recorded as applied but never posted.
+    ///
+    /// A crash between the advance and the write leaves the head without an
+    /// event the node believes was applied. The gap tells the head to skip
+    /// that range on the next replay, so the missing event becomes a hole in
+    /// the stream rather than a frame posted twice. A gap is reported once:
+    /// the posted sequence moves to the recorded one as the gap is written.
+    fn report_unposted_gaps(state: &mut State) -> Result<(), String> {
+        let mut gaps = Vec::new();
+        for thread_id in state.sessions.keys() {
+            let applied = state.applied_seq.get(thread_id).copied().unwrap_or(0);
+            let posted = state.posted_seq.get(thread_id).copied().unwrap_or(0);
+            if applied > posted {
+                gaps.push((thread_id.clone(), posted + 1, applied));
+            }
+        }
+        for (thread_id, from_seq, to_seq) in gaps {
+            let frame = Frame::Gap {
+                version: FRAME_VERSION,
+                thread_id: thread_id.clone(),
+                from_seq,
+                to_seq,
+                reason: GapReason::Unposted,
+            };
+            Self::write_link(state, &frame)?;
+            state.posted_seq.insert(thread_id, to_seq);
         }
         Ok(())
     }
@@ -616,7 +671,7 @@ impl NodeDaemon {
             .sessions
             .iter()
             .map(|(thread_id, record)| {
-                let applied = options.applied_seq.get(thread_id).copied().unwrap_or(0);
+                let applied = state.applied_seq.get(thread_id).copied().unwrap_or(0);
                 bytes_behind(record.last_seq(), applied)
             })
             .sum();
