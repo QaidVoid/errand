@@ -59,6 +59,7 @@ async fn settle() {
 struct QuietAgent {
     queue: Mutex<std::collections::VecDeque<u8>>,
     written: Mutex<Vec<String>>,
+    errors: Mutex<std::collections::VecDeque<u8>>,
     closed: Mutex<bool>,
     exit: watch::Receiver<Option<i32>>,
 }
@@ -75,6 +76,7 @@ impl QuietAgent {
         let fake = Arc::new(Self {
             queue: Mutex::new(std::collections::VecDeque::new()),
             written: Mutex::new(Vec::new()),
+            errors: Mutex::new(std::collections::VecDeque::new()),
             closed: Mutex::new(false),
             exit: exit_receiver.clone(),
         });
@@ -178,9 +180,18 @@ impl AgentProcess for QuietAgent {
 
     fn read_stderr<'a>(
         &'a self,
-        _buf: &'a mut [u8],
+        buf: &'a mut [u8],
     ) -> Pin<Box<dyn Future<Output = std::io::Result<usize>> + Send + 'a>> {
-        Box::pin(async { Ok(0) })
+        Box::pin(async move {
+            let mut errors = self.errors.lock().unwrap();
+            let count = errors.len().min(buf.len());
+            if count > 0 {
+                for (index, byte) in errors.drain(..count).enumerate() {
+                    buf[index] = byte;
+                }
+            }
+            Ok(count)
+        })
     }
 
     fn exited(&self) -> Pin<Box<dyn Future<Output = Option<i32>> + Send>> {
@@ -198,6 +209,7 @@ struct FakeSandbox {
     agents: Mutex<Vec<(Arc<QuietAgent>, QuietControls)>>,
     orphans: Mutex<Vec<Orphan>>,
     removed: Mutex<Vec<String>>,
+    gone: Mutex<Option<String>>,
 }
 
 impl FakeSandbox {
@@ -207,6 +219,7 @@ impl FakeSandbox {
             agents: Mutex::new(Vec::new()),
             orphans: Mutex::new(Vec::new()),
             removed: Mutex::new(Vec::new()),
+            gone: Mutex::new(None),
         })
     }
 
@@ -290,6 +303,14 @@ impl SandboxPool for FakeSandbox {
     ) -> Pin<Box<dyn Future<Output = Result<RunningBox, SandboxLaunchError>> + Send>> {
         Box::pin(async move {
             let (agent, controls) = QuietAgent::new();
+            if let Some(reason) = self.gone.lock().unwrap().clone() {
+                agent
+                    .errors
+                    .lock()
+                    .unwrap()
+                    .extend(format!("{reason}\n").into_bytes());
+                controls.end(1);
+            }
             self.agents.lock().unwrap().push((agent, controls.clone()));
             self.launched.lock().unwrap().push(launch.clone());
             let project_path = launch.project_path.clone();
@@ -328,6 +349,7 @@ struct FakeThreads {
     created: Mutex<Vec<String>>,
     released: Mutex<Vec<String>>,
     closed: Arc<Mutex<Vec<EndReason>>>,
+    notices: Arc<Mutex<Vec<String>>>,
     refuse: Mutex<Option<String>>,
     refusal_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     next: Mutex<u32>,
@@ -339,6 +361,7 @@ impl FakeThreads {
             created: Mutex::new(Vec::new()),
             released: Mutex::new(Vec::new()),
             closed: Arc::new(Mutex::new(Vec::new())),
+            notices: Arc::new(Mutex::new(Vec::new())),
             refuse: Mutex::new(None),
             refusal_hook: Mutex::new(None),
             next: Mutex::new(1),
@@ -359,6 +382,7 @@ impl FakeThreads {
     fn view(&self) -> Arc<QuietView> {
         Arc::new(QuietView {
             closed: Arc::clone(&self.closed),
+            notices: Arc::clone(&self.notices),
         })
     }
 
@@ -374,6 +398,7 @@ impl FakeThreads {
 /// A thread view that keeps only what a manager test needs to look at.
 struct QuietView {
     closed: Arc<Mutex<Vec<EndReason>>>,
+    notices: Arc<Mutex<Vec<String>>>,
 }
 
 impl SessionView for QuietView {
@@ -384,6 +409,9 @@ impl SessionView for QuietView {
         Box::pin(async move {
             if let SessionEvent::Close { reason } = event {
                 self.closed.lock().unwrap().push(*reason);
+            }
+            if let SessionEvent::Notice { text, .. } = event {
+                self.notices.lock().unwrap().push(text.clone());
             }
             Ok(())
         })
@@ -2322,6 +2350,34 @@ async fn a_manager_without_a_deployment_id_sweeps_only_unlabelled_sandboxes() {
     assert_eq!(swept.foreign, ["errand-theirs"]);
     assert_eq!(swept.removed, 1);
     assert_eq!(*sandbox.removed.lock().unwrap(), ["errand-old".to_owned()]);
+}
+
+/// A backend that reports a gone process has its reason written as a notice
+/// naming the session. The session is not ended for a resource limit or a
+/// bare exit code, because it may be resumed once a sandbox is available.
+#[tokio::test(start_paused = true)]
+async fn a_gone_process_is_reported_with_its_reason_and_not_as_a_resource_limit() {
+    with_manager(|harness| {
+        Box::pin(async move {
+            *harness.sandbox.gone.lock().unwrap() =
+                Some("the sandbox process is gone: its host died".to_owned());
+
+            harness.manager.start(message("go", "m1")).await;
+            settle().await;
+
+            let notices = harness.threads.notices.lock().unwrap().clone();
+            let notice = notices
+                .iter()
+                .find(|text| text.contains("process is gone"))
+                .expect("a notice naming the lost process");
+            assert!(notice.contains("s1"), "{notice}");
+            assert!(notice.contains("is lost"), "{notice}");
+            assert!(notice.contains("its host died"), "{notice}");
+            let closed = harness.threads.closed.lock().unwrap().clone();
+            assert!(!closed.contains(&EndReason::ResourceLimit), "{closed:?}");
+        })
+    })
+    .await;
 }
 
 /// A crashed daemon must not leave containers running against a project.
