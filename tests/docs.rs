@@ -260,6 +260,58 @@ fn sandboxing_threat_model_follows_the_writing_rules() {
 }
 
 #[test]
+fn sandboxing_records_the_restart_ownership_and_adoption_boundary() {
+    let text = std::fs::read_to_string(repo_root().join("docs/operations/sandboxing.md"))
+        .expect("the sandboxing page is readable");
+    let section = text
+        .split_once("## Restarts, ownership and adoption\n")
+        .map(|(_, rest)| rest)
+        .expect("the adoption section is present")
+        .split_once("\n## Live checks\n")
+        .map(|(body, _)| body)
+        .expect("the adoption section ends before the live checks heading");
+
+    assert!(section.is_ascii(), "the adoption text must be ASCII only");
+    assert!(
+        !section.contains('\u{2014}'),
+        "the adoption text must not use em-dashes"
+    );
+
+    let lower = section.to_ascii_lowercase();
+    for word in lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        assert!(
+            !looks_like_identifier(word),
+            "the adoption text must not carry identifier {word:?}"
+        );
+    }
+
+    let prose = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    for fact in [
+        "Every sandbox this daemon starts carries a deployment label",
+        "Podman uses `errand.deployment`",
+        "Incus uses `user.errand.deployment`",
+        "Bailey reports no sandboxes left behind",
+        "removes sandboxes this deployment owns",
+        "carrying another deployment's label is left alone",
+        "refuses to start and names it",
+        "Stdio reattachment is not implemented",
+        "Bailey, podman and Incus keep the launch shapes they have today",
+        "A daemon restart still ends every session",
+        "KillMode=control-group",
+        "kills the daemon and the sandboxes it started together",
+        "Adoption of an already running sandbox is a separate future change",
+    ] {
+        assert!(
+            prose.contains(fact),
+            "the adoption text must state {fact:?}, got: {section}"
+        );
+    }
+}
+
+#[test]
 fn configuration_names_the_no_redirect_rule_and_the_streaming_cap() {
     let text = std::fs::read_to_string(repo_root().join("docs/operations/configuration.md"))
         .expect("the configuration page is readable");
