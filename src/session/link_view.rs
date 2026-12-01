@@ -1,0 +1,212 @@
+//! A session view that puts events on a queue instead of sending them.
+//!
+//! A node delivers a session's events over a link shared by every session on
+//! the host. If the session had to wait for that link, a slow or blocked
+//! writer would stall the turn that produced the events. This view only copies
+//! an event into a bounded queue and returns. A writer task, which arrives in
+//! later work, owns the link and drains the queues.
+//!
+//! The sequenced log remains the durable record, and the recorder still runs
+//! synchronously in the fan-out's existing delivery, so nothing here changes
+//! when an event is logged or written to the transcript.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::Notify;
+
+use crate::session::event::SessionEvent;
+use crate::session::views::{SessionView, ViewError};
+
+/// Events held for one session before the writer drains them.
+pub const DEFAULT_QUEUE_LIMIT: usize = 256;
+
+/// A queue of events waiting for the node-level writer.
+///
+/// The sending half is cheap and clonable so a session can attach one view
+/// per link. The receiving half is handed to the writer, where `recv` waits
+/// without holding up a session. Both halves are `Send`, so a view can be
+/// attached to a fan-out driven from any task.
+#[derive(Debug)]
+pub struct LinkQueue {
+    state: Arc<Mutex<QueueState>>,
+    arriving: Arc<Notify>,
+}
+
+/// What the two halves of a queue share.
+#[derive(Debug)]
+struct QueueState {
+    pending: VecDeque<SessionEvent>,
+    limit: usize,
+    overflow: usize,
+    closed: bool,
+}
+
+impl LinkQueue {
+    /// Creates a queue that holds at most `limit` events.
+    ///
+    /// A limit of zero would drop every event, so it reads as one.
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        let limit = limit.max(1);
+        Self {
+            state: Arc::new(Mutex::new(QueueState {
+                pending: VecDeque::with_capacity(limit),
+                limit,
+                overflow: 0,
+                closed: false,
+            })),
+            arriving: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Creates a queue with the default bound.
+    #[must_use]
+    pub fn with_default_limit() -> Self {
+        Self::new(DEFAULT_QUEUE_LIMIT)
+    }
+
+    /// Takes the sending half used by a view.
+    #[must_use]
+    pub fn sender(&self) -> LinkSender {
+        LinkSender {
+            state: Arc::clone(&self.state),
+            arriving: Arc::clone(&self.arriving),
+        }
+    }
+
+    /// Takes one event, waiting until one is queued.
+    ///
+    /// Returns `None` when `close` has been called, which tells a writer that
+    /// no more sessions will send through this queue.
+    pub async fn recv(&mut self) -> Option<SessionEvent> {
+        loop {
+            let notified = self.arriving.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock().expect("the link queue lock");
+                if state.closed {
+                    return None;
+                }
+                if let Some(event) = state.pending.pop_front() {
+                    return Some(event);
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Takes every event waiting now, leaving later ones for the next call.
+    ///
+    /// This is the seam a writer uses to drain a queue it has already been
+    /// woken for, without waiting for another event.
+    #[must_use]
+    pub fn drain(&self) -> Vec<SessionEvent> {
+        std::mem::take(&mut self.state.lock().expect("the link queue lock").pending).into()
+    }
+
+    /// How many events are waiting.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.state
+            .lock()
+            .expect("the link queue lock")
+            .pending
+            .len()
+    }
+
+    /// Whether no events are waiting.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// How many events were refused because the queue was full.
+    #[must_use]
+    pub fn overflow_count(&self) -> usize {
+        self.state.lock().expect("the link queue lock").overflow
+    }
+}
+
+/// The sending half of a [`LinkQueue`], held by a [`LinkView`].
+#[derive(Debug, Clone)]
+pub struct LinkSender {
+    state: Arc<Mutex<QueueState>>,
+    arriving: Arc<Notify>,
+}
+
+impl LinkSender {
+    /// Copies an event into the queue and returns without waiting for the
+    /// writer.
+    ///
+    /// Returns false when the queue is full. The event is not retried here:
+    /// an overflow policy belongs to the writer that knows the event classes,
+    /// so the session is never the place that decides what to drop.
+    #[must_use]
+    pub fn try_send(&self, event: SessionEvent) -> bool {
+        let mut state = self.state.lock().expect("the link queue lock");
+        if state.pending.len() >= state.limit {
+            state.overflow += 1;
+            return false;
+        }
+        state.pending.push_back(event);
+        drop(state);
+        self.arriving.notify_one();
+        true
+    }
+
+    /// Stops the queue shared with a writer, waking a waiting `recv`.
+    pub fn close(&self) {
+        let mut state = self.state.lock().expect("the link queue lock");
+        state.closed = true;
+        drop(state);
+        self.arriving.notify_waiters();
+    }
+}
+
+/// A view that enqueues events for the node-level writer.
+///
+/// Cloning the event here is the only work `observe` does. The recorder is
+/// not part of this view: it stays in the fan-out's existing synchronous
+/// delivery, so the log and transcript see every event before the link does.
+pub struct LinkView {
+    sender: LinkSender,
+}
+
+impl LinkView {
+    /// Creates a view that sends into `queue`.
+    #[must_use]
+    pub fn new(queue: &LinkQueue) -> Self {
+        Self {
+            sender: queue.sender(),
+        }
+    }
+
+    /// Creates a view and the queue its writer drains, with a named bound.
+    #[must_use]
+    pub fn paired(limit: usize) -> (Self, LinkQueue) {
+        let queue = LinkQueue::new(limit);
+        (Self::new(&queue), queue)
+    }
+}
+
+impl SessionView for LinkView {
+    fn observe<'a>(
+        &'a self,
+        event: &'a SessionEvent,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ViewError>> + Send + 'a>> {
+        let accepted = self.sender.try_send(event.clone());
+        let result = if accepted {
+            Ok(())
+        } else {
+            Err(Box::new(std::io::Error::other("the link queue is full")) as ViewError)
+        };
+        Box::pin(std::future::ready(result))
+    }
+}
+
+#[cfg(test)]
+mod tests;

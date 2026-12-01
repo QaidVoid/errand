@@ -25,6 +25,12 @@ pub mod files;
 pub mod github;
 /// Names a session and its sandbox.
 pub mod ids;
+/// A session view that enqueues events instead of sending them on the link.
+#[expect(
+    dead_code,
+    reason = "the writer task and the node that attach this view arrive in later work"
+)]
+pub mod link_view;
 /// Starts, resumes, and ends sessions.
 pub mod manager;
 /// Resolves what somebody typed to a model the provider serves.
