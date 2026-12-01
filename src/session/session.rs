@@ -1657,15 +1657,8 @@ impl Running {
             }
         };
         if let Err(error) = ready {
-            // An agent that has already exited failed to start, whatever the
-            // clock read. Reporting it as a timeout sends whoever reads it
-            // looking at the timeout instead of at the reason on stderr. The
-            // other errors name their own reason too, the timeout included,
-            // so none of them is wrapped in a clock reading here.
-            let reason = client.exit_report().unwrap_or(error);
-            self.say(&format!("this session could not start: {reason}"))
-                .await;
-            self.finish(EndReason::StartupFailed).await;
+            let exit_report = client.exit_report();
+            self.report_start_failure(exit_report, error).await;
             return false;
         }
         self.remember_kage_session_id();
@@ -1744,6 +1737,43 @@ impl Running {
     /// to remember to say so.
     async fn say(&self, text: &str) {
         self.say_with_card(text, None).await;
+    }
+
+    /// Reports why the handshake failed and ends the session.
+    ///
+    /// An agent that has already exited failed to start, whatever the clock
+    /// read. Reporting it as a timeout sends whoever reads it looking at the
+    /// timeout instead of at the reason on stderr. The other errors name
+    /// their own reason too, the timeout included, so none is wrapped in a
+    /// clock reading here.
+    async fn report_start_failure(&mut self, exit_report: Option<String>, error: String) {
+        if let Some(reason) = exit_report {
+            self.report_gone(&reason).await;
+        } else {
+            self.say(&format!("this session could not start: {error}"))
+                .await;
+        }
+        self.finish(EndReason::StartupFailed).await;
+    }
+
+    /// Reports that the agent's process is gone, with the reason the agent
+    /// gave rather than a bare exit code or a resource-limit guess.
+    ///
+    /// A notice is a durable event in the sequenced log, so a head that was
+    /// not on the link when this happened still learns why the session could
+    /// not start. The thread may be resumed after the sandbox is replaced,
+    /// so this is not an ending reason and says nothing about removal.
+    async fn report_gone(&self, reason: &str) {
+        self.views
+            .send(SessionEvent::Notice {
+                text: warning_line(&format!(
+                    "session {} is lost: the sandbox process is gone: {}",
+                    self.options.id, reason
+                )),
+                level: NoticeLevel::Warning,
+                card: None,
+            })
+            .await;
     }
 
     /// Says something that a surface may draw as a card, routing it the way
