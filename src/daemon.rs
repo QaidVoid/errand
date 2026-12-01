@@ -20,7 +20,8 @@ use crate::config::live::LiveConfig;
 use crate::config::redact::redact_config;
 use crate::config::schema::defaults::IMAGE;
 use crate::config::schema::{
-    ALLOW_EVERY_USER, ChatConfig, Config, ConfigError, EgressMode, IncusConfig, SandboxBackend,
+    ALLOW_EVERY_USER, ChatConfig, Config, ConfigError, EgressMode, IncusConfig, Role,
+    SandboxBackend,
 };
 use crate::log::now_ms;
 use crate::log::{LogValue, Logger, fields};
@@ -238,8 +239,11 @@ pub fn render_startup_report(
     report: &CapabilityReport,
     inert: &[String],
     chat: Option<&ChatConfig>,
+    role: Role,
 ) -> Vec<String> {
     let mut lines = Vec::new();
+
+    lines.push(format!("ROLE: {role}"));
 
     if let Some(chat) = chat
         && chat
@@ -1993,7 +1997,12 @@ pub async fn probe_sandbox(
     log: &Logger,
 ) -> Result<CapabilityReport, StartError> {
     let report = sandbox.probe().await?;
-    for line in render_startup_report(&report, &inert_settings(config), config.chat.as_ref()) {
+    for line in render_startup_report(
+        &report,
+        &inert_settings(config),
+        config.chat.as_ref(),
+        config.role,
+    ) {
         log.info(&line, &fields([]));
     }
 

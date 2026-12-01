@@ -1903,6 +1903,7 @@ fn the_startup_report_always_states_what_cannot_be_enforced() {
         },
         &[],
         None,
+        Role::Head,
     )
     .join("\n");
 
@@ -1923,6 +1924,7 @@ fn a_backend_with_nothing_missing_says_so_plainly() {
         },
         &[],
         None,
+        Role::Head,
     )
     .join("\n");
 
@@ -1949,11 +1951,75 @@ fn an_open_allowlist_is_reported_as_the_decision_it_is() {
         },
         &[],
         config.chat.as_ref(),
+        config.role,
     )
     .join("\n");
 
     assert!(lines.contains("open to everyone who can post"));
     assert!(lines.contains("1 blocked"));
+}
+
+#[test]
+fn startup_report_names_the_role() {
+    let head = validate_config(&json!({
+        "role": "head",
+        "chat": { "token": "chat-token", "channelId": "c", "allowedUserIds": ["u"] },
+        "agent": {
+            "provider": "gateway",
+            "providers": {
+                "gateway": {
+                    "baseUrl": "https://gateway.example/v1",
+                    "models": [{ "id": "m" }],
+                },
+            },
+        },
+        "projectRoot": "/tmp/p",
+        "stateDir": "/tmp/s",
+    }))
+    .expect("the test head configuration is accepted");
+    assert_eq!(head.role, Role::Head);
+    let head_lines = render_startup_report(
+        &CapabilityReport {
+            backend: SandboxBackend::Bailey,
+            gaps: Vec::new(),
+            notes: Vec::new(),
+            kage_providers: KageProviders::default(),
+        },
+        &[],
+        head.chat.as_ref(),
+        head.role,
+    );
+    assert_eq!(head_lines.first().map(String::as_str), Some("ROLE: head"));
+
+    let node = validate_config(&json!({
+        "role": "node",
+        "agent": {
+            "provider": "gateway",
+            "providers": {
+                "gateway": {
+                    "credentialName": "GATEWAY_API_KEY",
+                    "credential": "provider-secret",
+                    "models": [{ "id": "m" }],
+                },
+            },
+        },
+        "projectRoot": "/tmp/p",
+        "stateDir": "/tmp/s",
+    }))
+    .expect("the test node configuration is accepted");
+    assert_eq!(node.role, Role::Node);
+    let node_lines = render_startup_report(
+        &CapabilityReport {
+            backend: SandboxBackend::Bailey,
+            gaps: Vec::new(),
+            notes: Vec::new(),
+            kage_providers: KageProviders::default(),
+        },
+        &[],
+        node.chat.as_ref(),
+        node.role,
+    );
+    assert_eq!(node_lines.first().map(String::as_str), Some("ROLE: node"));
 }
 
 #[test]
@@ -1979,6 +2045,7 @@ fn startup_report_names_budget() {
         },
         &[],
         config.chat.as_ref(),
+        config.role,
     )
     .join("\n");
 
@@ -1997,6 +2064,7 @@ fn startup_report_omits_budget_without_chat() {
         },
         &[],
         None,
+        Role::Head,
     )
     .join("\n");
 
