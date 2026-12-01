@@ -14,3 +14,6 @@ pub mod protocol;
 
 /// The framed line stream a node speaks over standard input and output.
 pub mod stdio;
+
+/// The pinned `ssh` channel a head opens to one node.
+pub mod ssh;
