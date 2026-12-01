@@ -62,6 +62,7 @@ fn usage(env: &Vars) -> String {
         "usage: errand [-v | -vv | -vvv] <command>".to_owned(),
         String::new(),
         "  run                  run the daemon until it is told to stop".to_owned(),
+        "  fleet status         report the fleet from the local registry".to_owned(),
         "  threads [command]    manage remembered threads and their data".to_owned(),
         "  node stdio           serve framed node messages over stdio".to_owned(),
         "  version              the version and the commit it was built from".to_owned(),
@@ -211,6 +212,28 @@ async fn remove_thread_data(state_dir: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Reports the fleet from the registry the head keeps on disk.
+fn fleet_status(env: &Vars, level: LogLevel) -> Result<i32, ConfigError> {
+    let log = logger(level);
+    let (_path, config, warnings) = load(env)?;
+    say_warnings(&warnings, &log);
+    let clock: Arc<dyn crate::fleet::registry::Clock> =
+        Arc::new(crate::fleet::registry::SystemClock);
+    let mut registry = crate::fleet::registry::NodeRegistry::new(
+        &config.state_dir,
+        config.fleet.as_ref(),
+        Box::new(crate::fleet::registry::disk::Disk),
+        Arc::clone(&clock),
+        log,
+    );
+    registry.load();
+    println!(
+        "{}",
+        crate::cli::fleet::render_status(&registry, clock.as_ref())
+    );
+    Ok(0)
+}
+
 async fn threads(args: &[String], env: &Vars, level: LogLevel) -> Result<i32, ConfigError> {
     let log = logger(level);
     let (_path, config, warnings) = load(env)?;
@@ -341,6 +364,12 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// Whether the arguments ask for the fleet status report.
+fn is_fleet_status(args: &[String]) -> bool {
+    args.first().is_some_and(|command| command == "fleet")
+        && args.get(1).is_some_and(|subcommand| subcommand == "status")
+}
+
 /// Whether the arguments ask for the node's framed standard-io bridge.
 fn is_node_stdio(args: &[String]) -> bool {
     args.first().is_some_and(|command| command == "node")
@@ -408,6 +437,7 @@ async fn dispatch(mut args: Vec<String>, env: Vars) -> Result<i32, ConfigError> 
     };
     match command.as_str() {
         "run" => Ok(run(&env, level).await),
+        "fleet" if is_fleet_status(&args) => fleet_status(&env, level),
         "threads" => threads(&args[1..], &env, level).await,
         "node" if is_node_stdio(&args) => node_stdio(level),
         "help" | "--help" => {
@@ -434,6 +464,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::grant_pair;
+    use super::is_fleet_status;
     use super::is_node_stdio;
     use super::project_of;
     use super::project_reader;
@@ -449,6 +480,20 @@ mod tests {
     use crate::serve::Exit;
     use crate::storage::Plan;
     use crate::storage::testing::FakeProbe;
+
+    /// Fleet status is a real command, named in the usage text and matched
+    /// by dispatch, not an unknown command.
+    #[test]
+    fn dispatch_knows_fleet_status() {
+        let args = vec!["fleet".to_owned(), "status".to_owned()];
+        assert!(is_fleet_status(&args));
+        assert!(!is_fleet_status(&["fleet".to_owned()]));
+        assert!(!is_fleet_status(&[
+            "threads".to_owned(),
+            "status".to_owned()
+        ]));
+        assert!(usage(&BTreeMap::new()).contains("fleet status"));
+    }
 
     /// The node's framed bridge is a real command, named in the usage text
     /// and matched by dispatch, not an unknown command.

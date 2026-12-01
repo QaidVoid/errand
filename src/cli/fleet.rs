@@ -1,0 +1,222 @@
+//! Reporting the fleet from the head's local registry, without asking nodes.
+//!
+//! Every read comes from the registry the head keeps on disk, so the report
+//! still answers when no node is reachable. A node that has never sent a
+//! heartbeat is shown as down with an age of `never` rather than omitted:
+//! the configured list is the fleet the operator expects to see.
+
+use crate::fleet::registry::{Clock, NodeRegistry};
+
+/// One node's age as a short duration, or `never` before its first heartbeat.
+fn age(ms: Option<u64>) -> String {
+    let Some(ms) = ms else {
+        return "never".to_owned();
+    };
+    let seconds = ms / 1000;
+    if seconds < 60 {
+        return format!("{seconds}s");
+    }
+    if seconds < 3600 {
+        return format!("{}m", seconds / 60);
+    }
+    if seconds < 86_400 {
+        return format!("{}h", seconds / 3600);
+    }
+    format!("{}d", seconds / 86_400)
+}
+
+/// Renders the fleet status from the registry and an injected clock.
+///
+/// The result has one row per recorded node, followed by a line naming the
+/// authoritative epoch and this deployment's id. It is pure: no node is
+/// contacted, no clock other than the one given is read, and the registry is
+/// not changed. A node with no heartbeat is reported as down with age
+/// `never` and the counters it has recorded, which are zero until one is.
+#[must_use]
+pub fn render_status(registry: &NodeRegistry, clock: &dyn Clock) -> String {
+    let mut lines = vec![
+        "node         state    age     sessions  queue  log behind  chat429  provider429"
+            .to_owned(),
+    ];
+    for status in registry.nodes() {
+        let heartbeat_age = status.heartbeat_age_ms(clock);
+        let state = if heartbeat_age.is_some() {
+            "up"
+        } else {
+            "down"
+        };
+        lines.push(format!(
+            "{:<12}  {:<7}  {:>7}  {:>8}  {:>5}  {:>11}  {:>7}  {:>11}",
+            status.name,
+            state,
+            age(heartbeat_age),
+            status.sessions,
+            status.queue,
+            status.bytes_behind,
+            status.chat429,
+            status.provider429,
+        ));
+    }
+    lines.push(format!(
+        "epoch {}  deployment {}",
+        registry.epoch(),
+        registry.deployment_id()
+    ));
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    use super::render_status;
+    use crate::config::schema::FleetConfig;
+    use crate::fleet::registry::{
+        Clock, DEPLOYMENT_FILENAME, Filesystem, NodeRegistry, NodeStatus, REGISTRY_FILENAME,
+    };
+    use crate::issues::poll::PollCounters;
+    use crate::log::{LogFields, Logger};
+    use crate::node::protocol::Limits;
+
+    /// Serves a stored node list and a deployment id, and accepts writes.
+    struct StoredFiles {
+        nodes: Vec<u8>,
+        deployment: Vec<u8>,
+        writes: Mutex<Vec<(PathBuf, Vec<u8>)>>,
+    }
+
+    impl Filesystem for StoredFiles {
+        fn create_dir(&self, _path: &Path) -> Result<(), io::Error> {
+            Ok(())
+        }
+        fn read(&self, path: &Path) -> Result<String, io::Error> {
+            let body = if path
+                .file_name()
+                .is_some_and(|name| name == REGISTRY_FILENAME)
+            {
+                &self.nodes
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == DEPLOYMENT_FILENAME)
+            {
+                &self.deployment
+            } else {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "absent"));
+            };
+            String::from_utf8(body.clone()).map_err(|error| io::Error::other(error.to_string()))
+        }
+        fn write(&self, path: &Path, body: &[u8]) -> Result<(), io::Error> {
+            self.writes
+                .lock()
+                .expect("the write log")
+                .push((path.to_path_buf(), body.to_vec()));
+            Ok(())
+        }
+        fn exists(&self, _path: &Path) -> bool {
+            false
+        }
+        fn rename(&self, _from: &Path, _to: &Path) -> Result<(), io::Error> {
+            Ok(())
+        }
+        fn remove(&self, _path: &Path) -> Result<(), io::Error> {
+            Ok(())
+        }
+        fn restrict(&self, _path: &Path) -> Result<(), io::Error> {
+            Ok(())
+        }
+    }
+
+    struct FixedClock(i64);
+
+    impl Clock for FixedClock {
+        fn now_ms(&self) -> i64 {
+            self.0
+        }
+    }
+
+    fn idle(name: &str) -> NodeStatus {
+        NodeStatus {
+            name: name.to_owned(),
+            heartbeat_at: None,
+            sessions: 0,
+            queue: 0,
+            bytes_behind: 0,
+            chat429: 0,
+            provider429: 0,
+            identifies: 0,
+            poll: PollCounters::default(),
+            limits: Limits {
+                max_concurrent_turns: 0,
+                max_live_sessions: 0,
+                max_queue_length: 0,
+            },
+        }
+    }
+
+    fn registry(epoch: u64, nodes: &[NodeStatus]) -> NodeRegistry {
+        let document = serde_json::json!({ "epoch": epoch, "nodes": nodes }).to_string();
+        let files = StoredFiles {
+            nodes: document.into_bytes(),
+            deployment: br#"{"id":"11111111-2222-3333-4444-555555555555"}"#.to_vec(),
+            writes: Mutex::new(Vec::new()),
+        };
+        let mut head = NodeRegistry::new(
+            "/state",
+            Some(&FleetConfig {
+                nodes: Vec::new(),
+                epoch,
+            }),
+            Box::new(files),
+            Arc::new(FixedClock(1_700_000_000_000)),
+            Logger::new(LogFields::new(), Arc::new(|_, _| {})),
+        );
+        head.load();
+        head
+    }
+
+    /// A fleet with three nodes that have never answered still reports all
+    /// three as down, with `never` for age and zero counters.
+    #[test]
+    fn never_seen_nodes_are_down_with_zero_counters() {
+        let head = registry(7, &[idle("node-a"), idle("node-b"), idle("node-c")]);
+        let report = render_status(&head, &FixedClock(1_700_000_000_000));
+        let rows: Vec<Vec<&str>> = report
+            .lines()
+            .skip(1)
+            .filter(|line| !line.starts_with("epoch "))
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+
+        assert_eq!(rows.len(), 3);
+        for (row, name) in rows.iter().zip(["node-a", "node-b", "node-c"]) {
+            assert_eq!(row, &vec![name, "down", "never", "0", "0", "0", "0", "0"]);
+        }
+        assert!(report.contains("epoch 7  deployment 11111111-2222-3333-4444-555555555555"));
+    }
+
+    /// A node with a recent heartbeat reports its counters and its age.
+    #[test]
+    fn a_recent_heartbeat_shows_its_fields() {
+        let mut active = idle("node-a");
+        active.heartbeat_at = Some(1_700_000_000_000);
+        active.sessions = 3;
+        active.queue = 4;
+        active.bytes_behind = 512;
+        active.chat429 = 6;
+        active.provider429 = 7;
+        let head = registry(9, &[active]);
+        let report = render_status(&head, &FixedClock(1_700_000_007_000));
+
+        let row = report
+            .lines()
+            .find(|line| line.starts_with("node-a"))
+            .expect("the node has a row");
+        assert_eq!(
+            row.split_whitespace().collect::<Vec<_>>(),
+            vec!["node-a", "up", "7s", "3", "4", "512", "6", "7"]
+        );
+        assert!(report.contains("epoch 9  deployment 11111111-2222-3333-4444-555555555555"));
+    }
+}
