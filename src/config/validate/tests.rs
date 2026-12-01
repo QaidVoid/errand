@@ -3446,3 +3446,242 @@ fn an_extra_root_reached_through_a_link_into_the_primary_state_is_refused() {
         "{problems}"
     );
 }
+
+/// A fleet is absent until the file names one, and an empty node list is a
+/// mistake worth naming rather than a fleet that quietly places nothing.
+#[test]
+fn an_absent_fleet_is_none_and_an_empty_list_is_refused() {
+    let none = validate_config(&valid(json!({}))).expect("a minimal file resolves");
+    assert_eq!(none.fleet, None);
+
+    let problems = problems_of(&valid(json!({ "fleet": { "nodes": [] } })));
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("fleet.nodes is empty")),
+        "{problems:?}"
+    );
+}
+
+/// One node is read whole: its name, where to reach it, its key and the limits
+/// it advertises on its own, under the epoch the operator wrote.
+#[test]
+fn a_fleet_names_its_nodes_addresses_keys_limits_and_epoch() {
+    let config = validate_config(&valid(json!({
+        "fleet": {
+            "epoch": 7,
+            "nodes": [
+                {
+                    "name": "node-a",
+                    "address": "ssh://node-a.example",
+                    "key": "a-node-key",
+                    "limits": {
+                        "maxConcurrentTurns": 8,
+                        "maxLiveSessions": 16,
+                        "maxQueueLength": 64,
+                    },
+                },
+                {
+                    "name": "node-b",
+                    "address": "ssh://node-b.example",
+                    "key": "b-node-key",
+                },
+            ],
+        },
+    })))
+    .expect("the fleet resolves");
+
+    let fleet = config.fleet.expect("a fleet");
+    assert_eq!(fleet.epoch, 7);
+    assert_eq!(fleet.nodes.len(), 2);
+    assert_eq!(fleet.nodes[0].name, "node-a");
+    assert_eq!(fleet.nodes[0].address, "ssh://node-a.example");
+    assert_eq!(fleet.nodes[0].key, "a-node-key");
+    assert_eq!(fleet.nodes[0].limits.max_concurrent_turns, 8);
+    assert_eq!(fleet.nodes[0].limits.max_live_sessions, 16);
+    assert_eq!(fleet.nodes[0].limits.max_queue_length, 64);
+    assert_eq!(
+        fleet.nodes[1].limits.max_concurrent_turns,
+        defaults::MAX_CONCURRENT_TURNS
+    );
+}
+
+/// A fleet with no epoch says it is the first list; an epoch is reported
+/// unchanged rather than derived from the nodes.
+#[test]
+fn a_fleet_epoch_defaults_to_zero_and_is_reported_as_written() {
+    let raw = |epoch: Value| {
+        valid(json!({
+            "fleet": {
+                "epoch": epoch,
+                "nodes": [
+                    { "name": "node-a", "address": "ssh://a.example", "key": "a-key" },
+                ],
+            },
+        }))
+    };
+    let config = validate_config(&raw(json!(0))).expect("zero resolves");
+    assert_eq!(config.fleet.expect("a fleet").epoch, 0);
+
+    let config = validate_config(&valid(json!({
+        "fleet": {
+            "nodes": [{ "name": "node-a", "address": "ssh://a.example", "key": "a-key" }],
+        },
+    })))
+    .expect("an omitted epoch resolves");
+    assert_eq!(config.fleet.expect("a fleet").epoch, defaults::FLEET_EPOCH);
+
+    let config = validate_config(&raw(json!(u64::MAX))).expect("the largest epoch resolves");
+    assert_eq!(config.fleet.expect("a fleet").epoch, u64::MAX);
+}
+
+/// A fraction, a negative count or a number past what a u64 holds is not an
+/// epoch two heads could agree on, and is refused rather than clipped.
+#[test]
+fn a_fleet_epoch_must_be_a_finite_whole_count() {
+    // A float past the range a u64 holds exactly is refused rather than
+    // clipped to the largest epoch. Parsed from JSON text so no cast rounds it.
+    let too_large: Value = serde_json::from_str("18446744073709551616.0")
+        .expect("a finite float past the u64 range parses");
+    for bad in [
+        json!(-1),
+        json!(2.5),
+        json!("7"),
+        json!(null),
+        json!(true),
+        too_large,
+    ] {
+        let raw = valid(json!({
+            "fleet": {
+                "epoch": bad,
+                "nodes": [{ "name": "node-a", "address": "ssh://a.example", "key": "a-key" }],
+            },
+        }));
+        let problems = problems_of(&raw);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.starts_with("fleet.epoch ")),
+            "{bad} was not refused: {problems:?}"
+        );
+    }
+}
+
+/// Two nodes cannot share a name: status and placement both name a node by it.
+#[test]
+fn duplicate_node_names_are_refused() {
+    let problems = problems_of(&valid(json!({
+        "fleet": {
+            "nodes": [
+                { "name": "node-a", "address": "ssh://a.example", "key": "a-key" },
+                { "name": "node-a", "address": "ssh://b.example", "key": "b-key" },
+            ],
+        },
+    })));
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("fleet.nodes.node-a repeats a node name")),
+        "{problems:?}"
+    );
+}
+
+/// A node without a usable name, address or key cannot be reached or told
+/// apart, so the whole section is refused rather than half loaded.
+#[test]
+fn empty_node_fields_are_refused() {
+    for field in ["name", "address", "key"] {
+        for bad in [json!(""), json!("   "), json!(7), json!(null)] {
+            let mut node = json!({
+                "name": "node-a",
+                "address": "ssh://a.example",
+                "key": "a-key",
+            });
+            node[field] = bad.clone();
+            let problems = problems_of(&valid(json!({
+                "fleet": { "nodes": [node] },
+            })));
+            assert!(
+                problems
+                    .iter()
+                    .any(|problem| problem.contains(&format!("fleet.nodes[0].{field}"))),
+                "{field} {bad} was not refused: {problems:?}"
+            );
+        }
+    }
+}
+
+/// A setting that takes no effect is worse than one that is rejected, at the
+/// fleet root, on a node and in its advertised limits alike.
+#[test]
+fn unknown_fleet_keys_are_refused() {
+    let problems = problems_of(&valid(json!({
+        "fleet": {
+            "epch": 1,
+            "nodes": [
+                {
+                    "name": "node-a", "address": "ssh://a.example", "key": "a-key",
+                    "adress": "ssh://typo.example",
+                    "limits": { "maxLiveSessionss": 4 },
+                },
+            ],
+        },
+    })));
+    let said = problems.join("\n");
+    assert!(said.contains("fleet.epch is not a setting"), "{said}");
+    assert!(
+        said.contains("fleet.nodes[0].adress is not a setting"),
+        "{said}"
+    );
+    assert!(
+        said.contains("fleet.nodes[0].limits.maxLiveSessionss is not a setting"),
+        "{said}"
+    );
+}
+
+/// A fleet that is not an object, and nodes that are not a list or not
+/// objects, are refused with the shape they should have.
+#[test]
+fn malformed_fleet_shapes_are_refused() {
+    for (fleet, says) in [
+        (json!(5), "fleet must be an object"),
+        (json!({}), "fleet.nodes is required"),
+        (json!({ "nodes": "node-a" }), "fleet.nodes must be a list"),
+        (json!({ "nodes": [3] }), "fleet.nodes[0] must be an object"),
+        (
+            json!({ "nodes": [{ "name": "n", "address": "a", "key": "k", "limits": 3 }] }),
+            "fleet.nodes[0].limits must be an object",
+        ),
+    ] {
+        let problems = problems_of(&valid(json!({ "fleet": fleet })));
+        assert!(
+            problems.iter().any(|problem| problem.contains(says)),
+            "{fleet} was not refused with {says}: {problems:?}"
+        );
+    }
+}
+
+/// A node's advertised limits are checked where they are written, and a bad
+/// one names the node rather than the top-level limits section.
+#[test]
+fn a_node_limit_that_cannot_be_trusted_is_refused_by_node() {
+    let problems = problems_of(&valid(json!({
+        "fleet": {
+            "nodes": [
+                {
+                    "name": "node-a", "address": "ssh://a.example", "key": "a-key",
+                    "limits": { "maxConcurrentTurns": 0, "allowedAttachmentHosts": ["not-a-host"] },
+                },
+            ],
+        },
+    })));
+    let said = problems.join("\n");
+    assert!(
+        said.contains("fleet.nodes[0].limits.maxConcurrentTurns"),
+        "{said}"
+    );
+    assert!(
+        said.contains("fleet.nodes[0].limits.allowedAttachmentHosts"),
+        "{said}"
+    );
+}

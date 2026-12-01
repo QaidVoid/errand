@@ -30,6 +30,25 @@ The fully resolved configuration the daemon runs on.
 | `projectRoot` | `string` | required | Absolute path under which every session's project directory lives. |
 | `stateDir` | `string` | required | Where per-session state directories are created on the host.  Neither this nor `projectRoot` may sit inside the other. A session may write both, and the transcript is kept beside this directory precisely so that it cannot. |
 
+## fleet
+
+The static list of nodes a head may place sessions on.  Absent means no nodes are configured. When the section is present it must name at least one node: a head with no nodes can place nothing, and an empty list is a mistake worth naming rather than a fleet that silently refuses every session. The epoch is the operator's own account of which list is current, and is reported unchanged rather than picked by the daemon.
+
+| field | type | default | what it does |
+| --- | --- | --- | --- |
+| `nodes` | `Node[]` | required | The nodes a head may place sessions on, each with its own name.  Every name must be non-empty and unique: two entries with one name would leave placement unable to tell which node it had chosen. |
+| `epoch` | `number` | `0` | Which version of this list is authoritative.  A whole, finite count the operator advances whenever the list changes. It is reported as written and is not derived from the node states. |
+
+## fleet.nodes[]
+
+One node in the fleet, with how a head reaches and identifies it.
+
+| field | type | default | what it does |
+| --- | --- | --- | --- |
+| `name` | `string` | required | The node's name, which identifies it in placement and fleet status.  Must be non-empty and unique within the fleet. |
+| `address` | `string` | required | Where the head reaches this node, such as `ssh://node.example`.  Must be non-empty: without an address the head cannot open the link. |
+| `key` | `string` | required | The key authenticating this node to the head. Must be non-empty. |
+
 ## chat
 
 Chat connection and who may drive the bot, or none when this daemon serves no chat channel and starts no gateway.  The whole section is optional. When it is present, token, channelId and allowedUserIds are all required, since a partial gateway cannot be started. Without it, answers go to the web view and forge threads.

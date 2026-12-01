@@ -949,6 +949,60 @@ pub struct StorageRoot {
     pub draining: bool,
 }
 
+/// The static list of nodes a head may place sessions on.
+///
+/// Absent means no nodes are configured. When the section is present it must
+/// name at least one node: a head with no nodes can place nothing, and an
+/// empty list is a mistake worth naming rather than a fleet that silently
+/// refuses every session. The epoch is the operator's own account of which
+/// list is current, and is reported unchanged rather than picked by the
+/// daemon.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetConfig {
+    /// The nodes a head may place sessions on, each with its own name.
+    ///
+    /// Every name must be non-empty and unique: two entries with one name
+    /// would leave placement unable to tell which node it had chosen.
+    pub nodes: Vec<NodeConfig>,
+    /// Which version of this list is authoritative.
+    ///
+    /// A whole, finite count the operator advances whenever the list changes.
+    /// It is reported as written and is not derived from the node states.
+    pub epoch: u64,
+}
+
+impl Default for FleetConfig {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            epoch: defaults::FLEET_EPOCH,
+        }
+    }
+}
+
+/// One node in the fleet, with how a head reaches and identifies it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeConfig {
+    /// The node's name, which identifies it in placement and fleet status.
+    ///
+    /// Must be non-empty and unique within the fleet.
+    pub name: String,
+    /// Where the head reaches this node, such as `ssh://node.example`.
+    ///
+    /// Must be non-empty: without an address the head cannot open the link.
+    pub address: String,
+    /// The key authenticating this node to the head. Must be non-empty.
+    pub key: String,
+    /// What this node advertises it can carry.
+    ///
+    /// These are the node's own limits, read on the head at enrolment rather
+    /// than learned from a heartbeat, so placement can decide before a node
+    /// answers.
+    pub limits: LimitsConfig,
+}
+
 /// The fully resolved configuration the daemon runs on.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -956,6 +1010,9 @@ pub struct Config {
     /// Which half of the deployment this daemon serves. Omitted means `head`,
     /// the shape existing configurations already have with chat present.
     pub role: Role,
+    /// The nodes a head may place sessions on, or none when no fleet is
+    /// configured. Inert on a node, which is described by its own file.
+    pub fleet: Option<FleetConfig>,
     /// Chat connection and who may drive the bot, or none when this daemon
     /// serves no chat channel and starts no gateway.
     pub chat: Option<ChatConfig>,
@@ -1006,6 +1063,12 @@ pub mod defaults {
 
     /// Whether a top-level message must mention the bot to start a session.
     pub const START_ON_MENTION: bool = false;
+
+    /// The authoritative epoch when a fleet section names none.
+    ///
+    /// Zero says this list is the first one; it carries no claim about how
+    /// often the operator changes it.
+    pub const FLEET_EPOCH: u64 = 0;
 
     /// Configured sustained sends per second for the chat request budget.
     pub const CHAT_REQUEST_BUDGET_RATE: f64 = 40.0;

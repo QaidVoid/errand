@@ -16,10 +16,10 @@ use crate::config::redact::MIN_SCRUBBABLE_LENGTH;
 use crate::config::route::{Placement, RoutePolicy};
 use crate::config::schema::{
     self, AgentConfig, ChatConfig, Config, ConfigError, DelegateConfig, EgressConfig, EgressMode,
-    ForgeAppConfig, ForgeConfig, ForgeKind, ForgeTrigger, IncusConfig, LimitsConfig, NetworkMode,
-    OutputConfig, PluginConfig, PolicyExtraConfig, RequestBudgetConfig, RetentionConfig, Role,
-    SandboxBackend, SandboxConfig, ShutdownConfig, StorageConfig, StorageRoot, TimeoutsConfig,
-    WebConfig, WebLoginConfig,
+    FleetConfig, ForgeAppConfig, ForgeConfig, ForgeKind, ForgeTrigger, IncusConfig, LimitsConfig,
+    NetworkMode, NodeConfig, OutputConfig, PluginConfig, PolicyExtraConfig, RequestBudgetConfig,
+    RetentionConfig, Role, SandboxBackend, SandboxConfig, ShutdownConfig, StorageConfig,
+    StorageRoot, TimeoutsConfig, WebConfig, WebLoginConfig,
 };
 use crate::config::size::parse_size;
 use crate::config::usage::UsageShape;
@@ -27,11 +27,12 @@ use crate::config::usage::UsageShape;
 /// Variables the policy sets itself, and so refuses to take from a file.
 const SET_BY_THE_POLICY: [&str; 2] = ["PATH", "HOME"];
 
-const KNOWN_ROOT: [&str; 16] = [
+const KNOWN_ROOT: [&str; 17] = [
     // Not a setting: it is how an editor finds the schema to check the file
     // against, and refusing it would make the file uncheckable.
     "$schema",
     "role",
+    "fleet",
     "chat",
     "agent",
     "forge",
@@ -150,6 +151,8 @@ const KNOWN_TIMEOUTS: [&str; 6] = [
     "providerConnectMs",
     "drainMs",
 ];
+const KNOWN_FLEET: [&str; 2] = ["nodes", "epoch"];
+const KNOWN_NODE: [&str; 4] = ["name", "address", "key", "limits"];
 
 /// Collects reasons so that a first run reports all of them at once.
 #[derive(Default)]
@@ -602,6 +605,95 @@ fn path_list(
         }
     }
     paths
+}
+
+/// The authoritative epoch of a fleet, which must name a finite whole count.
+///
+/// Written as a JSON integer it is read exactly. A written float is accepted
+/// only when it holds a whole count that fits, so an infinity or a fraction
+/// cannot become an epoch that tells two heads they agree when they do not.
+fn fleet_epoch(source: &Map<String, Value>, problems: &mut Problems) -> u64 {
+    let Some(value) = source.get("epoch") else {
+        return schema::defaults::FLEET_EPOCH;
+    };
+    if let Some(epoch) = value.as_u64() {
+        return epoch;
+    }
+    if let Some(amount) = value.as_f64() {
+        if amount == 0.0 {
+            return 0;
+        }
+        if let Some(counted) = whole(amount) {
+            return counted;
+        }
+    }
+    problems.add(format!(
+        "fleet.epoch must be a finite whole number of at least zero and at most {}",
+        u64::MAX
+    ));
+    schema::defaults::FLEET_EPOCH
+}
+
+/// The fleet a head places sessions on, or none when the file names none.
+///
+/// A section that is present must name at least one node, and every node must
+/// carry a name, an address and a key that can be used: an entry that cannot
+/// identify or reach a node would leave placement choosing nothing. Names are
+/// unique because status and placement both speak of a node by its name.
+fn validate_fleet(raw: &Map<String, Value>, problems: &mut Problems) -> Option<FleetConfig> {
+    let value = raw.get("fleet")?;
+    let Some(source) = value.as_object() else {
+        problems.add("fleet must be an object with nodes and epoch");
+        return None;
+    };
+    reject_unknown(source, &KNOWN_FLEET, "fleet", problems);
+
+    let epoch = fleet_epoch(source, problems);
+    let mut nodes = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    match source.get("nodes") {
+        None => problems.add("fleet.nodes is required and must be a non-empty list of nodes"),
+        Some(Value::Array(entries)) => {
+            for (index, entry) in entries.iter().enumerate() {
+                let place = format!("fleet.nodes[{index}]");
+                let Some(fields) = entry.as_object() else {
+                    problems.add(format!("{place} must be an object naming a node"));
+                    continue;
+                };
+                reject_unknown(fields, &KNOWN_NODE, &place, problems);
+                let name = required_string(fields, "name", &place, problems);
+                if !name.is_empty() && !names.insert(name.clone()) {
+                    problems.add(format!(
+                        "fleet.nodes.{name} repeats a node name; every node needs its own name"
+                    ));
+                }
+                if fields
+                    .get("limits")
+                    .is_some_and(|limits| !limits.is_object())
+                {
+                    problems.add(format!(
+                        "{place}.limits must be an object of advertised limits"
+                    ));
+                }
+                nodes.push(NodeConfig {
+                    name,
+                    address: required_string(fields, "address", &place, problems),
+                    key: required_string(fields, "key", &place, problems),
+                    limits: limits_from(
+                        &section(fields, "limits"),
+                        &format!("{place}.limits"),
+                        problems,
+                    ),
+                });
+            }
+            if entries.is_empty() {
+                problems.add("fleet.nodes is empty; a fleet must name at least one node");
+            }
+        }
+        Some(_) => problems.add("fleet.nodes must be a list of nodes"),
+    }
+
+    Some(FleetConfig { nodes, epoch })
 }
 
 /// The chat section, or none when the file names none.
@@ -2297,42 +2389,47 @@ fn validate_web_login(
 
 fn validate_limits(raw: &Map<String, Value>, problems: &mut Problems) -> LimitsConfig {
     let source = section(raw, "limits");
-    reject_unknown(&source, &KNOWN_LIMITS, "limits", problems);
+    limits_from(&source, "limits", problems)
+}
+
+/// Reads one advertised limit object, named by `place` in any refusal.
+fn limits_from(source: &Map<String, Value>, place: &str, problems: &mut Problems) -> LimitsConfig {
+    reject_unknown(source, &KNOWN_LIMITS, place, problems);
 
     LimitsConfig {
         max_concurrent_turns: positive_as(
-            &source,
+            source,
             "maxConcurrentTurns",
             schema::defaults::MAX_CONCURRENT_TURNS,
-            "limits",
+            place,
             problems,
         ),
         max_live_sessions: positive_as(
-            &source,
+            source,
             "maxLiveSessions",
             schema::defaults::MAX_LIVE_SESSIONS,
-            "limits",
+            place,
             problems,
         ),
         max_queue_length: positive_as(
-            &source,
+            source,
             "maxQueueLength",
             schema::defaults::MAX_QUEUE_LENGTH,
-            "limits",
+            place,
             problems,
         ),
         max_queue_wait_ms: positive_as(
-            &source,
+            source,
             "maxQueueWaitMs",
             schema::defaults::MAX_QUEUE_WAIT_MS,
-            "limits",
+            place,
             problems,
         ),
         allowed_attachment_hosts: host_list(
-            &source,
+            source,
             "allowedAttachmentHosts",
             &schema::defaults::ALLOWED_ATTACHMENT_HOSTS,
-            "limits",
+            place,
             problems,
         ),
     }
@@ -2782,6 +2879,7 @@ pub fn validate_config(parsed: &Value) -> Result<Config, ConfigError> {
         "config",
         &mut problems,
     );
+    let fleet = validate_fleet(raw, &mut problems);
     let chat = validate_chat(raw, &mut problems);
     let agent = validate_agent(raw, starts_sessions(raw, role), &mut problems);
     let forge = validate_forge(raw, &mut problems);
@@ -2852,6 +2950,7 @@ pub fn validate_config(parsed: &Value) -> Result<Config, ConfigError> {
     if problems.found.is_empty() {
         Ok(Config {
             role,
+            fleet,
             chat,
             agent,
             forge,
