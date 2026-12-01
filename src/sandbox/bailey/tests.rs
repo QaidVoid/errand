@@ -130,6 +130,16 @@ fn bailey_with(
     BaileySandbox::new(config.clone(), silent(), root.to_owned(), run, options)
 }
 
+/// Bailey sandboxes die with their launcher, so there is nothing to sweep and
+/// this backend reports no orphans at all.
+#[test]
+fn bailey_reports_no_orphans() {
+    let (run, _calls) = fake_run(BTreeMap::new());
+    let sandbox = bailey_with(&config(), "/tmp/bailey-test", run, BaileyOptions::default());
+    assert!(sandbox.list_orphans().is_empty());
+    assert_eq!(sandbox.remove_orphans(&["errand-old".to_owned()]), 0);
+}
+
 #[tokio::test]
 async fn a_host_missing_landlock_cannot_run_this_backend_at_all() {
     let mut answers = BTreeMap::new();

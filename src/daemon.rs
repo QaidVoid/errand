@@ -93,6 +93,9 @@ pub enum StartError {
     /// The configuration names a provider the kage sessions run would refuse.
     #[error(transparent)]
     Refused(#[from] ConfigError),
+    /// Sandboxes on this host belong to another deployment.
+    #[error("sandboxes belong to another deployment and were left alone: {0}")]
+    ForeignSandbox(String),
 }
 
 /// Builds the backend named in configuration. Never falls back to the other.
@@ -561,7 +564,10 @@ impl Daemon {
             "thread index loaded",
             &fields([("threads", LogValue::from(threads))]),
         );
-        self.sessions.sweep_orphans().await;
+        let swept = self.sessions.sweep_orphans().await;
+        if !swept.foreign.is_empty() {
+            return Err(StartError::ForeignSandbox(swept.foreign.join(", ")));
+        }
         self.accepting.store(true, Ordering::SeqCst);
         Ok(report)
     }

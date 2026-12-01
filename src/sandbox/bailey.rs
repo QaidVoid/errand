@@ -20,7 +20,7 @@ use crate::sandbox::BaileyStop;
 use crate::sandbox::SandboxHandle;
 use crate::sandbox::agent_config::write_agent_config;
 use crate::sandbox::backend::{
-    AgentCommand, CapabilityReport, LaunchSettings, LiveSettings, SandboxLaunch,
+    AgentCommand, CapabilityReport, LaunchSettings, LiveSettings, Orphan, SandboxLaunch,
     SandboxLaunchError, SandboxUnavailableError, agent_command, agent_memory_path, fresh_disk_tmp,
     sandbox_name,
 };
@@ -684,7 +684,7 @@ impl BaileySandbox {
         clippy::unused_self,
         reason = "the signature matches the other backend's, which is the contract"
     )]
-    pub fn list_orphans(&self) -> Vec<String> {
+    pub fn list_orphans(&self) -> Vec<Orphan> {
         Vec::new()
     }
 

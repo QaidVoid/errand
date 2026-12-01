@@ -17,7 +17,7 @@ use crate::config::schema::{
     EgressConfig, EgressMode, IncusConfig, NetworkMode, SandboxBackend, SandboxConfig,
 };
 use crate::log::{LogFields, Logger};
-use crate::sandbox::backend::{Denials, SandboxLaunch, disk_tmp_dir};
+use crate::sandbox::backend::{Denials, Orphan, SandboxLaunch, disk_tmp_dir};
 use crate::sandbox::broker::{BrokerTemplate, DIAL_TIMEOUT};
 use crate::sandbox::kage_providers::INSTALLED_JSON;
 use crate::sandbox::{IncusStop, Run, RunResult};
@@ -695,7 +695,8 @@ async fn orphans_are_the_instances_carrying_the_system_label() {
             (
                 0,
                 serde_json::json!([
-                    {"name": "errand-a", "config": {"user.errand.system": "true"}},
+                    {"name": "errand-a", "config": {"user.errand.system": "true", "user.errand.deployment": "deployment-under-test"}},
+                    {"name": "errand-nolabel", "config": {"user.errand.system": "true"}},
                     {"name": "errand-golden", "config": {}},
                 ])
                 .to_string(),
@@ -705,7 +706,19 @@ async fn orphans_are_the_instances_carrying_the_system_label() {
         }
     });
     let sandbox = probed(config(), &root, super::HostFacts::default(), run);
-    assert_eq!(sandbox.list_orphans().await.expect("listed"), ["errand-a"]);
+    assert_eq!(
+        sandbox.list_orphans().await.expect("listed"),
+        [
+            Orphan {
+                name: "errand-a".to_owned(),
+                deployment: Some("deployment-under-test".to_owned()),
+            },
+            Orphan {
+                name: "errand-nolabel".to_owned(),
+                deployment: None,
+            },
+        ]
+    );
 }
 
 #[tokio::test]

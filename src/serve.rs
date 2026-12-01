@@ -1249,7 +1249,9 @@ async fn run(
         Err(error) => {
             log.error(&error.to_string(), &fields([]));
             return match error {
-                StartError::Unavailable(_) | StartError::Refused(_) => Exit::Refused,
+                StartError::Unavailable(_)
+                | StartError::Refused(_)
+                | StartError::ForeignSandbox(_) => Exit::Refused,
                 StartError::EnforcementGap(_) => Exit::EnforcementGap,
             };
         }
@@ -1807,8 +1809,12 @@ async fn run(
     *sessions_holder.lock().await = Some(Arc::clone(&daemon));
 
     let kage_providers = report.kage_providers.clone();
-    if daemon.start(Some(report)).await.is_err() {
-        return Exit::Failed;
+    if let Err(error) = daemon.start(Some(report)).await {
+        log.error(&error.to_string(), &fields([]));
+        return match error {
+            StartError::ForeignSandbox(_) | StartError::Refused(_) => Exit::Refused,
+            StartError::Unavailable(_) | StartError::EnforcementGap(_) => Exit::Failed,
+        };
     }
     collect_cold_sessions(Arc::clone(&daemon), live.clone(), log.clone());
     if let Some(forge) = config.forge.as_ref() {

@@ -25,9 +25,9 @@ use crate::sandbox::Run;
 use crate::sandbox::SandboxHandle;
 use crate::sandbox::agent_config::write_agent_config;
 use crate::sandbox::backend::{
-    AGENT_HOME, AgentCommand, CapabilityReport, LaunchSettings, LiveSettings, SandboxLaunch,
-    SandboxLaunchError, SandboxUnavailableError, WORKSPACE_PATH, agent_command, agent_memory_path,
-    disk_tmp_dir, sandbox_name,
+    AGENT_HOME, AgentCommand, CapabilityReport, LaunchSettings, LiveSettings, Orphan,
+    SandboxLaunch, SandboxLaunchError, SandboxUnavailableError, WORKSPACE_PATH, agent_command,
+    agent_memory_path, disk_tmp_dir, sandbox_name,
 };
 use crate::sandbox::broker::{BrokerListen, BrokerTemplate, SessionBroker};
 use crate::sandbox::egress::{
@@ -1526,9 +1526,9 @@ impl IncusSandbox {
             .map_err(|error| SandboxLaunchError(error.to_string()))
     }
 
-    /// Names of system containers this system owns that no live session
-    /// claims.
-    pub async fn list_orphans(&self) -> Result<Vec<String>, SandboxLaunchError> {
+    /// Sandboxes this system owns that no live session claims, with the
+    /// deployment each carries.
+    pub async fn list_orphans(&self) -> Result<Vec<Orphan>, SandboxLaunchError> {
         let settings = self.settings.get();
         let project = settings.sandbox.incus.project.as_str();
         let mut args = base(project);
@@ -1557,10 +1557,19 @@ impl IncusSandbox {
                     == Some("true")
             })
             .filter_map(|instance| {
+                let config = instance.get("config").and_then(Value::as_object);
+                let label = config
+                    .and_then(|config| config.get("user.errand.deployment"))
+                    .and_then(Value::as_str)
+                    .filter(|label| !label.is_empty())
+                    .map(str::to_owned);
                 instance
                     .get("name")
                     .and_then(Value::as_str)
-                    .map(str::to_owned)
+                    .map(|name| Orphan {
+                        name: name.to_owned(),
+                        deployment: label,
+                    })
             })
             .collect())
     }

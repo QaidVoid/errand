@@ -31,7 +31,7 @@ use crate::provider::speech::{Endpoint as SpeechEndpoint, Spoken};
 use crate::provider::usage::SpentAccounts;
 use crate::sandbox::Backend;
 use crate::sandbox::backend::{
-    CapabilityReport, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
+    CapabilityReport, Orphan, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
 };
 use crate::sandbox::kage_providers::{KageProviders, as_installed};
 use crate::sandbox::paths;
@@ -290,10 +290,12 @@ struct FakeSandbox {
     guest_owned: Mutex<Vec<std::path::PathBuf>>,
     launched: Mutex<Vec<SandboxLaunch>>,
     agents: Mutex<Vec<QuietControls>>,
+    orphans: Mutex<Vec<Orphan>>,
+    removed: Mutex<Vec<String>>,
 }
 
 impl FakeSandbox {
-    fn new(report: Option<CapabilityReport>) -> Arc<Self> {
+    fn new(report: Option<CapabilityReport>, orphans: Vec<Orphan>) -> Arc<Self> {
         Arc::new(Self {
             report: Mutex::new(report),
             probe_fails: Mutex::new(false),
@@ -302,6 +304,8 @@ impl FakeSandbox {
             guest_owned: Mutex::new(Vec::new()),
             launched: Mutex::new(Vec::new()),
             agents: Mutex::new(Vec::new()),
+            orphans: Mutex::new(orphans),
+            removed: Mutex::new(Vec::new()),
         })
     }
 }
@@ -357,15 +361,18 @@ impl SandboxPool for FakeSandbox {
 
     fn list_orphans(
         &self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, SandboxLaunchError>> + Send + '_>> {
-        Box::pin(async { Ok(Vec::new()) })
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Orphan>, SandboxLaunchError>> + Send + '_>> {
+        Box::pin(async { Ok(self.orphans.lock().unwrap().clone()) })
     }
 
     fn remove_orphans<'a>(
         &'a self,
-        _names: &'a [String],
+        names: &'a [String],
     ) -> Pin<Box<dyn Future<Output = usize> + Send + 'a>> {
-        Box::pin(async { 0 })
+        Box::pin(async move {
+            self.removed.lock().unwrap().extend(names.iter().cloned());
+            names.len()
+        })
     }
 
     fn remove_as_guest<'a>(
@@ -577,6 +584,7 @@ struct DaemonCase {
     speak_text: Option<SpeakText>,
     refresh_models: Option<super::RefreshModels>,
     report: Option<CapabilityReport>,
+    orphans: Vec<Orphan>,
     start: bool,
     memory: Option<Arc<MemoryStore>>,
     catalog: Option<Catalog>,
@@ -594,6 +602,7 @@ impl Default for DaemonCase {
             speak_text: None,
             refresh_models: None,
             report: None,
+            orphans: Vec::new(),
             start: true,
             memory: None,
             catalog: None,
@@ -627,7 +636,7 @@ async fn with_daemon(
         posted: Arc::new(Mutex::new(Vec::new())),
         next: Mutex::new(1),
     });
-    let sandbox = FakeSandbox::new(case.report.clone());
+    let sandbox = FakeSandbox::new(case.report.clone(), case.orphans.clone());
     let replies = Arc::new(Mutex::new(Vec::new()));
     let files = Arc::new(Mutex::new(Vec::new()));
     let lines = Arc::new(Mutex::new(Vec::new()));
@@ -2110,6 +2119,48 @@ async fn a_gap_the_configuration_forbids_stops_the_daemon_starting() {
                     harness.daemon.start(None).await,
                     Err(StartError::EnforcementGap(_))
                 ));
+            })
+        },
+    )
+    .await;
+}
+
+/// A sandbox owned by another deployment is left in place and stops the
+/// daemon from starting, with the conflicting names in the refusal.
+#[tokio::test]
+async fn a_foreign_sandbox_refuses_the_daemon_start() {
+    with_daemon(
+        DaemonCase {
+            start: false,
+            orphans: vec![
+                Orphan {
+                    name: "errand-theirs".to_owned(),
+                    deployment: Some("another-deployment".to_owned()),
+                },
+                Orphan {
+                    name: "errand-mine".to_owned(),
+                    deployment: Some("deployment-under-test".to_owned()),
+                },
+            ],
+            ..Default::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                let refused = harness
+                    .daemon
+                    .start(None)
+                    .await
+                    .expect_err("a foreign sandbox refuses the start");
+                assert!(
+                    matches!(refused, StartError::ForeignSandbox(_)),
+                    "{refused}"
+                );
+                assert!(refused.to_string().contains("errand-theirs"), "{refused}");
+                assert!(!harness.daemon.is_accepting());
+                assert_eq!(
+                    *harness.sandbox.removed.lock().unwrap(),
+                    ["errand-mine".to_owned()]
+                );
             })
         },
     )
