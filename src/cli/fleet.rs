@@ -35,7 +35,7 @@ fn age(ms: Option<u64>) -> String {
 #[must_use]
 pub fn render_status(registry: &NodeRegistry, clock: &dyn Clock) -> String {
     let mut lines = vec![
-        "node         state    age     sessions  queue  log behind  chat429  provider429"
+        "node         state    age     sessions  queue  log behind  chat429  provider429  identifies"
             .to_owned(),
     ];
     for status in registry.nodes() {
@@ -46,7 +46,7 @@ pub fn render_status(registry: &NodeRegistry, clock: &dyn Clock) -> String {
             "down"
         };
         lines.push(format!(
-            "{:<12}  {:<7}  {:>7}  {:>8}  {:>5}  {:>11}  {:>7}  {:>11}",
+            "{:<12}  {:<7}  {:>7}  {:>8}  {:>5}  {:>11}  {:>7}  {:>11}  {:>10}",
             status.name,
             state,
             age(heartbeat_age),
@@ -55,6 +55,7 @@ pub fn render_status(registry: &NodeRegistry, clock: &dyn Clock) -> String {
             status.bytes_behind,
             status.chat429,
             status.provider429,
+            status.identifies,
         ));
     }
     lines.push(format!(
@@ -191,7 +192,10 @@ mod tests {
 
         assert_eq!(rows.len(), 3);
         for (row, name) in rows.iter().zip(["node-a", "node-b", "node-c"]) {
-            assert_eq!(row, &vec![name, "down", "never", "0", "0", "0", "0", "0"]);
+            assert_eq!(
+                row,
+                &vec![name, "down", "never", "0", "0", "0", "0", "0", "0"]
+            );
         }
         assert!(report.contains("epoch 7  deployment 11111111-2222-3333-4444-555555555555"));
     }
@@ -206,6 +210,7 @@ mod tests {
         active.bytes_behind = 512;
         active.chat429 = 6;
         active.provider429 = 7;
+        active.identifies = 8;
         let head = registry(9, &[active]);
         let report = render_status(&head, &FixedClock(1_700_000_007_000));
 
@@ -215,8 +220,29 @@ mod tests {
             .expect("the node has a row");
         assert_eq!(
             row.split_whitespace().collect::<Vec<_>>(),
-            vec!["node-a", "up", "7s", "3", "4", "512", "6", "7"]
+            vec!["node-a", "up", "7s", "3", "4", "512", "6", "7", "8"]
         );
         assert!(report.contains("epoch 9  deployment 11111111-2222-3333-4444-555555555555"));
+    }
+
+    /// A node with a known identify count reports it in its fleet status row.
+    #[test]
+    fn identifies_count_is_shown_in_fleet_status() {
+        let mut active = idle("node-a");
+        active.heartbeat_at = Some(1_700_000_000_000);
+        active.identifies = 42;
+        let head = registry(3, &[active]);
+        let report = render_status(&head, &FixedClock(1_700_000_000_000));
+
+        let header = report.lines().next().expect("the report has a header");
+        assert!(header.split_whitespace().any(|field| field == "identifies"));
+        let row = report
+            .lines()
+            .find(|line| line.starts_with("node-a"))
+            .expect("the node has a row");
+        assert_eq!(
+            row.split_whitespace().collect::<Vec<_>>(),
+            vec!["node-a", "up", "0s", "0", "0", "0", "0", "0", "42"]
+        );
     }
 }
