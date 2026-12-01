@@ -23,7 +23,7 @@ use crate::provider::discover::Catalog;
 use crate::provider::models::{Matched, match_model};
 use crate::provider::usage::SpentAccounts;
 use crate::sandbox::backend::{
-    CapabilityReport, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
+    CapabilityReport, Orphan, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
 };
 use crate::session::event::{EndReason, NoticeLevel, SessionEvent};
 use crate::session::event_log::{EventLog, RealFiles};
@@ -83,6 +83,18 @@ impl StartOutcome {
             StartOutcome::Refused { .. } => None,
         }
     }
+}
+
+/// What a startup sweep of the sandboxes left by earlier runs did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SweepResult {
+    /// Sandboxes this deployment owned and removed.
+    pub removed: usize,
+    /// Sandboxes left alone because another deployment owns them.
+    ///
+    /// Their presence refuses the start, so a daemon never fights a
+    /// deployment it did not create.
+    pub foreign: Vec<String>,
 }
 
 /// A thread creation, as a boxed future.
@@ -146,13 +158,14 @@ pub trait SandboxPool: Send + Sync {
         launch: SandboxLaunch,
     ) -> Pin<Box<dyn Future<Output = Result<RunningBox, SandboxLaunchError>> + Send>>;
 
-    /// Names the sandboxes a previous run left behind.
+    /// Names the sandboxes a previous run left behind, with the deployment
+    /// each carries.
     ///
     /// A failure to list is an error, never an empty list: a sandbox left
     /// running must not look like one that is gone.
     fn list_orphans(
         &self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, SandboxLaunchError>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Orphan>, SandboxLaunchError>> + Send + '_>>;
 
     /// Removes the named sandboxes, returning how many went.
     fn remove_orphans<'a>(
@@ -490,12 +503,19 @@ impl SessionManager {
             .contains(thread_id)
     }
 
-    /// Removes sandboxes left behind by a previous run.
+    /// Removes sandboxes left behind by this deployment's previous runs.
+    ///
+    /// A sandbox carrying another deployment's label is never touched. It is
+    /// reported so the caller can refuse to start rather than fight a
+    /// deployment it does not own. A sandbox with no label is treated as
+    /// owned, preserving setups created before labels existed. A labelled
+    /// sandbox is ours only when this deployment has an id and the label
+    /// matches it, so an empty local id leaves every labelled sandbox foreign.
     ///
     /// Runs before the gateway accepts anything, so a crashed daemon cannot
     /// leave containers running against a project while a new daemon starts
     /// more.
-    pub async fn sweep_orphans(&self) -> usize {
+    pub async fn sweep_orphans(&self) -> SweepResult {
         let orphans = match self.options.sandbox.list_orphans().await {
             Ok(orphans) => orphans,
             Err(error) => {
@@ -503,21 +523,38 @@ impl SessionManager {
                     "could not list sandboxes left by a previous run, so none were removed",
                     &fields([("detail", error.to_string().into())]),
                 );
-                return 0;
+                return SweepResult::default();
             }
         };
-        if orphans.is_empty() {
-            return 0;
+        let ours = &self.shared.deployment;
+        let (owned, foreign): (Vec<_>, Vec<_>) = orphans.into_iter().partition(|orphan| {
+            orphan
+                .deployment
+                .as_deref()
+                .is_none_or(|label| label.is_empty() || (!ours.is_empty() && label == ours))
+        });
+        let names: Vec<String> = owned.iter().map(|orphan| orphan.name.clone()).collect();
+        let removed = self.options.sandbox.remove_orphans(&names).await;
+        if !names.is_empty() {
+            self.options.log.info(
+                "removed sandboxes left by a previous run",
+                &fields([
+                    ("found", LogValue::from(names.len())),
+                    ("removed", LogValue::from(removed)),
+                ]),
+            );
         }
-        let removed = self.options.sandbox.remove_orphans(&orphans).await;
-        self.options.log.info(
-            "removed sandboxes left by a previous run",
-            &fields([
-                ("found", LogValue::from(orphans.len())),
-                ("removed", LogValue::from(removed)),
-            ]),
-        );
-        removed
+        let foreign_names: Vec<String> = foreign.iter().map(|orphan| orphan.name.clone()).collect();
+        if !foreign_names.is_empty() {
+            self.options.log.warn(
+                "sandboxes left by another deployment were left alone",
+                &fields([("names", LogValue::from(foreign_names.join(", ")))]),
+            );
+        }
+        SweepResult {
+            removed,
+            foreign: foreign_names,
+        }
     }
 
     /// Starts a session for a message in the served channel.

@@ -18,7 +18,7 @@ use crate::log::{LogFields, Logger};
 use crate::provider::discover::Catalog;
 use crate::provider::usage::SpentAccounts;
 use crate::sandbox::backend::{
-    CapabilityReport, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
+    CapabilityReport, Orphan, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
 };
 use crate::sandbox::kage_providers::KageProviders;
 use crate::sandbox::paths;
@@ -208,7 +208,7 @@ impl SandboxPool for FakeSandbox {
 
     fn list_orphans(
         &self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, SandboxLaunchError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Orphan>, SandboxLaunchError>> + Send + '_>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 

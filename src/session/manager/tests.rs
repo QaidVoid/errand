@@ -24,7 +24,7 @@ use crate::provider::discover::Catalog;
 use crate::provider::models::AvailableModel;
 use crate::provider::usage::SpentAccounts;
 use crate::sandbox::backend::{
-    CapabilityReport, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
+    CapabilityReport, Orphan, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
 };
 use crate::sandbox::kage_providers::KageProviders;
 use crate::sandbox::paths;
@@ -196,7 +196,7 @@ impl AgentProcess for QuietAgent {
 struct FakeSandbox {
     launched: Mutex<Vec<SandboxLaunch>>,
     agents: Mutex<Vec<(Arc<QuietAgent>, QuietControls)>>,
-    orphans: Mutex<Vec<String>>,
+    orphans: Mutex<Vec<Orphan>>,
     removed: Mutex<Vec<String>>,
 }
 
@@ -308,7 +308,7 @@ impl SandboxPool for FakeSandbox {
 
     fn list_orphans(
         &self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, SandboxLaunchError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Orphan>, SandboxLaunchError>> + Send + '_>> {
         Box::pin(async { Ok(self.orphans.lock().unwrap().clone()) })
     }
 
@@ -2199,15 +2199,150 @@ async fn the_thread_a_session_belongs_to_is_known_live_or_remembered() {
     .await;
 }
 
+/// A sandbox another deployment owns is never removed, and is named so the
+/// caller can refuse the start.
+#[tokio::test(start_paused = true)]
+async fn a_foreign_sandbox_is_left_alone_and_reported() {
+    with_manager(|harness| {
+        Box::pin(async move {
+            *harness.sandbox.orphans.lock().unwrap() = vec![
+                Orphan {
+                    name: "errand-mine".to_owned(),
+                    deployment: Some("deployment-under-test".to_owned()),
+                },
+                Orphan {
+                    name: "errand-theirs".to_owned(),
+                    deployment: Some("another-deployment".to_owned()),
+                },
+            ];
+
+            let swept = harness.manager.sweep_orphans().await;
+            assert_eq!(swept.removed, 1);
+            assert_eq!(swept.foreign, ["errand-theirs"]);
+            assert_eq!(
+                *harness.sandbox.removed.lock().unwrap(),
+                ["errand-mine".to_owned()]
+            );
+        })
+    })
+    .await;
+}
+
+/// A sandbox that carries no label predates labels and stays ours to sweep.
+#[tokio::test(start_paused = true)]
+async fn an_unlabelled_sandbox_counts_as_ours() {
+    with_manager(|harness| {
+        Box::pin(async move {
+            *harness.sandbox.orphans.lock().unwrap() = vec![Orphan {
+                name: "errand-old".to_owned(),
+                deployment: None,
+            }];
+
+            let swept = harness.manager.sweep_orphans().await;
+            assert_eq!(
+                swept,
+                super::SweepResult {
+                    removed: 1,
+                    foreign: Vec::new(),
+                }
+            );
+            assert_eq!(
+                *harness.sandbox.removed.lock().unwrap(),
+                ["errand-old".to_owned()]
+            );
+        })
+    })
+    .await;
+}
+
+/// With no deployment id of its own, only an unlabeled sandbox is ours. A
+/// labelled sandbox belongs to the deployment named on it, so it is reported
+/// as foreign rather than removed.
+#[tokio::test(start_paused = true)]
+async fn a_manager_without_a_deployment_id_sweeps_only_unlabelled_sandboxes() {
+    // The manager fixture always carries an id; rebuild one with an empty id.
+    let root = tempfile::tempdir().expect("a temp directory");
+    let settings = config_with(root.path(), &json!({}));
+    let storage = Arc::new(Plan::for_host(&settings));
+    let sandbox = FakeSandbox::new();
+    *sandbox.orphans.lock().unwrap() = vec![
+        Orphan {
+            name: "errand-old".to_owned(),
+            deployment: None,
+        },
+        Orphan {
+            name: "errand-theirs".to_owned(),
+            deployment: Some("some-deployment".to_owned()),
+        },
+    ];
+    let threads = FakeThreads::new();
+    let registry = Arc::new(Mutex::new(ThreadRegistry::new(
+        ThreadRegistry::path_for(root.path().display().to_string().as_str()),
+        silent(),
+    )));
+    let scheduler = Scheduler::start(
+        settings.limits.clone(),
+        Arc::new(crate::admission::scheduler::SystemClock::new(|_| {})),
+        5_000,
+        300_000,
+        750,
+    );
+    let catalog = Catalog::new(
+        settings.agent.providers.clone(),
+        listed(),
+        settings.agent.aliases.clone(),
+    );
+    let manager = SessionManager::new(ManagerOptions {
+        config: LiveConfig::new(settings),
+        storage,
+        sandbox: Arc::clone(&sandbox) as Arc<dyn SandboxPool>,
+        scheduler: Arc::clone(&scheduler),
+        threads: threads as Arc<dyn ThreadFactory>,
+        registry,
+        deployment: String::new(),
+        log: silent(),
+        make_id: None,
+        unavailable: None,
+        spent_accounts: SpentAccounts::default(),
+        provider429: crate::provider::usage::Provider429Counter::default(),
+        operator_ids: None,
+        memory: None,
+        describe_images: None,
+        draw_image: None,
+        speak_text: None,
+        fetch_linked: None,
+        public_url: None,
+        catalog,
+        delegate_base_url: None,
+        now: Some(Arc::new(|| 1_000)),
+        start_pacer: Arc::new(NoStartPacing),
+    });
+
+    let swept = manager.sweep_orphans().await;
+    assert_eq!(swept.foreign, ["errand-theirs"]);
+    assert_eq!(swept.removed, 1);
+    assert_eq!(*sandbox.removed.lock().unwrap(), ["errand-old".to_owned()]);
+}
+
 /// A crashed daemon must not leave containers running against a project.
 #[tokio::test(start_paused = true)]
 async fn sandboxes_left_by_a_previous_run_are_swept_before_anything_starts() {
     with_manager(|harness| {
         Box::pin(async move {
+            let owned = |name: &str| Orphan {
+                name: name.to_owned(),
+                deployment: None,
+            };
             *harness.sandbox.orphans.lock().unwrap() =
-                vec!["errand-old-1".to_owned(), "errand-old-2".to_owned()];
+                vec![owned("errand-old-1"), owned("errand-old-2")];
 
-            assert_eq!(harness.manager.sweep_orphans().await, 2);
+            assert_eq!(
+                harness.manager.sweep_orphans().await,
+                super::SweepResult {
+                    removed: 2,
+                    foreign: Vec::new(),
+                }
+            );
             assert_eq!(
                 *harness.sandbox.removed.lock().unwrap(),
                 ["errand-old-1".to_owned(), "errand-old-2".to_owned()]

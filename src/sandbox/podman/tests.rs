@@ -12,7 +12,7 @@ use crate::config::schema::{
 use crate::config::size::parse_size;
 use crate::log::{LogFields, Logger};
 use crate::sandbox::Run;
-use crate::sandbox::backend::{DEPLOYMENT_LABEL, Denials, SYSTEM_LABEL, SandboxLaunch};
+use crate::sandbox::backend::{DEPLOYMENT_LABEL, Denials, Orphan, SYSTEM_LABEL, SandboxLaunch};
 use crate::sandbox::kage_providers::INSTALLED_JSON;
 
 /// Flags that would undo the isolation this backend exists to provide.
@@ -569,14 +569,28 @@ async fn leftover_containers_are_found_by_label_and_removed() {
     let mut answers = BTreeMap::new();
     answers.insert(
         "ps".to_owned(),
-        (Some(0), Some("errand-s-1\nerrand-s-2\n".to_owned())),
+        (
+            Some(0),
+            Some(
+                "errand-s-1\tdeployment-under-test\nerrand-s-2\tdeployment-under-test\n".to_owned(),
+            ),
+        ),
     );
     let (run, calls) = fake_run(answers);
     let sandbox = PodmanSandbox::new(config(), silent(), run, BTreeMap::new(), None);
 
     assert_eq!(
         sandbox.list_orphans().await.expect("listed"),
-        vec!["errand-s-1".to_owned(), "errand-s-2".to_owned()]
+        vec![
+            Orphan {
+                name: "errand-s-1".to_owned(),
+                deployment: Some("deployment-under-test".to_owned()),
+            },
+            Orphan {
+                name: "errand-s-2".to_owned(),
+                deployment: Some("deployment-under-test".to_owned()),
+            },
+        ]
     );
     assert_eq!(
         sandbox

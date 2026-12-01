@@ -10,6 +10,7 @@ use crate::agent::client::AgentProcess;
 use crate::log::Logger;
 use crate::log::fields;
 use crate::sandbox::backend::CapabilityReport;
+use crate::sandbox::backend::Orphan;
 use crate::sandbox::backend::SandboxLaunch;
 use crate::sandbox::backend::SandboxLaunchError;
 use crate::sandbox::backend::SandboxUnavailableError;
@@ -479,8 +480,9 @@ impl Backend {
         }
     }
 
-    /// Names of sandboxes this system owns that no live session claims.
-    pub async fn list_orphans(&self) -> Result<Vec<String>, backend::SandboxLaunchError> {
+    /// Sandboxes this system owns that no live session claims, with the
+    /// deployment each carries.
+    pub async fn list_orphans(&self) -> Result<Vec<backend::Orphan>, backend::SandboxLaunchError> {
         match self {
             Backend::Bailey(bailey) => Ok(bailey.list_orphans()),
             Backend::Podman(podman) => podman.list_orphans().await,
@@ -567,7 +569,7 @@ impl SandboxPool for Backend {
 
     fn list_orphans(
         &self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, SandboxLaunchError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Orphan>, SandboxLaunchError>> + Send + '_>> {
         Box::pin(async move { Self::list_orphans(self).await })
     }
 
