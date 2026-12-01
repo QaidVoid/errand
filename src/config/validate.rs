@@ -603,11 +603,19 @@ fn path_list(
     paths
 }
 
-fn validate_chat(raw: &Map<String, Value>, problems: &mut Problems) -> ChatConfig {
-    let source = section(raw, "chat");
-    reject_unknown(&source, &KNOWN_CHAT, "chat", problems);
+/// The chat section, or none when the file names none.
+///
+/// A file without chat serves no gateway. A file that names one is held to
+/// every rule the channel needs, since a partial gateway cannot be started.
+fn validate_chat(raw: &Map<String, Value>, problems: &mut Problems) -> Option<ChatConfig> {
+    let value = raw.get("chat")?;
+    let Some(source) = value.as_object() else {
+        problems.add("chat must be an object with token, channelId and allowedUserIds");
+        return None;
+    };
+    reject_unknown(source, &KNOWN_CHAT, "chat", problems);
 
-    let allowed = id_list(&source, "allowedUserIds", "chat", problems);
+    let allowed = id_list(source, "allowedUserIds", "chat", problems);
     if allowed.is_empty() {
         problems.add(
             "chat.allowedUserIds is required and must list at least one account; there is no \
@@ -615,28 +623,28 @@ fn validate_chat(raw: &Map<String, Value>, problems: &mut Problems) -> ChatConfi
         );
     }
 
-    ChatConfig {
-        token: required_token(&source, "chat", problems),
-        channel_id: required_string(&source, "channelId", "chat", problems),
+    Some(ChatConfig {
+        token: required_token(source, "chat", problems),
+        channel_id: required_string(source, "channelId", "chat", problems),
         allowed_user_ids: allowed,
-        blocked_user_ids: id_list(&source, "blockedUserIds", "chat", problems),
-        operator_user_ids: id_list(&source, "operatorUserIds", "chat", problems),
+        blocked_user_ids: id_list(source, "blockedUserIds", "chat", problems),
+        operator_user_ids: id_list(source, "operatorUserIds", "chat", problems),
         start_on_mention: flag(
-            &source,
+            source,
             "startOnMention",
             schema::defaults::START_ON_MENTION,
             "chat",
             problems,
         ),
-        request_budget: validate_request_budget(&source, problems),
+        request_budget: validate_request_budget(source, problems),
         identify_floor: count_or_zero(
-            &source,
+            source,
             "identifyFloor",
             schema::defaults::IDENTIFY_FLOOR,
             "chat",
             problems,
         ),
-    }
+    })
 }
 
 /// A count that may be zero to turn a guard off, and otherwise must be a
@@ -2239,6 +2247,16 @@ fn validate_web(raw: &Map<String, Value>, problems: &mut Problems) -> Option<Web
         public_url: optional_string(&source, "publicUrl", "web", problems),
         login: validate_web_login(&source, problems),
     };
+
+    // The login checks a visitor's membership through the bot in the served
+    // channel. Without chat there is neither a guild nor a bot client, so
+    // that check could never let anybody in.
+    if web.login.is_some() && !raw.contains_key("chat") {
+        problems.add(
+            "web.login needs chat: a visitor's membership is checked through the bot in the \
+             served channel; set chat, or remove web.login and use the interface without a login",
+        );
+    }
 
     // The bind check cannot see a tunnel: what arrives through one comes from
     // loopback like everything else. A public address is the operator saying

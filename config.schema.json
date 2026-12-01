@@ -5,7 +5,7 @@
   "properties": {
     "chat": {
       "type": "object",
-      "description": "Chat connection and who may drive the bot.",
+      "description": "Chat connection and who may drive the bot, or none when this daemon serves no chat channel and starts no gateway.",
       "additionalProperties": false,
       "properties": {
         "token": {
@@ -856,7 +856,6 @@
     }
   },
   "required": [
-    "chat",
     "agent",
     "projectRoot",
     "stateDir",

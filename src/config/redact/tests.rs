@@ -82,7 +82,7 @@ fn redacting_for_the_log_does_not_disturb_the_configuration() {
     let held = config();
     let _ = redact_config(&held);
 
-    assert_eq!(held.chat.token, TOKEN);
+    assert_eq!(held.chat.as_ref().expect("chat is configured").token, TOKEN);
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn a_value_too_short_to_be_a_credential_is_not_scrubbed_from_prose() {
     );
 
     let mut shortened = config();
-    shortened.chat.token = "short".to_owned();
+    shortened.chat.as_mut().expect("chat is configured").token = "short".to_owned();
     let mut held = secret_values(&shortened);
     held.sort();
     let mut expected = vec![

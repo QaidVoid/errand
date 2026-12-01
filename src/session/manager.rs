@@ -320,10 +320,12 @@ impl SessionManager {
         let shared = Arc::new(Shared {
             scheduler: Arc::clone(&options.scheduler),
             log: options.log.clone(),
-            operator_ids: options
-                .operator_ids
-                .clone()
-                .unwrap_or_else(|| starting.chat.operator_user_ids.clone()),
+            operator_ids: options.operator_ids.clone().unwrap_or_else(|| {
+                starting
+                    .chat
+                    .as_ref()
+                    .map_or_else(Vec::new, |chat| chat.operator_user_ids.clone())
+            }),
             memory: options.memory.clone(),
             describe_images: options.describe_images.clone(),
             draw_image: options.draw_image.clone(),

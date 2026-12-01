@@ -122,7 +122,10 @@ fn a_valid_file_loads() {
         |_| false,
     )
     .expect("a valid file loads");
-    assert_eq!(config.chat.channel_id, "c");
+    assert_eq!(
+        config.chat.as_ref().expect("chat is configured").channel_id,
+        "c"
+    );
 }
 
 #[test]
@@ -230,11 +233,29 @@ fn comments_and_trailing_commas_are_read_so_a_config_can_be_annotated() {
         |_| false,
     )
     .expect("a JSONC file loads");
-    assert_eq!(config.chat.channel_id, "c");
+    assert_eq!(
+        config.chat.as_ref().expect("chat is configured").channel_id,
+        "c"
+    );
 }
 
 #[test]
 fn a_file_that_parses_but_says_something_impossible_lists_every_reason() {
+    let error = load_config(
+        "/c.json",
+        |_| Ok(json!({ "chat": {} }).to_string()),
+        &Environment::new(),
+        |_| false,
+    )
+    .expect_err("a file with a partial chat section is refused");
+
+    assert!(error.problems.len() > 3, "{:?}", error.problems);
+}
+
+/// An empty file now needs only the agent and the two directories, absent
+/// chat: it is still refused, but by fewer rules than a partial gateway.
+#[test]
+fn an_empty_file_names_what_it_still_needs_without_demanding_chat() {
     let error = load_config(
         "/c.json",
         |_| Ok("{}".to_owned()),
@@ -243,7 +264,10 @@ fn a_file_that_parses_but_says_something_impossible_lists_every_reason() {
     )
     .expect_err("an empty file is refused");
 
-    assert!(error.problems.len() > 3);
+    let said = error.problems.join("\n");
+    assert!(!said.contains("chat."), "{said}");
+    assert!(said.contains("agent.provider"), "{said}");
+    assert!(said.contains("projectRoot"), "{said}");
 }
 
 #[test]

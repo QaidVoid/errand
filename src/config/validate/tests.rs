@@ -51,7 +51,10 @@ fn problems_contain(raw: &Value, needle: &str) -> bool {
 fn a_minimal_file_resolves_with_the_documented_defaults_filled_in() {
     let config = validate_config(&valid(json!({}))).expect("a minimal file resolves");
 
-    assert_eq!(config.chat.channel_id, "111222333444555666");
+    assert_eq!(
+        config.chat.as_ref().expect("chat is configured").channel_id,
+        "111222333444555666"
+    );
     assert_eq!(config.agent.model, None);
     assert_eq!(config.sandbox.backend, defaults::BACKEND);
     assert_eq!(
@@ -63,7 +66,14 @@ fn a_minimal_file_resolves_with_the_documented_defaults_filled_in() {
         config.timeouts.provider_connect_ms,
         defaults::PROVIDER_CONNECT_MS
     );
-    assert_eq!(config.chat.blocked_user_ids, Vec::<String>::new());
+    assert_eq!(
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .blocked_user_ids,
+        Vec::<String>::new()
+    );
     assert_eq!(
         config.agent.max_provider_retries,
         defaults::MAX_PROVIDER_RETRIES
@@ -101,19 +111,42 @@ fn chat_request_budget_defaults_to_the_configured_amounts() {
     let config = validate_config(&valid(json!({}))).expect("a minimal file resolves");
 
     assert_eq!(
-        config.chat.request_budget.rate.to_bits(),
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .request_budget
+            .rate
+            .to_bits(),
         defaults::CHAT_REQUEST_BUDGET_RATE.to_bits()
     );
     assert_eq!(
-        config.chat.request_budget.burst.to_bits(),
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .request_budget
+            .burst
+            .to_bits(),
         defaults::CHAT_REQUEST_BUDGET_BURST.to_bits()
     );
     assert_eq!(
-        config.chat.request_budget.start_rate.to_bits(),
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .request_budget
+            .start_rate
+            .to_bits(),
         defaults::CHAT_REQUEST_BUDGET_START_RATE.to_bits()
     );
     assert_eq!(
-        config.chat.request_budget.invalid_request_threshold,
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .request_budget
+            .invalid_request_threshold,
         defaults::INVALID_REQUEST_THRESHOLD
     );
 }
@@ -136,18 +169,44 @@ fn chat_request_budget_accepts_written_amounts() {
     .expect("the budget resolves");
 
     assert_eq!(
-        config.chat.request_budget.rate.to_bits(),
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .request_budget
+            .rate
+            .to_bits(),
         10.5_f64.to_bits()
     );
     assert_eq!(
-        config.chat.request_budget.burst.to_bits(),
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .request_budget
+            .burst
+            .to_bits(),
         20.0_f64.to_bits()
     );
     assert_eq!(
-        config.chat.request_budget.start_rate.to_bits(),
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .request_budget
+            .start_rate
+            .to_bits(),
         2.0_f64.to_bits()
     );
-    assert_eq!(config.chat.request_budget.invalid_request_threshold, 300);
+    assert_eq!(
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .request_budget
+            .invalid_request_threshold,
+        300
+    );
 }
 
 #[test]
@@ -180,7 +239,14 @@ fn chat_request_budget_refuses_non_positive_or_non_finite_amounts() {
 fn identify_floor_defaults_to_the_configured_count() {
     let config = validate_config(&valid(json!({}))).expect("a minimal file resolves");
 
-    assert_eq!(config.chat.identify_floor, defaults::IDENTIFY_FLOOR);
+    assert_eq!(
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .identify_floor,
+        defaults::IDENTIFY_FLOOR
+    );
 }
 
 #[test]
@@ -196,6 +262,7 @@ fn identify_floor_accepts_a_written_count_and_zero() {
         })))
         .expect("the floor resolves")
         .chat
+        .expect("chat is configured")
         .identify_floor
     };
     assert_eq!(at(json!(1)), 1);
@@ -257,6 +324,45 @@ fn a_misspelled_setting_is_refused_rather_than_ignored() {
         &valid(json!({ "projectRooot": "/tmp/x" })),
         "config.projectRooot is not a setting"
     ));
+}
+
+/// A file without chat starts no gateway and needs none of the channel's
+/// token, channel id or allowlist, or the request budget that paces it.
+#[test]
+fn a_file_without_chat_needs_no_channel_settings() {
+    let raw = json!({
+        "agent": {
+            "provider": "anthropic",
+            "providers": {
+                "anthropic": { "credential": "secret-value" },
+            },
+        },
+        "projectRoot": "/tmp/errand/projects",
+        "stateDir": "/tmp/errand/state",
+    });
+
+    let config = validate_config(&raw).expect("a file without chat is accepted");
+    assert_eq!(config.chat, None);
+}
+
+/// A file that names chat still needs every setting a gateway runs on.
+#[test]
+fn a_file_that_names_chat_still_needs_a_token_channel_and_allowlist() {
+    let problems = problems_of(&json!({
+        "chat": {},
+        "agent": {
+            "provider": "anthropic",
+            "providers": {
+                "anthropic": { "credential": "secret-value" },
+            },
+        },
+        "projectRoot": "/tmp/errand/projects",
+        "stateDir": "/tmp/errand/state",
+    }));
+    let said = problems.join("\n");
+    assert!(said.contains("chat.token"), "{said}");
+    assert!(said.contains("chat.channelId"), "{said}");
+    assert!(said.contains("chat.allowedUserIds"), "{said}");
 }
 
 #[test]
@@ -2660,6 +2766,28 @@ fn invalid_forge_type_does_not_cascade_to_type_specific_errors() {
     assert!(errors.contains("forge.type"));
     assert!(!errors.contains("forge.url"), "{errors}");
     assert!(!errors.contains("forge.app"), "{errors}");
+}
+
+#[test]
+fn a_web_login_without_chat_is_refused() {
+    let raw = json!({
+        "agent": {
+            "provider": "anthropic",
+            "providers": { "anthropic": { "credential": "secret-value" } },
+        },
+        "projectRoot": "/tmp/errand/projects",
+        "stateDir": "/tmp/errand/state",
+        "web": {
+            "login": { "clientId": "app", "clientSecret": "a-client-secret" },
+        },
+    });
+    let problems = problems_of(&raw);
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("web.login needs chat")),
+        "{problems:?}"
+    );
 }
 
 #[test]

@@ -11,10 +11,10 @@ use serde_json::json;
 use serenity::model::id::ChannelId;
 
 use super::{
-    BoxedGateRead, addressed, answer_in, brokerable_providers, brokering_credential_names,
-    check_provider_names, due_providers, fixed_until_restart, host_of, next_wake,
-    provider_upstreams, read_usage, rebuild_catalog, refusal, refuse_gateway_budget,
-    reload_launch_settings, reply_to, usage_sources,
+    BoxedGateRead, NO_CHAT_REPLY, addressed, answer_in, brokerable_providers,
+    brokering_credential_names, check_provider_names, due_providers, fixed_until_restart, host_of,
+    next_wake, provider_upstreams, read_usage, rebuild_catalog, refusal, refuse_gateway_budget,
+    reload_launch_settings, reply_callbacks, reply_to, usage_sources,
 };
 use crate::chat::gateway_budget::Refusal;
 use crate::config::validate::validate_config;
@@ -58,6 +58,92 @@ fn budget_refusal_uses_exit_five() {
     assert!(line.contains("remaining=2"), "{line}");
     assert!(line.contains("resetAfterMs=45000"), "{line}");
     assert!(line.contains("identifyFloor"), "{line}");
+}
+
+/// A file without chat validates without any channel settings and starts no
+/// gateway. Building the gateway and its transport is the part that needs a
+/// token, and neither is attempted when the section is absent.
+///
+/// The callbacks the daemon is started with are checked separately below,
+/// since validation alone never ran the branch that used to unwrap the bot.
+#[test]
+fn a_configuration_without_chat_has_no_gateway() {
+    let config = validate_config(&json!({
+        "agent": {
+            "provider": "gateway",
+            "providers": {
+                "gateway": { "baseUrl": "https://gateway.example/v1", "credential": "g-key" },
+            },
+        },
+        "projectRoot": "/tmp/p",
+        "stateDir": "/tmp/s",
+    }))
+    .expect("a file without chat is accepted");
+
+    assert_eq!(config.chat, None);
+    let gateway = config.chat.as_ref().map(|chat| chat.token.clone());
+    assert_eq!(gateway, None);
+}
+
+/// A no-chat startup still builds the daemon's reply callbacks, and they
+/// refuse cleanly rather than unwrapping a client that was never made. This
+/// drives the branch `run` takes when the configuration names no chat.
+#[tokio::test]
+async fn replies_without_chat_say_where_the_answers_go() {
+    let config = validate_config(&json!({
+        "agent": {
+            "provider": "gateway",
+            "providers": {
+                "gateway": { "baseUrl": "https://gateway.example/v1", "credential": "g-key" },
+            },
+        },
+        "projectRoot": "/tmp/p",
+        "stateDir": "/tmp/s",
+    }))
+    .expect("a file without chat is accepted");
+    assert_eq!(config.chat, None);
+
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let kept = Arc::clone(&lines);
+    let log = Logger::new(
+        LogFields::new(),
+        Arc::new(move |_level, line| kept.lock().unwrap().push(line.to_owned())),
+    );
+    let (reply, reply_with_file) = reply_callbacks(
+        None,
+        crate::chat::threads::ChatBudget::new(
+            &crate::config::schema::RequestBudgetConfig::default(),
+        ),
+        ChannelId::new(111),
+        &Arc::new(crate::chat::pager::Pager::new(crate::log::now_ms)),
+        crate::config::live::LiveConfig::new(config),
+        log,
+    );
+
+    let message = crate::session::session::IncomingMessage {
+        id: "42".to_owned(),
+        author_id: "u".to_owned(),
+        channel_id: "111".to_owned(),
+        author_name: None,
+        content: String::new(),
+        attachments: Vec::new(),
+        from_interface: false,
+    };
+    reply(message.clone(), "an answer".to_owned().into()).await;
+    let posted = reply_with_file(
+        message,
+        "note.txt".to_owned(),
+        b"bytes".to_vec(),
+        String::new(),
+    )
+    .await;
+
+    assert!(!posted, "a file cannot be posted without a channel");
+    let lines = lines.lock().unwrap();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for line in lines.iter() {
+        assert!(line.contains(NO_CHAT_REPLY), "{line}");
+    }
 }
 
 /// A question asked in a thread is answered in that thread. Answering in the
