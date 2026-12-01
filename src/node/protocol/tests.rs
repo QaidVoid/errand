@@ -364,12 +364,21 @@ fn no_frame_can_carry_a_secret_or_a_route() {
         let value: Value = serde_json::from_str(&bytes).expect("the frame is JSON");
         let mut present = Vec::new();
         keys(&value, &mut present);
-        for key in present {
+        for key in &present {
             assert!(
                 allowed_keys().contains(&key.as_str()),
                 "a frame introduced a field it must not carry: {key}"
             );
         }
+        assert!(
+            !present.iter().any(|key| key.contains("egress")
+                || key.eq_ignore_ascii_case("mode")
+                || key.contains("credential")
+                || key.contains("token")
+                || key.contains("header")
+                || key.contains("url")),
+            "a frame exposed a route or egress setting: {bytes}"
+        );
     }
 }
 
