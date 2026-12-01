@@ -217,8 +217,8 @@ pub struct NodeDaemonOptions {
     pub identifies: Arc<AtomicU64>,
     /// The head's forge poll counters.
     pub poll: PollSource,
-    /// The highest sequence the head has applied across sessions.
-    pub applied_seq: u64,
+    /// The last sequence the head applied for each session, keyed by thread id.
+    pub applied_seq: BTreeMap<String, u64>,
     /// The provider and egress rules this node admits starts under.
     pub admission: Arc<dyn AdmissionRules>,
     /// Where the daemon reports link and session transitions.
@@ -337,7 +337,7 @@ impl NodeDaemon {
     pub fn attach_link(&self, link: Box<dyn Link>) -> Result<(), String> {
         let mut state = self.state.lock().expect("the daemon state lock");
         state.link = Some(link);
-        let hello = Self::hello(&self.options.nonce);
+        let hello = Self::hello(&self.options.nonce, &self.options.applied_seq);
         Self::write_link(&mut state, &hello)?;
         let heartbeat = Self::heartbeat(&state, &self.options);
         Self::write_link(&mut state, &heartbeat)
@@ -467,7 +467,7 @@ impl NodeDaemon {
                 );
             }
             Frame::Hello { .. } => {
-                let hello = Self::hello(&self.options.nonce);
+                let hello = Self::hello(&self.options.nonce, &self.options.applied_seq);
                 Self::write_link(&mut state, &hello)?;
                 let heartbeat = Self::heartbeat(&state, &self.options);
                 Self::write_link(&mut state, &heartbeat)?;
@@ -491,10 +491,8 @@ impl NodeDaemon {
                 );
             }
             Frame::Replay {
-                thread_id,
-                from_seq,
-                ..
-            } => Self::replay(&mut state, &thread_id, from_seq)?,
+                session, from_seq, ..
+            } => Self::replay(&mut state, &session, from_seq)?,
             Frame::Shutdown { .. } => {
                 self.end_all(&mut state);
                 return Ok(Some(DriveOutcome::Shutdown));
@@ -605,21 +603,29 @@ impl NodeDaemon {
         }
     }
 
-    fn hello(nonce: &str) -> Frame {
+    fn hello(nonce: &str, applied_seq: &BTreeMap<String, u64>) -> Frame {
         Frame::Hello {
             version: FRAME_VERSION,
             nonce: nonce.to_owned(),
+            applied_seq: applied_seq.clone(),
         }
     }
 
     fn heartbeat(state: &State, options: &NodeDaemonOptions) -> Frame {
-        let last_seq = state.sessions.values().map(SessionRecord::last_seq).max();
+        let behind = state
+            .sessions
+            .iter()
+            .map(|(thread_id, record)| {
+                let applied = options.applied_seq.get(thread_id).copied().unwrap_or(0);
+                bytes_behind(record.last_seq(), applied)
+            })
+            .sum();
         Frame::Heartbeat {
             version: FRAME_VERSION,
             node: options.nonce.clone(),
             sessions: u32::try_from(state.sessions.len()).unwrap_or(u32::MAX),
             queue: 0,
-            bytes_behind: bytes_behind(last_seq.unwrap_or(0), options.applied_seq),
+            bytes_behind: behind,
             chat_429: options.chat_429.rate_limited_total(),
             provider_429: options.provider429.get(),
             identify_count: options

@@ -1,5 +1,6 @@
 //! Tests for the pinned `ssh` link, driven by a fake process runner.
 
+use std::collections::BTreeMap;
 use std::io::{BufReader, Cursor};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -235,6 +236,7 @@ fn the_head_announces_its_fingerprint_as_the_first_frame() {
         Frame::Hello {
             version: FRAME_VERSION,
             nonce: "SHA256:head-key".to_owned(),
+            applied_seq: BTreeMap::new(),
         }
     );
 }
@@ -245,6 +247,7 @@ fn a_wrong_head_fingerprint_is_refused_before_any_session_frame() {
     let forged = Frame::Hello {
         version: FRAME_VERSION,
         nonce: "SHA256:impostor".to_owned(),
+        applied_seq: BTreeMap::new(),
     };
     let (process, written) = FakeProcess::new(&[forged], "");
     let mut session = SshSession::new(process, identity, "build-1".to_owned(), silent());
@@ -299,6 +302,7 @@ fn a_first_frame_with_the_wrong_version_is_refused() {
     let hello = Frame::Hello {
         version: FRAME_VERSION + 1,
         nonce: "SHA256:head-key".to_owned(),
+        applied_seq: BTreeMap::new(),
     };
     let (process, _) = FakeProcess::new(&[hello], "");
     let mut session = SshSession::new(process, identity, "build-1".to_owned(), silent());
@@ -337,6 +341,7 @@ fn a_matching_head_is_accepted_before_frames_flow() {
             Frame::Hello {
                 version: FRAME_VERSION,
                 nonce: "SHA256:head-key".to_owned(),
+                applied_seq: BTreeMap::new(),
             },
             heartbeat.clone(),
         ],
@@ -457,6 +462,7 @@ fn an_ended_frame_stream_is_reported_instead_of_reading_a_frame() {
     let hello = Frame::Hello {
         version: FRAME_VERSION,
         nonce: "SHA256:head-key".to_owned(),
+        applied_seq: BTreeMap::new(),
     };
     let (process, _) = FakeProcess::new(&[hello], "");
     let mut session = SshSession::new(

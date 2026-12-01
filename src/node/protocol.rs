@@ -11,6 +11,8 @@
 //! Every frame carries a version. A reader can refuse a frame it does not
 //! understand instead of treating new bytes as an older message.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::session::event::SessionEvent;
@@ -175,12 +177,19 @@ pub enum Frame {
         /// Why the start was refused.
         reason: RejectReason,
     },
-    /// Announces a node and the nonce it will sign frames with.
+    /// Announces a node, its nonce, and what the head has applied per session.
+    ///
+    /// The map is keyed by thread id and holds the last sequence the head
+    /// applied for that session. A node uses it to send only the events a new
+    /// link still needs, so reconnecting does not repeat history the head has
+    /// already shown. Sessions missing from the map have applied nothing.
     Hello {
         /// The format version of this frame.
         version: u8,
         /// The nonce that identifies this node on the link.
         nonce: String,
+        /// The last sequence applied for each thread, keyed by thread id.
+        applied_seq: BTreeMap<String, u64>,
     },
     /// Reports how much work and history a node is carrying.
     Heartbeat {
@@ -229,12 +238,12 @@ pub enum Frame {
         /// The id the chat service gave the message.
         message_id: String,
     },
-    /// Asks for a thread's events from one sequence onwards.
+    /// Asks for a session's events from one sequence onwards.
     Replay {
         /// The format version of this frame.
         version: u8,
-        /// The thread whose events are wanted.
-        thread_id: String,
+        /// The session whose events are wanted.
+        session: String,
         /// The first sequence to send.
         from_seq: u64,
     },

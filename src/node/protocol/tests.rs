@@ -1,5 +1,7 @@
 //! Tests for the frame boundary and the event classes.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
 use super::{FRAME_VERSION, Frame, Limits, SessionViewClass, Spec, class_of};
@@ -192,6 +194,7 @@ fn frames() -> Vec<Frame> {
         Frame::Hello {
             version: FRAME_VERSION,
             nonce: "nonce".to_owned(),
+            applied_seq: BTreeMap::from([("thread".to_owned(), 7)]),
         },
         Frame::Heartbeat {
             version: FRAME_VERSION,
@@ -220,7 +223,7 @@ fn frames() -> Vec<Frame> {
         },
         Frame::Replay {
             version: FRAME_VERSION,
-            thread_id: "thread".to_owned(),
+            session: "thread".to_owned(),
             from_seq: 1,
         },
         Frame::Event {
@@ -246,6 +249,7 @@ fn allowed_keys() -> &'static [&'static str] {
         "type",
         "version",
         "threadId",
+        "session",
         "spec",
         "project",
         "model",
@@ -253,6 +257,8 @@ fn allowed_keys() -> &'static [&'static str] {
         "initialPrompt",
         "reason",
         "nonce",
+        "appliedSeq",
+        "thread",
         "node",
         "sessions",
         "queue",
@@ -456,6 +462,40 @@ fn an_event_frame_carries_only_the_event_and_its_sequence() {
     let keys = value.as_object().expect("a frame is an object");
     assert_eq!(keys.len(), 5, "version, type, thread, seq and event");
     assert!(keys.contains_key("event"));
+}
+
+#[test]
+fn hello_carries_one_applied_sequence_per_session() {
+    let applied_seq = BTreeMap::from([("alpha".to_owned(), 3), ("beta".to_owned(), 9)]);
+    let frame = Frame::Hello {
+        version: FRAME_VERSION,
+        nonce: "nonce".to_owned(),
+        applied_seq: applied_seq.clone(),
+    };
+    let bytes = serde_json::to_string(&frame).expect("the frame serializes");
+    let value: serde_json::Value = serde_json::from_str(&bytes).expect("the frame is JSON");
+    assert_eq!(value["appliedSeq"]["alpha"], 3);
+    assert_eq!(value["appliedSeq"]["beta"], 9);
+    let back: Frame = serde_json::from_str(&bytes).expect("the frame deserializes");
+    assert_eq!(back, frame);
+
+    let mut keys = applied_seq.into_keys();
+    assert_eq!(keys.next().as_deref(), Some("alpha"));
+    assert_eq!(keys.next().as_deref(), Some("beta"));
+    assert!(keys.next().is_none());
+}
+
+#[test]
+fn a_replay_asks_for_one_session_by_name() {
+    let frame = Frame::Replay {
+        version: FRAME_VERSION,
+        session: "thread-7".to_owned(),
+        from_seq: 42,
+    };
+    let value = serde_json::to_value(&frame).expect("the frame serializes");
+    assert_eq!(value["session"], "thread-7");
+    assert_eq!(value["fromSeq"], 42);
+    assert!(value.get("threadId").is_none());
 }
 
 #[test]
