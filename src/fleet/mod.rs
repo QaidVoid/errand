@@ -1,0 +1,13 @@
+//! The head's view of the nodes it can place sessions on.
+//!
+//! A head answers questions about the fleet from a local registry rather than
+//! from the nodes themselves. The registry keeps what each node last reported
+//! and the identity of this deployment, so a fleet report still answers when
+//! every node is down.
+
+#[allow(
+    dead_code,
+    reason = "the head that reads the registry arrives in later work"
+)]
+/// The durable registry of node heartbeats, counters and deployment identity.
+pub mod registry;
