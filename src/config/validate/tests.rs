@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::validate_config;
 use crate::config::schema::EgressMode;
-use crate::config::schema::{ConfigError, ForgeKind, defaults};
+use crate::config::schema::{ConfigError, ForgeKind, Role, defaults};
 
 fn valid(overrides: Value) -> Value {
     let mut base = json!({
@@ -45,6 +45,36 @@ fn problems_contain(raw: &Value, needle: &str) -> bool {
     problems_of(raw)
         .iter()
         .any(|problem| problem.contains(needle))
+}
+
+#[test]
+fn role_defaults_to_the_head_shape_of_existing_configurations() {
+    let config = validate_config(&valid(json!({}))).expect("a minimal file resolves");
+
+    assert_eq!(config.role, Role::Head);
+    assert_eq!(config.role.to_string(), "head");
+}
+
+#[test]
+fn both_roles_parse_from_the_file() {
+    for (written, expected) in [("head", Role::Head), ("node", Role::Node)] {
+        let config = validate_config(&valid(json!({ "role": written })))
+            .unwrap_or_else(|error| panic!("{written} resolves: {error}"));
+        assert_eq!(config.role, expected);
+        assert_eq!(config.role.to_string(), written);
+    }
+}
+
+#[test]
+fn an_unknown_role_is_refused() {
+    assert!(problems_contain(
+        &valid(json!({ "role": "gateway" })),
+        "config.role must be one of head, node"
+    ));
+    assert!(problems_contain(
+        &valid(json!({ "role": 7 })),
+        "config.role must be one of head, node"
+    ));
 }
 
 #[test]

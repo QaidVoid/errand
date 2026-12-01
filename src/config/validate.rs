@@ -17,7 +17,7 @@ use crate::config::route::{Placement, RoutePolicy};
 use crate::config::schema::{
     self, AgentConfig, ChatConfig, Config, ConfigError, DelegateConfig, EgressConfig, EgressMode,
     ForgeAppConfig, ForgeConfig, ForgeKind, ForgeTrigger, IncusConfig, LimitsConfig, NetworkMode,
-    OutputConfig, PluginConfig, PolicyExtraConfig, RequestBudgetConfig, RetentionConfig,
+    OutputConfig, PluginConfig, PolicyExtraConfig, RequestBudgetConfig, RetentionConfig, Role,
     SandboxBackend, SandboxConfig, ShutdownConfig, StorageConfig, StorageRoot, TimeoutsConfig,
     WebConfig, WebLoginConfig,
 };
@@ -27,10 +27,11 @@ use crate::config::usage::UsageShape;
 /// Variables the policy sets itself, and so refuses to take from a file.
 const SET_BY_THE_POLICY: [&str; 2] = ["PATH", "HOME"];
 
-const KNOWN_ROOT: [&str; 15] = [
+const KNOWN_ROOT: [&str; 16] = [
     // Not a setting: it is how an editor finds the schema to check the file
     // against, and refusing it would make the file uncheckable.
     "$schema",
+    "role",
     "chat",
     "agent",
     "forge",
@@ -2714,6 +2715,15 @@ pub fn validate_config(parsed: &Value) -> Result<Config, ConfigError> {
     };
     reject_unknown(raw, &KNOWN_ROOT, "config", &mut problems);
 
+    let role = one_of(
+        raw,
+        "role",
+        parse_role,
+        "head, node",
+        Role::default(),
+        "config",
+        &mut problems,
+    );
     let chat = validate_chat(raw, &mut problems);
     let agent = validate_agent(raw, &mut problems);
     let forge = validate_forge(raw, &mut problems);
@@ -2781,6 +2791,7 @@ pub fn validate_config(parsed: &Value) -> Result<Config, ConfigError> {
 
     if problems.found.is_empty() {
         Ok(Config {
+            role,
             chat,
             agent,
             forge,
@@ -2835,6 +2846,14 @@ fn is_egress_host(value: &str) -> bool {
         count += 1;
     }
     count >= 2
+}
+
+fn parse_role(value: &str) -> Option<Role> {
+    match value {
+        "head" => Some(Role::Head),
+        "node" => Some(Role::Node),
+        _ => None,
+    }
 }
 
 fn parse_backend(value: &str) -> Option<SandboxBackend> {
