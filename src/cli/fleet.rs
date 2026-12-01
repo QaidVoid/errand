@@ -225,6 +225,31 @@ mod tests {
         assert!(report.contains("epoch 9  deployment 11111111-2222-3333-4444-555555555555"));
     }
 
+    /// Chat and provider 429 counts occupy separate, distinct columns.
+    #[test]
+    fn chat_and_provider_429_counts_render_separately() {
+        let mut active = idle("node-a");
+        active.heartbeat_at = Some(1_700_000_000_000);
+        active.chat429 = 13;
+        active.provider429 = 4;
+        let head = registry(5, &[active]);
+        let report = render_status(&head, &FixedClock(1_700_000_000_000));
+
+        let header = report.lines().next().expect("the report has a header");
+        let fields: Vec<&str> = header.split_whitespace().collect();
+        assert!(fields.contains(&"chat429"));
+        assert!(fields.contains(&"provider429"));
+
+        let row = report
+            .lines()
+            .find(|line| line.starts_with("node-a"))
+            .expect("the node has a row");
+        assert_eq!(
+            row.split_whitespace().collect::<Vec<_>>(),
+            vec!["node-a", "up", "0s", "0", "0", "0", "13", "4", "0"]
+        );
+    }
+
     /// A node with a known identify count reports it in its fleet status row.
     #[test]
     fn identifies_count_is_shown_in_fleet_status() {
