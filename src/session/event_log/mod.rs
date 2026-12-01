@@ -146,6 +146,15 @@ impl ReplayQueue {
         self.pending.is_empty()
     }
 
+    /// Takes every waiting record in sequence order, leaving the queue empty.
+    ///
+    /// A writer uses this to send a session's initial history in front of
+    /// its live events before fairness credits begin to apply.
+    #[must_use]
+    pub fn drain(&mut self) -> Vec<EventRecord> {
+        std::mem::take(&mut self.pending).into()
+    }
+
     /// Adds records to the back of the replay queue, in order.
     pub fn push_back(&mut self, records: impl IntoIterator<Item = EventRecord>) {
         self.pending.extend(records);
