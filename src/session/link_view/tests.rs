@@ -432,3 +432,33 @@ async fn a_full_queue_does_not_stall_session_fan_out() {
     assert!(queue.closed());
     attached.detach();
 }
+
+#[tokio::test]
+async fn a_saturated_queue_never_blocks_the_session() {
+    let (view, queue) = LinkView::paired(1, usize::MAX);
+    view.observe(&post("first")).await.unwrap();
+    let durable = post("second");
+    let live = SessionEvent::Busy { busy: true };
+    assert_eq!(class_of(&durable), SessionViewClass::Durable);
+    assert_eq!(class_of(&live), SessionViewClass::Live);
+
+    let closes = async { view.observe(&durable).await };
+    let error = tokio::time::timeout(Duration::from_millis(200), closes)
+        .await
+        .expect("a saturated queue must not block the session")
+        .expect_err("the durable event must report the closed link");
+    assert!(error.to_string().contains("replayed"));
+    assert!(queue.closed());
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue.overflow_count(), 1);
+
+    let drops = async { view.observe(&live).await };
+    tokio::time::timeout(Duration::from_millis(200), drops)
+        .await
+        .expect("a live event must not block the session")
+        .expect("a live event is dropped, not reported");
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue.overflow_count(), 2);
+
+    assert_eq!(queue.drain(), vec![post("first")]);
+}
