@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 
 use super::{DEFAULT_QUEUE_LIMIT, LinkQueue, LinkView};
 use crate::log::{LogFields, Logger};
+use crate::node::protocol::{SessionViewClass, class_of};
 use crate::session::event::SessionEvent;
 use crate::session::views::{SessionView, ViewFanOut};
 
@@ -170,4 +171,215 @@ async fn closing_the_queue_ends_recv() {
         .expect("recv must wake when the queue closes");
     assert!(result.is_none());
     closer_task.await.unwrap();
+}
+
+fn fixture_usage() -> crate::session::event::SessionUsage {
+    use crate::session::event::SessionUsage;
+    SessionUsage {
+        input: 1,
+        output: 2,
+        cache_read: 0,
+        cache_write: 0,
+        total_tokens: 3,
+        cost: 0.0,
+        context_tokens: 4,
+        context_window: None,
+        turns: 1,
+        model: None,
+    }
+}
+
+fn durable_variants() -> Vec<SessionEvent> {
+    use crate::session::event::{
+        Card, CardColor, Delegated, EndReason, NoticeLevel, ReactionOutcome, ToolResult,
+    };
+    let result = ToolResult {
+        id: "call".to_owned(),
+        name: "tool".to_owned(),
+        failed: false,
+        output: "done".to_owned(),
+    };
+    vec![
+        SessionEvent::Post {
+            text: "text".to_owned(),
+            card: Some(Card {
+                color: CardColor::Ready,
+                title: "title".to_owned(),
+                description: "description".to_owned(),
+                fields: Vec::new(),
+                footer: None,
+                pages: Vec::new(),
+            }),
+        },
+        SessionEvent::Prompt {
+            author: "author".to_owned(),
+            text: "text".to_owned(),
+            id: None,
+            withdrawn: false,
+            from_interface: false,
+        },
+        SessionEvent::Aside {
+            author: "author".to_owned(),
+            text: "text".to_owned(),
+            id: None,
+            withdrawn: false,
+            from_interface: false,
+        },
+        SessionEvent::Notice {
+            text: "text".to_owned(),
+            level: NoticeLevel::Started,
+            card: None,
+        },
+        SessionEvent::Question {
+            text: "text".to_owned(),
+            title: "title".to_owned(),
+            message: None,
+            choices: Vec::new(),
+        },
+        SessionEvent::Reply {
+            text: "text".to_owned(),
+            command: "command".to_owned(),
+            card: None,
+        },
+        SessionEvent::ToolResult { result },
+        SessionEvent::Delegation {
+            delegated: Delegated {
+                question: "question".to_owned(),
+                model: None,
+                describes: None,
+                answer: None,
+                refused: None,
+                tokens: None,
+                kept_out: None,
+            },
+        },
+        SessionEvent::Diff {
+            path: "path".to_owned(),
+            added: 1,
+            removed: 0,
+            body: "body".to_owned(),
+            cause: None,
+        },
+        SessionEvent::Attachment {
+            name: "name".to_owned(),
+            size: 1,
+            file: None,
+            caption: None,
+        },
+        SessionEvent::Upload {
+            name: "name".to_owned(),
+            bytes: vec![1],
+            caption: "caption".to_owned(),
+        },
+        SessionEvent::Usage {
+            usage: fixture_usage(),
+        },
+        SessionEvent::Reaction {
+            message_id: "message".to_owned(),
+            outcome: ReactionOutcome::Accepted,
+        },
+        SessionEvent::BeginTurn { turn: 1 },
+        SessionEvent::Close {
+            reason: EndReason::Stopped,
+        },
+    ]
+}
+
+fn live_variants() -> Vec<SessionEvent> {
+    use crate::session::event::ToolActivity;
+    vec![
+        SessionEvent::Thinking {
+            text: "text".to_owned(),
+        },
+        SessionEvent::Activity {
+            line: "line".to_owned(),
+            tool: Some(ToolActivity {
+                id: None,
+                name: "tool".to_owned(),
+                target: None,
+                failed: None,
+            }),
+        },
+        SessionEvent::Waiting { text: None },
+        SessionEvent::Busy { busy: true },
+        SessionEvent::BackgroundAgents { running: 1 },
+    ]
+}
+
+fn one_event_of_every_variant() -> Vec<(SessionEvent, SessionViewClass)> {
+    durable_variants()
+        .into_iter()
+        .map(|event| (event, SessionViewClass::Durable))
+        .chain(
+            live_variants()
+                .into_iter()
+                .map(|event| (event, SessionViewClass::Live)),
+        )
+        .collect()
+}
+
+#[test]
+fn every_event_variant_has_its_protocol_class() {
+    let table = one_event_of_every_variant();
+    let expected = [
+        "post",
+        "prompt",
+        "aside",
+        "notice",
+        "question",
+        "reply",
+        "toolResult",
+        "delegation",
+        "diff",
+        "attachment",
+        "upload",
+        "usage",
+        "reaction",
+        "beginTurn",
+        "close",
+        "thinking",
+        "activity",
+        "waiting",
+        "busy",
+        "backgroundAgents",
+    ];
+    let named = table
+        .iter()
+        .map(|(event, _)| {
+            serde_json::to_value(event).expect("the event serializes")["call"]
+                .as_str()
+                .expect("an event has a call name")
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    let mut sorted = named.clone();
+    sorted.sort_unstable();
+    let mut wanted = expected.to_vec();
+    wanted.sort_unstable();
+    assert_eq!(sorted, wanted);
+    for (index, (event, class)) in table.iter().enumerate() {
+        assert_eq!(class_of(event), *class, "{}", named[index]);
+    }
+}
+
+#[tokio::test]
+async fn an_overflowing_live_event_is_dropped_without_a_view_error() {
+    let (view, queue) = LinkView::paired(1);
+    view.observe(&post("first")).await.unwrap();
+    let live = SessionEvent::Busy { busy: true };
+    assert_eq!(class_of(&live), SessionViewClass::Live);
+    view.observe(&live).await.unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue.overflow_count(), 1);
+}
+
+#[tokio::test]
+async fn an_overflowing_durable_event_is_reported_for_replay() {
+    let (view, queue) = LinkView::paired(1);
+    view.observe(&post("first")).await.unwrap();
+    let second = post("second");
+    assert_eq!(class_of(&second), SessionViewClass::Durable);
+    assert!(view.observe(&second).await.is_err());
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue.overflow_count(), 1);
 }
