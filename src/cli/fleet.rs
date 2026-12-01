@@ -6,6 +6,30 @@
 //! the configured list is the fleet the operator expects to see.
 
 use crate::fleet::registry::{Clock, NodeRegistry};
+use crate::issues::poll::{PollCounters, PollStatus};
+
+/// The last poll's outcome, or `never` before the first one.
+fn poll_status(status: Option<PollStatus>) -> &'static str {
+    match status {
+        Some(PollStatus::Changed) => "changed",
+        Some(PollStatus::NotModified) => "not-modified",
+        None => "never",
+    }
+}
+
+/// Formats the poll counters as the columns a status row carries.
+fn poll_columns(counters: PollCounters, clock: &dyn Clock) -> String {
+    let last_poll = counters
+        .last_poll_at
+        .map(|at| clock.now_ms().saturating_sub(at).max(0).cast_unsigned());
+    format!(
+        "{:>9}  {:<12}  {:>5}  {:>5}",
+        age(last_poll),
+        poll_status(counters.last_status),
+        counters.poll_count,
+        counters.not_modified_count,
+    )
+}
 
 /// One node's age as a short duration, or `never` before its first heartbeat.
 fn age(ms: Option<u64>) -> String {
@@ -32,10 +56,12 @@ fn age(ms: Option<u64>) -> String {
 /// contacted, no clock other than the one given is read, and the registry is
 /// not changed. A node with no heartbeat is reported as down with age
 /// `never` and the counters it has recorded, which are zero until one is.
+/// The poll columns show how long ago the last poll finished, what it
+/// answered, and how many polls and unchanged answers there have been.
 #[must_use]
 pub fn render_status(registry: &NodeRegistry, clock: &dyn Clock) -> String {
     let mut lines = vec![
-        "node         state    age     sessions  queue  log behind  chat429  provider429  identifies"
+        "node         state    age     sessions  queue  log behind  chat429  provider429  identifies  last poll  poll status  polls  304s"
             .to_owned(),
     ];
     for status in registry.nodes() {
@@ -46,7 +72,7 @@ pub fn render_status(registry: &NodeRegistry, clock: &dyn Clock) -> String {
             "down"
         };
         lines.push(format!(
-            "{:<12}  {:<7}  {:>7}  {:>8}  {:>5}  {:>11}  {:>7}  {:>11}  {:>10}",
+            "{:<12}  {:<7}  {:>7}  {:>8}  {:>5}  {:>11}  {:>7}  {:>11}  {:>10}  {}",
             status.name,
             state,
             age(heartbeat_age),
@@ -56,6 +82,7 @@ pub fn render_status(registry: &NodeRegistry, clock: &dyn Clock) -> String {
             status.chat429,
             status.provider429,
             status.identifies,
+            poll_columns(status.poll, clock),
         ));
     }
     lines.push(format!(
@@ -77,7 +104,7 @@ mod tests {
     use crate::fleet::registry::{
         Clock, DEPLOYMENT_FILENAME, Filesystem, NodeRegistry, NodeStatus, REGISTRY_FILENAME,
     };
-    use crate::issues::poll::PollCounters;
+    use crate::issues::poll::{PollCounters, PollStatus};
     use crate::log::{LogFields, Logger};
     use crate::node::protocol::Limits;
 
@@ -194,7 +221,9 @@ mod tests {
         for (row, name) in rows.iter().zip(["node-a", "node-b", "node-c"]) {
             assert_eq!(
                 row,
-                &vec![name, "down", "never", "0", "0", "0", "0", "0", "0"]
+                &vec![
+                    name, "down", "never", "0", "0", "0", "0", "0", "0", "never", "never", "0", "0"
+                ]
             );
         }
         assert!(report.contains("epoch 7  deployment 11111111-2222-3333-4444-555555555555"));
@@ -220,7 +249,9 @@ mod tests {
             .expect("the node has a row");
         assert_eq!(
             row.split_whitespace().collect::<Vec<_>>(),
-            vec!["node-a", "up", "7s", "3", "4", "512", "6", "7", "8"]
+            vec![
+                "node-a", "up", "7s", "3", "4", "512", "6", "7", "8", "never", "never", "0", "0"
+            ]
         );
         assert!(report.contains("epoch 9  deployment 11111111-2222-3333-4444-555555555555"));
     }
@@ -246,7 +277,9 @@ mod tests {
             .expect("the node has a row");
         assert_eq!(
             row.split_whitespace().collect::<Vec<_>>(),
-            vec!["node-a", "up", "0s", "0", "0", "0", "13", "4", "0"]
+            vec![
+                "node-a", "up", "0s", "0", "0", "0", "13", "4", "0", "never", "never", "0", "0"
+            ]
         );
     }
 
@@ -267,7 +300,55 @@ mod tests {
             .expect("the node has a row");
         assert_eq!(
             row.split_whitespace().collect::<Vec<_>>(),
-            vec!["node-a", "up", "0s", "0", "0", "0", "0", "0", "42"]
+            vec![
+                "node-a", "up", "0s", "0", "0", "0", "0", "0", "42", "never", "never", "0", "0"
+            ]
+        );
+    }
+
+    /// Poll counters from the registry render in a node's status row.
+    #[test]
+    fn poll_counters_are_shown_in_fleet_status() {
+        let mut active = idle("node-a");
+        active.heartbeat_at = Some(1_699_999_995_000);
+        active.poll = PollCounters {
+            last_poll_at: Some(1_699_999_990_000),
+            last_status: Some(PollStatus::NotModified),
+            poll_count: 42,
+            not_modified_count: 17,
+        };
+        let head = registry(3, &[active]);
+        let report = render_status(&head, &FixedClock(1_700_000_000_005));
+
+        let header = report.lines().next().expect("the report has a header");
+        let fields: Vec<&str> = header.split_whitespace().collect();
+        assert!(fields.contains(&"last"));
+        assert!(fields.contains(&"poll"));
+        assert!(fields.contains(&"status"));
+        assert!(fields.contains(&"polls"));
+        assert!(fields.contains(&"304s"));
+
+        let row = report
+            .lines()
+            .find(|line| line.starts_with("node-a"))
+            .expect("the node has a row");
+        assert_eq!(
+            row.split_whitespace().collect::<Vec<_>>(),
+            vec![
+                "node-a",
+                "up",
+                "5s",
+                "0",
+                "0",
+                "0",
+                "0",
+                "0",
+                "0",
+                "10s",
+                "not-modified",
+                "42",
+                "17"
+            ]
         );
     }
 }

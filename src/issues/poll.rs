@@ -34,10 +34,6 @@ pub enum PollStatus {
 }
 
 /// What the polls so far have done, for the fleet status line.
-#[allow(
-    dead_code,
-    reason = "the fleet status reader arrives in a later change"
-)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PollCounters {
     /// When the last poll finished, in milliseconds since the epoch.
@@ -209,7 +205,7 @@ impl Poller {
     /// The counts from the polls so far, for the fleet status line.
     #[allow(
         dead_code,
-        reason = "the fleet status reader arrives in a later change"
+        reason = "readers use the poll counters through the fleet heartbeat"
     )]
     pub fn counters(&self) -> PollCounters {
         PollCounters {
