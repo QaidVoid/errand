@@ -65,6 +65,7 @@ export default defineConfig({
           { text: "Sandboxing", link: "/operations/sandboxing" },
           { text: "Network egress", link: "/operations/egress" },
           { text: "The Incus backend", link: "/operations/incus" },
+          { text: "Session event log", link: "/operations/event-log" },
           { text: "Running as a service", link: "/operations/service" },
           { text: "Configuration and data", link: "/operations/configuration" },
         ],
