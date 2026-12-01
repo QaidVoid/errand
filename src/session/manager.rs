@@ -188,6 +188,8 @@ pub struct ManagerOptions {
     pub threads: Arc<dyn ThreadFactory>,
     /// The threads this host remembers across restarts.
     pub registry: Arc<Mutex<ThreadRegistry>>,
+    /// The durable deployment id every sandbox this manager launches carries.
+    pub deployment: String,
     /// Where the manager says what it is doing.
     pub log: Logger,
     /// Injected so identifiers are predictable in tests.
@@ -249,6 +251,7 @@ impl StartPacer for NoStartPacing {
 struct Shared {
     scheduler: Arc<Scheduler>,
     log: Logger,
+    deployment: String,
     operator_ids: Vec<String>,
     memory: Option<Arc<MemoryStore>>,
     describe_images: Option<DescribeImages>,
@@ -323,6 +326,7 @@ impl SessionManager {
         let shared = Arc::new(Shared {
             scheduler: Arc::clone(&options.scheduler),
             log: options.log.clone(),
+            deployment: options.deployment.clone(),
             operator_ids: options.operator_ids.clone().unwrap_or_else(|| {
                 starting
                     .chat
@@ -886,6 +890,7 @@ impl SessionManager {
             chosen: chosen.clone(),
             subagent: subagent.clone(),
             state_dir: state_dir.clone(),
+            deployment: self.shared.deployment.clone(),
             views: self.scrubber_for(&id, &fan_out),
             launcher: Arc::clone(&self.shared.launcher),
             scheduler: Arc::clone(&self.shared.scheduler),
@@ -1251,6 +1256,7 @@ impl SessionManager {
             chosen,
             subagent: record.subagent.clone(),
             state_dir: record.state_dir.clone(),
+            deployment: self.shared.deployment.clone(),
             views: self.scrubber_for(&record.session_id, &fan_out),
             launcher: Arc::clone(&self.shared.launcher),
             scheduler: Arc::clone(&self.shared.scheduler),

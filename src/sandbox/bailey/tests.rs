@@ -66,6 +66,7 @@ fn launch() -> SandboxLaunch {
         session_id: "s-1".to_owned(),
         project_path: "/projects/demo".to_owned(),
         state_dir: "/state/s-1".to_owned(),
+        deployment: String::new(),
         env: BTreeMap::new(),
         system_prompt_path: None,
         subagent_model: None,

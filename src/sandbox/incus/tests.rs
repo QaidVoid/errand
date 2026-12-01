@@ -70,6 +70,7 @@ fn launch() -> SandboxLaunch {
         session_id: "s-1".to_owned(),
         project_path: "/projects/demo".to_owned(),
         state_dir: "/state/s-1".to_owned(),
+        deployment: String::new(),
         env: BTreeMap::from([("ZAI_API_KEY".to_owned(), "provider-secret".to_owned())]),
         system_prompt_path: None,
         provider: "zai-coding-cn".to_owned(),
@@ -1344,6 +1345,25 @@ fn the_command_plan_puts_every_guarantee_before_start() {
     assert!(
         devices.contains("source=/state/s-1.broker path=/mnt/errand-broker"),
         "{devices}"
+    );
+}
+
+#[test]
+fn deployment_label() {
+    let mut launched = launch();
+    launched.deployment = "11111111-2222-3333-4444-555555555555".to_owned();
+    let plan = IncusSandbox::command_plan(&config(), &launched, Owner { uid: 999, gid: 998 });
+
+    let keys: BTreeMap<&str, &str> = plan
+        .config
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    assert_eq!(keys["user.errand.system"], "true");
+    assert_eq!(keys["user.errand.session"], "s-1");
+    assert_eq!(
+        keys["user.errand.deployment"],
+        "11111111-2222-3333-4444-555555555555"
     );
 }
 

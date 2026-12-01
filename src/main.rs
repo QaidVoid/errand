@@ -622,6 +622,7 @@ mod tests {
             session_id: "s-1".to_owned(),
             project_path: "/home/operator/code/demo".to_owned(),
             state_dir: "/home/operator/.local/state/errand/s-1".to_owned(),
+            deployment: String::new(),
             env: BTreeMap::new(),
             system_prompt_path: None,
             provider: "zai-coding-cn".to_owned(),

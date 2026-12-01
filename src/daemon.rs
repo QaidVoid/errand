@@ -360,6 +360,8 @@ pub struct DaemonOptions {
     /// The configuration every session is started from, and which a change to
     /// the file may replace while the daemon runs.
     pub config: LiveConfig,
+    /// The durable deployment id every session's sandbox carries.
+    pub deployment: String,
     /// The storage plan built from the startup configuration.
     pub storage: Arc<Plan>,
     /// The backend sessions are confined by.
@@ -481,6 +483,7 @@ impl Daemon {
             scheduler: Arc::clone(&scheduler),
             threads: Arc::clone(&options.threads),
             registry: Arc::clone(&registry),
+            deployment: options.deployment.clone(),
             log: options.log.clone(),
             make_id: None,
             unavailable: options.unavailable.clone(),

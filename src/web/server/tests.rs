@@ -401,6 +401,7 @@ async fn with_server_using(
             next: Mutex::new(1),
         }) as Arc<dyn ThreadFactory>,
         registry,
+        deployment: "deployment-under-test".to_owned(),
         log: silent(),
         make_id: Some(Arc::new(move || {
             let mut id = id.lock().unwrap();
@@ -1046,6 +1047,7 @@ async fn an_interface_asked_to_bind_publicly_refuses_to_start() {
             next: Mutex::new(1),
         }) as Arc<dyn ThreadFactory>,
         registry,
+        deployment: "deployment-under-test".to_owned(),
         log: silent(),
         make_id: None,
         unavailable: None,

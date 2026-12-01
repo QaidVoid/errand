@@ -973,6 +973,7 @@ async fn with_session(
         chosen: None,
         subagent: None,
         state_dir: state_dir.display().to_string(),
+        deployment: "deployment-under-test".to_owned(),
         views,
         launcher: sandbox.launcher(),
         scheduler: Arc::clone(&scheduler),

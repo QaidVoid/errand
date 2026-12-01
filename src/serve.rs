@@ -879,8 +879,19 @@ pub async fn serve(config: Config, path: String, env: Environment, log: Logger) 
         .as_ref()
         .and_then(|chat| chat.channel_id.parse().ok())
         .map_or(ChannelId::new(0), ChannelId::new);
+    let deployment =
+        crate::fleet::registry::NodeRegistry::deployment_id_for(&config.state_dir, &log);
     let live = LiveConfig::new(config);
-    let code = run(&live, &path, &env, &log, &mut lock, &mut served_channel).await;
+    let code = run(
+        &live,
+        &deployment,
+        &path,
+        &env,
+        &log,
+        &mut lock,
+        &mut served_channel,
+    )
+    .await;
     // Released on every path, including a startup that never got as far as
     // connecting. A lock left behind is taken over next time because its
     // holder is gone, but leaving one is still a puzzle for whoever finds it.
@@ -1180,6 +1191,7 @@ fn open_receipts(state_dir: &str, log: &Logger) -> Option<Arc<ReceiptStore>> {
 #[expect(clippy::too_many_lines)]
 async fn run(
     live: &LiveConfig,
+    deployment: &str,
     path: &str,
     env: &Environment,
     log: &Logger,
@@ -1698,6 +1710,7 @@ async fn run(
     );
     let daemon = Arc::new(Daemon::new(DaemonOptions {
         config: live.clone(),
+        deployment: deployment.to_owned(),
         storage,
         sandbox,
         threads: Arc::clone(&threads),

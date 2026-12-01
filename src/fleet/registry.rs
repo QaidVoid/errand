@@ -328,6 +328,20 @@ impl NodeRegistry {
         Path::new(state_dir).join(REGISTRY_FILENAME)
     }
 
+    /// The durable deployment id kept in a state directory.
+    ///
+    /// Used at launch so every sandbox carries the id its deployment owns.
+    /// Reads through the registry so a missing file is drawn and saved the
+    /// same way the fleet report draws it, and an unreadable one is kept
+    /// rather than replaced with a new identity.
+    #[must_use]
+    pub fn deployment_id_for(state_dir: &str, log: &Logger) -> String {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let mut registry = Self::new(state_dir, None, Box::new(disk::Disk), clock, log.clone());
+        registry.load();
+        registry.deployment_id().to_owned()
+    }
+
     /// Reads the registry and the deployment id from their files.
     ///
     /// A deployment id is drawn only when no file is present, and is written

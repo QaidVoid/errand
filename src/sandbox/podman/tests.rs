@@ -12,7 +12,7 @@ use crate::config::schema::{
 use crate::config::size::parse_size;
 use crate::log::{LogFields, Logger};
 use crate::sandbox::Run;
-use crate::sandbox::backend::{Denials, SYSTEM_LABEL, SandboxLaunch};
+use crate::sandbox::backend::{DEPLOYMENT_LABEL, Denials, SYSTEM_LABEL, SandboxLaunch};
 use crate::sandbox::kage_providers::INSTALLED_JSON;
 
 /// Flags that would undo the isolation this backend exists to provide.
@@ -73,6 +73,7 @@ fn launch() -> SandboxLaunch {
         session_id: "s-1".to_owned(),
         project_path: "/projects/demo".to_owned(),
         state_dir: "/state/s-1".to_owned(),
+        deployment: String::new(),
         env: BTreeMap::from([("ZAI_API_KEY".to_owned(), "provider-secret".to_owned())]),
         system_prompt_path: None,
         provider: "zai-coding-cn".to_owned(),
@@ -250,6 +251,33 @@ fn the_container_is_labelled_so_a_leftover_can_be_found_later() {
     assert!(args.contains(&format!("{SYSTEM_LABEL}=true")));
     assert!(args.contains("errand.session=s-1"));
     assert!(args.contains("--name errand-s-1"));
+}
+
+#[test]
+fn deployment_label() {
+    let mut launched = launch();
+    launched.deployment = "11111111-2222-3333-4444-555555555555".to_owned();
+    let args = podman_args(&config(), &launched, None).args;
+
+    let labels: Vec<&str> = args
+        .iter()
+        .zip(args.iter().skip(1))
+        .filter(|(flag, _)| *flag == "--label")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            "errand.system=true",
+            "errand.session=s-1",
+            "errand.deployment=11111111-2222-3333-4444-555555555555",
+        ],
+        "every launch carries the deployment id beside the other labels"
+    );
+    assert_eq!(
+        format!("{DEPLOYMENT_LABEL}={}", launched.deployment),
+        "errand.deployment=11111111-2222-3333-4444-555555555555"
+    );
 }
 
 #[test]

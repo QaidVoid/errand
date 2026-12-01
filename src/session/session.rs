@@ -525,6 +525,8 @@ pub struct SessionOptions {
     pub subagent: Option<String>,
     /// Where it keeps what it will outlive the sandbox with.
     pub state_dir: String,
+    /// Durable deployment id handed to every sandbox this session starts.
+    pub deployment: String,
     /// What the session reports through, with secrets scrubbed at it.
     pub views: Arc<Redacting>,
     /// Starts the sandbox this session runs in.
@@ -1583,6 +1585,7 @@ impl Running {
             session_id: self.options.id.clone(),
             project_path: self.options.project.path.clone(),
             state_dir: self.options.state_dir.clone(),
+            deployment: self.options.deployment.clone(),
             env,
             provider: self.provider(),
             model: self.model(),
