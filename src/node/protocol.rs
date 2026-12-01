@@ -88,6 +88,11 @@ pub enum GapReason {
     Restart,
     /// An event could not be written to the log.
     WriteFailure,
+    /// A sequence was recorded as applied before the frame carrying it was delivered.
+    ///
+    /// The node advances the applied sequence before it sends an event, so a
+    /// crash between the two leaves a recorded sequence the head never saw.
+    Unposted,
 }
 
 /// Why a node is no longer on the link.

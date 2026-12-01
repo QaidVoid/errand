@@ -14,7 +14,7 @@ use crate::chat::budget::{ResponseCounter, ResponseObserver};
 use crate::config::schema::{Config, EgressMode, NetworkMode};
 use crate::config::validate::validate_config;
 use crate::log::{LogFields, Logger};
-use crate::node::protocol::{FRAME_VERSION, Frame, Limits, RejectReason, Spec};
+use crate::node::protocol::{FRAME_VERSION, Frame, GapReason, Limits, RejectReason, Spec};
 use crate::node::stdio::StdioLink;
 use crate::provider::usage::Provider429Counter;
 use crate::session::event::{NoticeLevel, SessionEvent};
@@ -156,6 +156,48 @@ impl std::io::Write for RecordingWriter {
     }
 }
 
+/// A link that writes a fixed number of frames before it is cut.
+///
+/// Incoming frames are replayed from memory. Every write up to the limit
+/// reaches the shared record; the next one fails as a cut link would.
+struct CutLink {
+    incoming: Vec<Frame>,
+    written: Written,
+    remaining: usize,
+}
+
+impl CutLink {
+    fn new(incoming: Vec<Frame>, written: Written, remaining: usize) -> Self {
+        Self {
+            incoming,
+            written,
+            remaining,
+        }
+    }
+}
+
+impl Link for CutLink {
+    fn read_frame(&mut self) -> Result<Frame, String> {
+        if self.incoming.is_empty() {
+            return Err("the link has no more frames".to_owned());
+        }
+        Ok(self.incoming.remove(0))
+    }
+
+    fn write_frame(&mut self, frame: &Frame) -> Result<(), String> {
+        if self.remaining == 0 {
+            return Err("the link was cut".to_owned());
+        }
+        self.remaining -= 1;
+        let line = serde_json::to_string(frame).map_err(|error| error.to_string())?;
+        self.written
+            .lock()
+            .expect("the written lock")
+            .extend_from_slice(format!("{line}\n").as_bytes());
+        Ok(())
+    }
+}
+
 fn daemon(ops: Arc<FakeOps>, at: Arc<AtomicI64>) -> (NodeDaemon, Written) {
     daemon_with_admission(
         ops,
@@ -169,6 +211,15 @@ fn daemon_with_admission(
     at: Arc<AtomicI64>,
     admission: Arc<dyn AdmissionRules>,
 ) -> (NodeDaemon, Written) {
+    daemon_with_applied_seq(ops, at, admission, BTreeMap::new())
+}
+
+fn daemon_with_applied_seq(
+    ops: Arc<FakeOps>,
+    at: Arc<AtomicI64>,
+    admission: Arc<dyn AdmissionRules>,
+    applied_seq: BTreeMap<String, u64>,
+) -> (NodeDaemon, Written) {
     let written = Arc::new(Mutex::new(Vec::new()));
     let options = NodeDaemonOptions {
         nonce: "node-1".to_owned(),
@@ -179,11 +230,50 @@ fn daemon_with_admission(
         chat_429: ResponseCounter::default(),
         identifies: Arc::default(),
         poll: PollSource::default(),
-        applied_seq: BTreeMap::new(),
+        applied_seq,
         admission,
         log: silent(),
     };
     (NodeDaemon::new(options), written)
+}
+
+/// Starts a session and records five events with sequences one through five.
+fn start_with_five_events(daemon: &NodeDaemon) {
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let start = Frame::Start {
+        version: FRAME_VERSION,
+        thread_id: "thread-1".to_owned(),
+        spec: spec(),
+    };
+    let link = buffered_link(&[start], Arc::clone(&written));
+    daemon.attach_link(link).expect("the link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+}
+
+fn record_five_events(ops: &FakeOps) {
+    ops.pending
+        .lock()
+        .expect("the pending lock")
+        .extend([1, 2, 3, 4].into_iter().map(|index| SessionEvent::Busy {
+            busy: index % 2 == 0,
+        }));
+}
+
+fn replay_request(from_seq: u64) -> Frame {
+    Frame::Replay {
+        version: FRAME_VERSION,
+        session: "thread-1".to_owned(),
+        from_seq,
+    }
+}
+
+fn event_seqs(sent: &[Frame]) -> Vec<u64> {
+    sent.iter()
+        .filter_map(|frame| match frame {
+            Frame::Event { seq, .. } => Some(*seq),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A node configuration the validator accepts, for the local config tests.
@@ -441,6 +531,98 @@ fn a_session_continues_while_the_link_future_is_gone_and_then_reconnects() {
             }
         )),
         "the event seen without a link was not replayed on the new link"
+    );
+}
+
+#[test]
+fn replay_after_a_link_cut_resumes_at_the_head_applied_sequence() {
+    let ops = Arc::new(FakeOps::default());
+    let (daemon, _) = daemon(Arc::clone(&ops), Arc::new(AtomicI64::new(1)));
+    start_with_five_events(&daemon);
+    record_five_events(&ops);
+    daemon.advance();
+    assert_eq!(daemon.sessions()[0].events, 5);
+
+    let first_written = Arc::new(Mutex::new(Vec::new()));
+    let first = CutLink::new(vec![replay_request(1)], Arc::clone(&first_written), 4);
+    daemon
+        .attach_link(Box::new(first))
+        .expect("the link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+    assert_eq!(event_seqs(&frames(&first_written)), vec![1, 2]);
+
+    let head_applied = BTreeMap::from([("thread-1".to_owned(), 2)]);
+    let resumed_ops = Arc::new(FakeOps::default());
+    let (resumed, _) = daemon_with_applied_seq(
+        Arc::clone(&resumed_ops),
+        Arc::new(AtomicI64::new(1)),
+        Arc::new(Admission::new(["provider"], EgressMode::Proxy)),
+        head_applied,
+    );
+    start_with_five_events(&resumed);
+    record_five_events(&resumed_ops);
+    resumed.advance();
+
+    let resumed_written = Arc::new(Mutex::new(Vec::new()));
+    let resumed_link = CutLink::new(vec![replay_request(3)], Arc::clone(&resumed_written), 10);
+    resumed
+        .attach_link(Box::new(resumed_link))
+        .expect("the resumed link attaches");
+    assert_eq!(resumed.drive(), DriveOutcome::Lost);
+    let sent = frames(&resumed_written);
+    assert_eq!(event_seqs(&sent), vec![3, 4, 5]);
+    assert!(
+        !sent.iter().any(|frame| matches!(frame, Frame::Gap { .. })),
+        "a clean cut must not report a gap: {sent:?}"
+    );
+}
+
+#[test]
+fn a_crash_between_recording_and_posting_reports_a_gap_on_the_next_hello() {
+    let ops = Arc::new(FakeOps::default());
+    let (daemon, _) = daemon(Arc::clone(&ops), Arc::new(AtomicI64::new(1)));
+    start_with_five_events(&daemon);
+    record_five_events(&ops);
+    daemon.advance();
+
+    let cut_written = Arc::new(Mutex::new(Vec::new()));
+    let cut = CutLink::new(vec![replay_request(1)], Arc::clone(&cut_written), 3);
+    daemon
+        .attach_link(Box::new(cut))
+        .expect("the link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+    assert_eq!(event_seqs(&frames(&cut_written)), vec![1]);
+
+    let resumed_written = Arc::new(Mutex::new(Vec::new()));
+    let hello = Frame::Hello {
+        version: FRAME_VERSION,
+        nonce: "node-1".to_owned(),
+        applied_seq: BTreeMap::from([("thread-1".to_owned(), 1)]),
+    };
+    let resumed_link = CutLink::new(vec![hello], Arc::clone(&resumed_written), 10);
+    daemon
+        .attach_link(Box::new(resumed_link))
+        .expect("a new link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+
+    let sent = frames(&resumed_written);
+    assert!(
+        sent.iter().any(|frame| matches!(
+            frame,
+            Frame::Gap {
+                thread_id,
+                from_seq: 2,
+                to_seq: 2,
+                reason: GapReason::Unposted,
+                ..
+            } if thread_id == "thread-1"
+        )),
+        "the unposted sequence was not reported: {sent:?}"
+    );
+    assert_eq!(
+        event_seqs(&sent),
+        Vec::<u64>::new(),
+        "the recorded sequence must not be posted twice: {sent:?}"
     );
 }
 
