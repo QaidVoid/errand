@@ -34,6 +34,7 @@ mod chat;
 mod cli;
 mod config;
 mod daemon;
+mod fleet;
 mod forge;
 mod issues;
 mod lock;

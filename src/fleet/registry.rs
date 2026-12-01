@@ -1,0 +1,486 @@
+//! What a head knows about its nodes, kept on disk beside the thread index.
+//!
+//! A fleet report has to answer with every node down, so the head reads this
+//! registry instead of asking the nodes. Each node's last heartbeat is kept
+//! here with its work counters and the limits it advertises. The configured
+//! epoch stays authoritative: a file written by a previous process cannot
+//! make the head report a different version of the node list.
+//!
+//! The deployment id is generated here and kept in the same state directory,
+//! so every process that reads this state knows which deployment its sandboxes
+//! belong to. Both files use the owner-only temp-and-rename write the thread
+//! index uses, and both the filesystem and the clock are injected so the
+//! registry's tests need neither a real disk nor a real clock.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::schema::FleetConfig;
+use crate::issues::poll::PollCounters;
+use crate::log::{LogValue, Logger, fields};
+use crate::node::protocol::Limits;
+
+/// Filename of the fleet registry inside the daemon's state directory.
+pub const REGISTRY_FILENAME: &str = "nodes.json";
+
+/// Filename of the durable deployment id inside the state directory.
+pub const DEPLOYMENT_FILENAME: &str = "deployment.json";
+
+/// Reads and writes bytes where the fleet state is kept.
+///
+/// Injected so tests need no filesystem. The production adapter in [`disk`]
+/// restricts the temporary file before renaming it into place.
+pub trait Filesystem: Send + Sync {
+    /// Creates the parent directory of a path.
+    ///
+    /// # Errors
+    ///
+    /// Returns the filesystem error when the directory cannot be created.
+    fn create_dir(&self, path: &Path) -> Result<(), std::io::Error>;
+    /// Reads a path as text, or reports it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns the filesystem error when the path cannot be read.
+    fn read(&self, path: &Path) -> Result<String, std::io::Error>;
+    /// Writes bytes to a path, replacing what was there.
+    ///
+    /// # Errors
+    ///
+    /// Returns the filesystem error when the bytes cannot be written.
+    fn write(&self, path: &Path, body: &[u8]) -> Result<(), std::io::Error>;
+    /// Whether a path exists.
+    fn exists(&self, path: &Path) -> bool;
+    /// Renames one path over another.
+    ///
+    /// # Errors
+    ///
+    /// Returns the filesystem error when the rename cannot be made.
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), std::io::Error>;
+    /// Removes a path.
+    ///
+    /// # Errors
+    ///
+    /// Returns the filesystem error when the path cannot be removed.
+    fn remove(&self, path: &Path) -> Result<(), std::io::Error>;
+    /// Restricts a path to its owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns the filesystem error when the mode cannot be set.
+    fn restrict(&self, path: &Path) -> Result<(), std::io::Error>;
+}
+
+/// Where current time comes from, for the age of a heartbeat.
+pub trait Clock: Send + Sync + 'static {
+    /// Milliseconds since the epoch.
+    fn now_ms(&self) -> i64;
+}
+
+/// The clock the running daemon uses.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> i64 {
+        crate::log::now_ms()
+    }
+}
+
+/// The identity this deployment gives to its sandboxes.
+///
+/// The id is drawn once and kept on disk, so a restart does not relabel the
+/// sandboxes it owns. It is a local identifier, not a universally unique
+/// identifier: sixteen random bytes written as grouped lowercase hex, with no
+/// version or variant bits and no meaning beyond this deployment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Deployment {
+    /// The durable id, as grouped hex.
+    pub id: String,
+}
+
+impl Deployment {
+    /// Draws a new id from the system random source.
+    pub fn fresh() -> Self {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes).expect("the system random source answers");
+        let mut hex = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        let id = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        );
+        Self { id }
+    }
+}
+
+/// What one node last reported, and when it reported it.
+///
+/// Every field here is read by a later producer or by fleet status. Keeping
+/// them together in one record means a heartbeat can replace a node's state
+/// in a single write, without leaving an old counter beside a new limit.
+#[allow(
+    dead_code,
+    reason = "the producers and the fleet status reader arrive in later work"
+)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeStatus {
+    /// The node's configured name, which keys the registry.
+    pub name: String,
+    /// When the last heartbeat arrived, in milliseconds since the epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_at: Option<i64>,
+    /// Sessions running on the node.
+    #[serde(default)]
+    pub sessions: u32,
+    /// Prompts waiting on the node.
+    #[serde(default)]
+    pub queue: u32,
+    /// Event log bytes the head has not yet applied.
+    #[serde(default)]
+    pub bytes_behind: u64,
+    /// Invalid chat responses counted on the head.
+    #[serde(default)]
+    pub chat429: u64,
+    /// Provider rate-limit responses counted on the node.
+    #[serde(default)]
+    pub provider429: u64,
+    /// Gateway identifies counted on the head.
+    #[serde(default)]
+    pub identifies: u64,
+    /// What the forge poll has done, counted on the head.
+    #[serde(default = "poll_counts::empty", with = "poll_counts")]
+    pub poll: PollCounters,
+    /// The admission bounds the node advertises.
+    pub limits: Limits,
+}
+
+impl NodeStatus {
+    /// How long ago the node's last heartbeat arrived, or none if it has
+    /// never sent one.
+    #[must_use]
+    pub fn heartbeat_age_ms(&self, clock: &dyn Clock) -> Option<u64> {
+        self.heartbeat_at
+            .map(|at| clock.now_ms().saturating_sub(at).max(0).cast_unsigned())
+    }
+}
+
+/// The forge poll counters as a JSON object, with a plain status name.
+mod poll_counts {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use crate::issues::poll::{PollCounters, PollStatus};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Stored {
+        last_poll_at: Option<i64>,
+        last_status: Option<StoredStatus>,
+        poll_count: u64,
+        not_modified_count: u64,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    enum StoredStatus {
+        Changed,
+        NotModified,
+    }
+
+    /// Counters for a node that has never reported a poll.
+    pub(super) fn empty() -> PollCounters {
+        PollCounters {
+            last_poll_at: None,
+            last_status: None,
+            poll_count: 0,
+            not_modified_count: 0,
+        }
+    }
+
+    /// Writes the poll counters into their stored shape.
+    pub(super) fn serialize<S: Serializer>(
+        counters: &PollCounters,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Stored {
+            last_poll_at: counters.last_poll_at,
+            last_status: counters.last_status.map(|status| match status {
+                PollStatus::Changed => StoredStatus::Changed,
+                PollStatus::NotModified => StoredStatus::NotModified,
+            }),
+            poll_count: counters.poll_count,
+            not_modified_count: counters.not_modified_count,
+        }
+        .serialize(serializer)
+    }
+
+    /// Reads the poll counters from their stored shape.
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PollCounters, D::Error> {
+        let stored = Stored::deserialize(deserializer)?;
+        Ok(PollCounters {
+            last_poll_at: stored.last_poll_at,
+            last_status: stored.last_status.map(|status| match status {
+                StoredStatus::Changed => PollStatus::Changed,
+                StoredStatus::NotModified => PollStatus::NotModified,
+            }),
+            poll_count: stored.poll_count,
+            not_modified_count: stored.not_modified_count,
+        })
+    }
+}
+
+/// The document written to `nodes.json`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredRegistry {
+    #[serde(default)]
+    epoch: u64,
+    #[serde(default)]
+    nodes: Vec<NodeStatus>,
+}
+
+/// A head's local view of the fleet and its deployment identity.
+pub struct NodeRegistry {
+    path: PathBuf,
+    deployment_path: PathBuf,
+    fs: Box<dyn Filesystem>,
+    clock: Arc<dyn Clock>,
+    log: Logger,
+    epoch: u64,
+    nodes: BTreeMap<String, NodeStatus>,
+    deployment: Deployment,
+}
+
+impl NodeRegistry {
+    /// Opens the registry in a state directory.
+    ///
+    /// The epoch comes from the fleet section and is never taken from a file.
+    /// Call [`load`](Self::load) before reading anything from the registry.
+    pub fn new(
+        state_dir: &str,
+        fleet: Option<&FleetConfig>,
+        fs: Box<dyn Filesystem>,
+        clock: Arc<dyn Clock>,
+        log: Logger,
+    ) -> Self {
+        Self {
+            path: Path::new(state_dir).join(REGISTRY_FILENAME),
+            deployment_path: Path::new(state_dir).join(DEPLOYMENT_FILENAME),
+            fs,
+            clock,
+            log,
+            epoch: fleet.map_or(crate::config::schema::defaults::FLEET_EPOCH, |fleet| {
+                fleet.epoch
+            }),
+            nodes: BTreeMap::new(),
+            deployment: Deployment::fresh(),
+        }
+    }
+
+    /// The path of the node registry inside a state directory.
+    #[must_use]
+    pub fn path_for(state_dir: &str) -> PathBuf {
+        Path::new(state_dir).join(REGISTRY_FILENAME)
+    }
+
+    /// Reads the registry and the deployment id from their files.
+    ///
+    /// A deployment id is drawn only when no file is present, and is written
+    /// at once so a later process does not give the same state a different
+    /// identity. A file that is present but cannot be read or parsed is kept
+    /// and reported: replacing it would silently relabel the sandboxes that
+    /// belong to this deployment. An absent or unreadable registry leaves an
+    /// empty node list.
+    pub fn load(&mut self) {
+        self.nodes.clear();
+        match self.fs.read(&self.deployment_path) {
+            Ok(text) => match serde_json::from_str::<Deployment>(&text) {
+                Ok(deployment) => self.deployment = deployment,
+                Err(error) => {
+                    self.error("the deployment id could not be parsed", &error.to_string());
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.save_deployment(),
+            Err(error) => {
+                self.error("the deployment id could not be read", &error.to_string());
+            }
+        }
+
+        let text = match self.fs.read(&self.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                self.warn("the fleet registry could not be read", &error.to_string());
+                return;
+            }
+        };
+        match serde_json::from_str::<StoredRegistry>(&text) {
+            Ok(stored) => {
+                for status in stored.nodes {
+                    self.nodes.insert(status.name.clone(), status);
+                }
+            }
+            Err(error) => self.warn("the fleet registry could not be parsed", &error.to_string()),
+        }
+    }
+
+    /// Writes both files under temporary names and renames them into place.
+    pub fn save(&self) {
+        self.save_nodes();
+        self.save_deployment();
+    }
+
+    /// Records a node's latest status and writes the registry.
+    ///
+    /// A status with no heartbeat time is stamped with the injected clock, so
+    /// a producer does not have to know what time it is.
+    pub fn update(&mut self, mut status: NodeStatus) {
+        if status.heartbeat_at.is_none() {
+            status.heartbeat_at = Some(self.clock.now_ms());
+        }
+        self.nodes.insert(status.name.clone(), status);
+        self.save_nodes();
+    }
+
+    /// Every node's last status, in configured name order.
+    #[must_use]
+    pub fn nodes(&self) -> Vec<NodeStatus> {
+        self.nodes.values().cloned().collect()
+    }
+
+    /// The age of a node's last heartbeat in the injected clock, if it has
+    /// sent one.
+    #[must_use]
+    pub fn heartbeat_age_ms(&self, name: &str) -> Option<u64> {
+        self.nodes
+            .get(name)
+            .and_then(|status| status.heartbeat_age_ms(self.clock.as_ref()))
+    }
+
+    /// The authoritative epoch from the fleet configuration.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The id this deployment gives to its sandboxes.
+    #[must_use]
+    pub fn deployment_id(&self) -> &str {
+        &self.deployment.id
+    }
+
+    fn save_nodes(&self) {
+        let stored = StoredRegistry {
+            epoch: self.epoch,
+            nodes: self.nodes.values().cloned().collect(),
+        };
+        let body = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&stored).unwrap_or_default()
+        );
+        self.write(&self.path, body.as_bytes());
+    }
+
+    fn save_deployment(&self) {
+        let body = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&self.deployment).unwrap_or_default()
+        );
+        self.write(&self.deployment_path, body.as_bytes());
+    }
+
+    fn write(&self, path: &Path, body: &[u8]) {
+        let temporary = PathBuf::from(format!("{}.tmp", path.to_string_lossy()));
+        let written = self
+            .fs
+            .create_dir(path)
+            .and_then(|()| self.fs.write(&temporary, body))
+            .and_then(|()| self.fs.restrict(&temporary))
+            .and_then(|()| self.fs.rename(&temporary, path));
+        if let Err(error) = written {
+            self.warn("the fleet state could not be written", &error.to_string());
+            if self.fs.exists(&temporary) {
+                let _ = self.fs.remove(&temporary);
+            }
+        }
+    }
+
+    fn warn(&self, message: &str, detail: &str) {
+        self.log.warn(
+            message,
+            &fields([("detail", LogValue::from(detail.to_owned()))]),
+        );
+    }
+
+    fn error(&self, message: &str, detail: &str) {
+        self.log.error(
+            message,
+            &fields([("detail", LogValue::from(detail.to_owned()))]),
+        );
+    }
+}
+
+/// Fleet storage on the local filesystem.
+pub mod disk {
+    use super::Filesystem;
+    use std::path::Path;
+
+    /// The filesystem adapter used by the running daemon.
+    pub struct Disk;
+
+    impl Filesystem for Disk {
+        fn create_dir(&self, path: &Path) -> Result<(), std::io::Error> {
+            let parent = path.parent().unwrap_or(Path::new("."));
+            std::fs::create_dir_all(parent)
+        }
+
+        fn read(&self, path: &Path) -> Result<String, std::io::Error> {
+            std::fs::read_to_string(path)
+        }
+
+        fn write(&self, path: &Path, body: &[u8]) -> Result<(), std::io::Error> {
+            std::fs::write(path, body)
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            path.exists()
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> Result<(), std::io::Error> {
+            std::fs::rename(from, to)
+        }
+
+        fn remove(&self, path: &Path) -> Result<(), std::io::Error> {
+            std::fs::remove_file(path)
+        }
+
+        fn restrict(&self, path: &Path) -> Result<(), std::io::Error> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
