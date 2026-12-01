@@ -486,6 +486,48 @@ fn service_records_the_spend_cap_boundary() {
 }
 
 #[test]
+fn event_log_documents_segments_caps_and_replay() {
+    let text = std::fs::read_to_string(repo_root().join("docs/operations/event-log.md"))
+        .expect("the event log page is readable");
+
+    assert!(text.is_ascii(), "the event log text must be ASCII only");
+    assert!(
+        !text.contains('\u{2014}'),
+        "the event log text must not use em-dashes"
+    );
+
+    let lower = text.to_ascii_lowercase();
+    for word in lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        assert!(
+            !looks_like_identifier(word),
+            "the event log text must not carry identifier {word:?}"
+        );
+    }
+
+    let prose = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for fact in [
+        "one MiB",
+        "16 MiB",
+        "the oldest whole segments are removed",
+        "writes a `Gap` to `gaps.jsonl` before the segments go",
+        "a `withdraw` record naming the message id",
+        "from a sequence number rather than a byte offset",
+        "applied sequence before it posts each frame",
+        "Recording the applied sequence before the post gives at-most-once delivery",
+        "recorded but unposted range as a gap",
+        "the missing event becomes a hole in the stream rather than a frame posted twice",
+    ] {
+        assert!(
+            prose.contains(fact),
+            "the event log text must state {fact:?}, got: {text}"
+        );
+    }
+}
+
+#[test]
 fn every_exported_item_says_what_it_is() {
     let root = repo_root();
     let mut undocumented = Vec::new();
