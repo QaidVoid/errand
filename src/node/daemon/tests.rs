@@ -5,7 +5,11 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use super::{Clock, DriveOutcome, Link, NodeDaemon, NodeDaemonOptions, SessionOps};
+use super::{
+    Admission, AdmissionRules, Clock, DriveOutcome, Link, NodeDaemon, NodeDaemonOptions, SessionOps,
+};
+use crate::config::schema::{Config, EgressMode, NetworkMode};
+use crate::config::validate::validate_config;
 use crate::log::{LogFields, Logger};
 use crate::node::protocol::{FRAME_VERSION, Frame, Limits, RejectReason, Spec};
 use crate::node::stdio::StdioLink;
@@ -82,6 +86,34 @@ impl SessionOps for FakeOps {
     }
 }
 
+/// A stand-in for the node's local admission rules.
+#[derive(Default)]
+struct FakeAdmission {
+    /// The reason every start is refused, when one is set.
+    refuse: Mutex<Option<RejectReason>>,
+    /// How many starts were checked, so a refused start proves the runtime was skipped.
+    checked: Mutex<usize>,
+}
+
+impl FakeAdmission {
+    fn refusing(reason: RejectReason) -> Arc<Self> {
+        Arc::new(Self {
+            refuse: Mutex::new(Some(reason)),
+            checked: Mutex::new(0),
+        })
+    }
+}
+
+impl AdmissionRules for FakeAdmission {
+    fn allows(&self, _spec: &Spec) -> Result<(), RejectReason> {
+        *self.checked.lock().expect("the checked lock") += 1;
+        match *self.refuse.lock().expect("the admission refuse lock") {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
+    }
+}
+
 /// The bytes the daemon wrote, shared with the test.
 type Written = Arc<Mutex<Vec<u8>>>;
 
@@ -121,15 +153,54 @@ impl std::io::Write for RecordingWriter {
 }
 
 fn daemon(ops: Arc<FakeOps>, at: Arc<AtomicI64>) -> (NodeDaemon, Written) {
+    daemon_with_admission(
+        ops,
+        at,
+        Arc::new(Admission::new(["provider"], EgressMode::Proxy)),
+    )
+}
+
+fn daemon_with_admission(
+    ops: Arc<FakeOps>,
+    at: Arc<AtomicI64>,
+    admission: Arc<dyn AdmissionRules>,
+) -> (NodeDaemon, Written) {
     let written = Arc::new(Mutex::new(Vec::new()));
     let options = NodeDaemonOptions {
         nonce: "node-1".to_owned(),
         clock: clock(at),
         ops,
         limits: limits(),
+        admission,
         log: silent(),
     };
     (NodeDaemon::new(options), written)
+}
+
+/// A node configuration the validator accepts, for the local config tests.
+fn node_config(egress_mode: EgressMode, network: NetworkMode) -> Config {
+    let mode = match egress_mode {
+        EgressMode::Proxy => "proxy",
+        EgressMode::Open => "open",
+    };
+    let network = match network {
+        NetworkMode::Restricted => "restricted",
+        NetworkMode::None => "none",
+    };
+    let raw = serde_json::json!({
+        "role": "node",
+        "agent": {
+            "provider": "provider",
+            "providers": {
+                "provider": { "credential": "secret-value" },
+                "other": { "credential": "another-value" }
+            }
+        },
+        "projectRoot": "/tmp/errand-projects",
+        "stateDir": "/tmp/errand-state",
+        "sandbox": { "network": network, "egress": { "mode": mode } },
+    });
+    validate_config(&raw).expect("the node configuration is accepted")
 }
 
 fn frames(written: &Written) -> Vec<Frame> {
@@ -411,4 +482,137 @@ fn a_hello_on_a_new_link_reannounces_the_node_without_losing_sessions() {
             .any(|frame| matches!(frame, Frame::Heartbeat { sessions: 1, .. }))
     );
     assert_eq!(daemon.sessions()[0].thread_id, "thread-1");
+}
+
+#[test]
+fn a_forged_provider_name_is_refused_without_a_session() {
+    let ops = Arc::new(FakeOps::default());
+    let (daemon, written) = daemon_with_admission(
+        Arc::clone(&ops),
+        Arc::new(AtomicI64::new(1)),
+        FakeAdmission::refusing(RejectReason::UnknownProvider),
+    );
+    let forged = Spec {
+        provider: "not-defined-here".to_owned(),
+        ..spec()
+    };
+    let link = buffered_link(
+        &[Frame::Start {
+            version: FRAME_VERSION,
+            thread_id: "forged".to_owned(),
+            spec: forged,
+        }],
+        Arc::clone(&written),
+    );
+    daemon.attach_link(link).expect("the link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+    assert!(daemon.sessions().is_empty());
+    assert!(ops.started.lock().expect("the started lock").is_empty());
+    assert!(
+        frames(&written)
+            .iter()
+            .any(|frame| matches!(frame, Frame::Rejected {
+                thread_id,
+                reason: RejectReason::UnknownProvider,
+                ..
+            } if thread_id == "forged"))
+    );
+}
+
+#[test]
+fn a_local_non_proxy_mode_refuses_the_start() {
+    let ops = Arc::new(FakeOps::default());
+    let (daemon, written) = daemon_with_admission(
+        Arc::clone(&ops),
+        Arc::new(AtomicI64::new(1)),
+        FakeAdmission::refusing(RejectReason::NonProxyEgress),
+    );
+    let link = buffered_link(
+        &[Frame::Start {
+            version: FRAME_VERSION,
+            thread_id: "open-egress".to_owned(),
+            spec: spec(),
+        }],
+        Arc::clone(&written),
+    );
+    daemon.attach_link(link).expect("the link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+    assert!(daemon.sessions().is_empty());
+    assert!(ops.started.lock().expect("the started lock").is_empty());
+    assert!(frames(&written).iter().any(|frame| matches!(
+        frame,
+        Frame::Rejected {
+            reason: RejectReason::NonProxyEgress,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn a_valid_start_proceeds_when_admission_allows_it() {
+    let ops = Arc::new(FakeOps::default());
+    let (daemon, written) = daemon(Arc::clone(&ops), Arc::new(AtomicI64::new(1)));
+    let link = buffered_link(
+        &[Frame::Start {
+            version: FRAME_VERSION,
+            thread_id: "thread-1".to_owned(),
+            spec: spec(),
+        }],
+        Arc::clone(&written),
+    );
+    daemon.attach_link(link).expect("the link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+    assert_eq!(daemon.sessions().len(), 1);
+    assert_eq!(ops.started.lock().expect("the started lock").len(), 1);
+}
+
+#[test]
+fn admission_reads_the_providers_and_egress_mode_from_local_config() {
+    let proxy = Admission::from_config(&node_config(EgressMode::Proxy, NetworkMode::Restricted));
+    assert_eq!(proxy.allows(&spec()), Ok(()));
+    assert_eq!(
+        proxy.allows(&Spec {
+            provider: "not-defined-here".to_owned(),
+            ..spec()
+        }),
+        Err(RejectReason::UnknownProvider)
+    );
+
+    let open = Admission::from_config(&node_config(EgressMode::Open, NetworkMode::Restricted));
+    assert_eq!(open.allows(&spec()), Err(RejectReason::NonProxyEgress));
+    let no_network = Admission::from_config(&node_config(EgressMode::Proxy, NetworkMode::None));
+    assert_eq!(
+        no_network.allows(&spec()),
+        Err(RejectReason::NonProxyEgress)
+    );
+}
+
+#[test]
+fn admission_is_consulted_before_the_session_runtime() {
+    let ops = Arc::new(FakeOps::default());
+    let admission = FakeAdmission::refusing(RejectReason::AtCapacity);
+    let (daemon, written) = daemon_with_admission(
+        Arc::clone(&ops),
+        Arc::new(AtomicI64::new(1)),
+        Arc::clone(&admission) as Arc<dyn AdmissionRules>,
+    );
+    let link = buffered_link(
+        &[Frame::Start {
+            version: FRAME_VERSION,
+            thread_id: "checked".to_owned(),
+            spec: spec(),
+        }],
+        Arc::clone(&written),
+    );
+    daemon.attach_link(link).expect("the link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+    assert_eq!(*admission.checked.lock().expect("the checked lock"), 1);
+    assert!(ops.started.lock().expect("the started lock").is_empty());
+    assert!(frames(&written).iter().any(|frame| matches!(
+        frame,
+        Frame::Rejected {
+            reason: RejectReason::AtCapacity,
+            ..
+        }
+    )));
 }

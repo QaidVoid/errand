@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 
+use crate::config::schema::{Config, EgressMode, NetworkMode};
 use crate::log::{LogValue, Logger, fields};
 use crate::node::protocol::{FRAME_VERSION, Frame, Limits, RejectReason, Spec};
 use crate::node::stdio::StdioLink;
@@ -22,6 +23,67 @@ use crate::session::event::SessionEvent;
 
 /// The clock that stamps session progress. Injected so a test can advance it.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// What a node admits, decided from its own configuration and nothing on the link.
+///
+/// A head can name any provider it likes in a frame. The node holds the routes
+/// and the egress rules, so only it can say whether a start may run. Both are
+/// read from the local configuration: no frame carries a route or an egress
+/// setting, and a forged name or a weaker local mode is refused here before
+/// any session runtime is asked to start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Admission {
+    /// The provider names this node defines.
+    providers: std::collections::BTreeSet<String>,
+    /// Whether the node's own egress forces every session through its broker.
+    proxy_egress: bool,
+}
+
+impl Admission {
+    /// Reads the admission rules from the node's local configuration.
+    ///
+    /// A session without a network cannot reach a provider however egress is
+    /// set, so that mode is not proxy for admission. Any other mode than
+    /// `proxy` is refused as well: only a brokered route keeps the provider
+    /// credential outside the sandbox.
+    #[must_use]
+    pub fn from_config(config: &Config) -> Self {
+        Self {
+            providers: config.agent.providers.keys().cloned().collect(),
+            proxy_egress: config.sandbox.network == NetworkMode::Restricted
+                && config.sandbox.egress.mode == EgressMode::Proxy,
+        }
+    }
+
+    /// Builds admission rules from provider names and an egress mode.
+    ///
+    /// This is the seam a test uses to forge a node without reading a file.
+    #[must_use]
+    pub fn new(
+        providers: impl IntoIterator<Item = impl Into<String>>,
+        egress_mode: EgressMode,
+    ) -> Self {
+        Self {
+            providers: providers.into_iter().map(Into::into).collect(),
+            proxy_egress: egress_mode == EgressMode::Proxy,
+        }
+    }
+
+    /// Whether a start with this spec is admitted, or why it is refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the node will not start the session.
+    pub fn allows(&self, spec: &Spec) -> Result<(), RejectReason> {
+        if !self.providers.contains(&spec.provider) {
+            return Err(RejectReason::UnknownProvider);
+        }
+        if !self.proxy_egress {
+            return Err(RejectReason::NonProxyEgress);
+        }
+        Ok(())
+    }
+}
 
 /// The operations a node performs for a session.
 ///
@@ -119,8 +181,26 @@ pub struct NodeDaemonOptions {
     pub ops: Arc<dyn SessionOps>,
     /// The admission limits advertised on a heartbeat.
     pub limits: Limits,
+    /// The provider and egress rules this node admits starts under.
+    pub admission: Arc<dyn AdmissionRules>,
     /// Where the daemon reports link and session transitions.
     pub log: Logger,
+}
+
+/// Whether a node admits a start, injected so a test can stand in for local config.
+pub trait AdmissionRules: Send + Sync {
+    /// Whether a start with this spec is admitted, or why it is refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the node will not start the session.
+    fn allows(&self, spec: &Spec) -> Result<(), RejectReason>;
+}
+
+impl AdmissionRules for Admission {
+    fn allows(&self, spec: &Spec) -> Result<(), RejectReason> {
+        Admission::allows(self, spec)
+    }
 }
 
 struct SessionRecord {
@@ -438,6 +518,21 @@ impl NodeDaemon {
         if state.sessions.contains_key(&thread_id) {
             let heartbeat = Self::heartbeat(state, &self.options.limits);
             return Self::write_link(state, &heartbeat);
+        }
+        if let Err(reason) = self.options.admission.allows(&spec) {
+            self.options.log.warn(
+                "a start was refused before a session was made",
+                &fields([
+                    ("thread", LogValue::from(thread_id.as_str())),
+                    ("reason", LogValue::from(format!("{reason:?}"))),
+                ]),
+            );
+            let frame = Frame::Rejected {
+                version: FRAME_VERSION,
+                thread_id,
+                reason,
+            };
+            return Self::write_link(state, &frame);
         }
         match (self.options.ops).start(&thread_id, &spec) {
             Ok(events) => {
