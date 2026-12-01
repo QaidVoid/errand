@@ -1308,7 +1308,11 @@ fn validate_aliases(
     aliases
 }
 
-fn validate_agent(raw: &Map<String, Value>, problems: &mut Problems) -> AgentConfig {
+fn validate_agent(
+    raw: &Map<String, Value>,
+    starts_sessions: bool,
+    problems: &mut Problems,
+) -> AgentConfig {
     let source = section(raw, "agent");
     reject_unknown(&source, &KNOWN_AGENT, "agent", problems);
 
@@ -1377,10 +1381,13 @@ fn validate_agent(raw: &Map<String, Value>, problems: &mut Problems) -> AgentCon
             )
         });
     }
-    // Only the one a session starts on has to be reachable. Another may be
-    // described without a credential: the agent is given the description and
-    // no route, which is the operator's business rather than a refusal.
-    if !agent.provider.is_empty()
+    // A head starts no session and holds no key, so the provider it names is
+    // only a definition to pass on. A daemon that starts sessions needs the
+    // provider it starts on to be reachable. Another may be described without
+    // a credential: the agent is given the description and no route, which is
+    // the operator's business rather than a refusal.
+    if starts_sessions
+        && !agent.provider.is_empty()
         && agent.providers.contains_key(&agent.provider)
         && !agent.is_extension_provider(&agent.provider)
         && agent.credential_of(&agent.provider).is_none()
@@ -2685,6 +2692,74 @@ pub fn forge_deprecations(parsed: &Value) -> Vec<String> {
     ]
 }
 
+/// Whether this daemon starts sessions. An omitted role keeps the shape
+/// existing files had, with both a gateway and a session runtime; only an
+/// explicit head gives the session runtime up.
+fn starts_sessions(raw: &Map<String, Value>, role: Role) -> bool {
+    role != Role::Head || !raw.contains_key("role")
+}
+
+/// Checks the coupling between the role and the chat and credential sections.
+///
+/// Called after each section is read so a file that violates several rules
+/// reports all of them in one pass. A head holds chat but no provider key;
+/// a node holds a provider key but no chat. A file that omits the role keeps
+/// the shape it always had, since the default is there for existing files.
+fn validate_role(
+    raw: &Map<String, Value>,
+    role: Role,
+    agent: &AgentConfig,
+    problems: &mut Problems,
+) {
+    if !raw.contains_key("role") {
+        return;
+    }
+    match role {
+        Role::Head => {
+            if !raw.contains_key("chat") {
+                problems.add(
+                    "config.role is head, which requires chat: add chat, or set config.role to \
+                     node and leave chat out",
+                );
+            }
+            if let Some(providers) = raw
+                .get("agent")
+                .and_then(Value::as_object)
+                .and_then(|agent| agent.get("providers"))
+                .and_then(Value::as_object)
+            {
+                for (name, definition) in providers {
+                    if definition.get("credential").is_some() {
+                        problems.add(format!(
+                            "config.role is head, which refuses \
+                             agent.providers.{name}.credential: remove the credential, or set \
+                             config.role to node and keep it there"
+                        ));
+                    }
+                }
+            }
+        }
+        Role::Node => {
+            if raw.contains_key("chat") {
+                problems.add(
+                    "config.role is node, which refuses chat: remove chat, or set config.role to \
+                     head and keep it there",
+                );
+            }
+            if !agent
+                .providers
+                .values()
+                .any(|definition| definition.get("credential").is_some())
+            {
+                problems.add(
+                    "config.role is node, which requires a provider credential: add one under \
+                     agent.providers.<name>.credential, or set config.role to head",
+                );
+            }
+        }
+    }
+}
+
 /// Validates a parsed configuration file.
 ///
 /// Returns a [`ConfigError`] carrying every problem found, so that a first run
@@ -2708,7 +2783,7 @@ pub fn validate_config(parsed: &Value) -> Result<Config, ConfigError> {
         &mut problems,
     );
     let chat = validate_chat(raw, &mut problems);
-    let agent = validate_agent(raw, &mut problems);
+    let agent = validate_agent(raw, starts_sessions(raw, role), &mut problems);
     let forge = validate_forge(raw, &mut problems);
     let project_root = directory(raw, "projectRoot", &mut problems);
     let state_dir = directory(raw, "stateDir", &mut problems);
@@ -2720,6 +2795,8 @@ pub fn validate_config(parsed: &Value) -> Result<Config, ConfigError> {
     let limits = validate_limits(raw, &mut problems);
     let timeouts = validate_timeouts(raw, &mut problems);
     let retention = validate_retention(raw, &mut problems);
+
+    validate_role(raw, role, &agent, &mut problems);
 
     // Asked once both sections are read, since the name is the operator's own.
     // Shadowing it would authenticate the agent with whatever was set here.

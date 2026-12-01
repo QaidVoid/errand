@@ -8,7 +8,7 @@ use std::fs;
 
 use serde_json::Value;
 
-use super::schema::defaults;
+use super::schema::{Role, defaults};
 use super::validate::validate_config;
 use crate::test_util::repo_root;
 
@@ -27,6 +27,15 @@ fn the_example_configuration_is_one_the_daemon_accepts() {
 
     let config = validate_config(&example).expect("the example configuration is accepted");
 
+    assert_eq!(config.role, Role::Head, "the example is a head");
+    assert!(
+        config
+            .agent
+            .providers
+            .values()
+            .all(|provider| provider.get("credential").is_none()),
+        "a head carries no provider credential"
+    );
     let chat = config.chat.as_ref().expect("the example has chat");
     assert!(!chat.channel_id.is_empty());
     assert_eq!(

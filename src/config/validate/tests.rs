@@ -55,14 +55,136 @@ fn role_defaults_to_the_head_shape_of_existing_configurations() {
     assert_eq!(config.role.to_string(), "head");
 }
 
+/// The head half of the split: chat present, no provider key.
+fn a_head() -> Value {
+    valid(json!({
+        "role": "head",
+        "agent": {
+            "provider": "anthropic",
+            "providers": { "anthropic": { "models": [{ "id": "m" }] } },
+        },
+    }))
+}
+
+/// The node half of the split: a provider key, no chat.
+fn a_node() -> Value {
+    json!({
+        "role": "node",
+        "agent": {
+            "provider": "anthropic",
+            "providers": { "anthropic": { "credential": "secret-value" } },
+        },
+        "projectRoot": "/tmp/errand/projects",
+        "stateDir": "/tmp/errand/state",
+    })
+}
+
 #[test]
 fn both_roles_parse_from_the_file() {
-    for (written, expected) in [("head", Role::Head), ("node", Role::Node)] {
-        let config = validate_config(&valid(json!({ "role": written })))
-            .unwrap_or_else(|error| panic!("{written} resolves: {error}"));
-        assert_eq!(config.role, expected);
+    for (raw, written) in [(a_head(), "head"), (a_node(), "node")] {
+        let config =
+            validate_config(&raw).unwrap_or_else(|error| panic!("{written} resolves: {error}"));
         assert_eq!(config.role.to_string(), written);
     }
+}
+
+#[test]
+fn a_valid_head_is_accepted() {
+    let config = validate_config(&a_head()).expect("a head resolves");
+
+    assert_eq!(config.role, Role::Head);
+    assert!(config.chat.is_some());
+}
+
+#[test]
+fn a_valid_node_is_accepted() {
+    let config = validate_config(&a_node()).expect("a node resolves");
+
+    assert_eq!(config.role, Role::Node);
+    assert_eq!(config.chat, None);
+}
+
+#[test]
+fn a_head_with_a_provider_credential_is_refused() {
+    let problems = problems_of(&valid(json!({ "role": "head" })));
+
+    assert!(
+        problems.iter().any(|problem| problem
+            .contains("config.role is head, which refuses agent.providers.anthropic.credential")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_node_with_chat_is_refused() {
+    let mut node = a_node();
+    node["chat"] = json!({
+        "token": "a.token.value",
+        "channelId": "111222333444555666",
+        "allowedUserIds": ["777888999000111222"],
+    });
+
+    assert!(problems_contain(
+        &node,
+        "config.role is node, which refuses chat"
+    ));
+}
+
+#[test]
+fn a_node_without_a_provider_credential_is_refused() {
+    let raw = json!({
+        "role": "node",
+        "agent": {
+            "provider": "anthropic",
+            "providers": { "anthropic": { "models": [{ "id": "m" }] } },
+        },
+        "projectRoot": "/tmp/errand/projects",
+        "stateDir": "/tmp/errand/state",
+    });
+
+    assert!(problems_contain(
+        &raw,
+        "config.role is node, which requires a provider credential"
+    ));
+}
+
+#[test]
+fn head_and_node_problems_are_reported_together() {
+    let problems = problems_of(&valid(json!({
+        "role": "head",
+        "agent": {
+            "provider": "anthropic",
+            "providers": {
+                "anthropic": { "credential": "secret-value" },
+                "other": { "credential": "other-secret" },
+            },
+        },
+    })));
+    let said = problems.join("\n");
+
+    assert!(
+        said.contains("agent.providers.anthropic.credential"),
+        "{said}"
+    );
+    assert!(said.contains("agent.providers.other.credential"), "{said}");
+}
+
+#[test]
+fn an_explicit_head_without_chat_is_refused() {
+    let raw = json!({
+        "role": "head",
+        "agent": {
+            "provider": "anthropic",
+            "providers": { "anthropic": { "models": [{ "id": "m" }] } },
+        },
+        "projectRoot": "/tmp/errand/projects",
+        "stateDir": "/tmp/errand/state",
+    });
+
+    assert!(problems_contain(
+        &raw,
+        "config.role is head, which requires chat"
+    ));
 }
 
 #[test]
