@@ -68,6 +68,7 @@ fn launching(session: &str, project: &str, state: &str) -> SandboxLaunch {
         session_id: session.to_owned(),
         project_path: format!("{project}/{session}"),
         state_dir: format!("{state}/{session}"),
+        deployment: String::new(),
         env: BTreeMap::from([("ZAI_API_KEY".to_owned(), "test-secret".to_owned())]),
         system_prompt_path: None,
         provider: "zai-coding-cn".to_owned(),

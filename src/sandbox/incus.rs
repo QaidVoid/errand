@@ -789,6 +789,10 @@ impl IncusSandbox {
         let mut config_keys = vec![
             ("user.errand.system".to_owned(), "true".to_owned()),
             ("user.errand.session".to_owned(), launch.session_id.clone()),
+            (
+                "user.errand.deployment".to_owned(),
+                launch.deployment.clone(),
+            ),
             ("security.privileged".to_owned(), "false".to_owned()),
             ("security.nesting".to_owned(), "true".to_owned()),
             ("security.guestapi".to_owned(), "false".to_owned()),

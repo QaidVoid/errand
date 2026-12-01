@@ -639,6 +639,7 @@ async fn with_daemon(
     let config = LiveConfig::new(config);
     let daemon = Daemon::new(DaemonOptions {
         config: config.clone(),
+        deployment: "deployment-under-test".to_owned(),
         storage,
         sandbox: Arc::clone(&sandbox) as Arc<dyn SandboxPool>,
         threads: Arc::clone(&threads) as Arc<dyn ThreadFactory>,

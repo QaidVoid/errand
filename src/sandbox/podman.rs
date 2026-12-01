@@ -25,9 +25,10 @@ use crate::log::fields;
 use crate::sandbox::SandboxHandle;
 use crate::sandbox::agent_config::write_agent_config;
 use crate::sandbox::backend::{
-    AGENT_HOME, AgentCommand, CapabilityReport, LaunchSettings, LiveSettings, SESSION_LABEL,
-    STATE_PATH, SYSTEM_LABEL, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
-    WORKSPACE_PATH, agent_command, agent_memory_path, disk_tmp_dir, fresh_disk_tmp, sandbox_name,
+    AGENT_HOME, AgentCommand, CapabilityReport, DEPLOYMENT_LABEL, LaunchSettings, LiveSettings,
+    SESSION_LABEL, STATE_PATH, SYSTEM_LABEL, SandboxLaunch, SandboxLaunchError,
+    SandboxUnavailableError, WORKSPACE_PATH, agent_command, agent_memory_path, disk_tmp_dir,
+    fresh_disk_tmp, sandbox_name,
 };
 use crate::sandbox::broker::{BrokerListen, BrokerTemplate, SessionBroker};
 use crate::sandbox::egress::{
@@ -102,6 +103,8 @@ pub fn podman_args(
         &format!("{SYSTEM_LABEL}=true"),
         "--label",
         &format!("{SESSION_LABEL}={}", launch.session_id),
+        "--label",
+        &format!("{DEPLOYMENT_LABEL}={}", launch.deployment),
         "--userns=keep-id",
         // The probe checked the image is here. A pull now would go through
         // the session's own proxy settings, which podman reads too.

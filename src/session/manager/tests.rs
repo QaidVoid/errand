@@ -718,6 +718,7 @@ async fn with_models_and_plan<O, P>(
         scheduler: Arc::clone(&scheduler),
         threads: Arc::clone(&threads) as Arc<dyn ThreadFactory>,
         registry: Arc::clone(&registry),
+        deployment: "deployment-under-test".to_owned(),
         log: silent(),
         make_id: Some(Arc::new(move || {
             let mut id = id.lock().unwrap();
@@ -792,6 +793,7 @@ async fn with_paced_manager(
         scheduler: Arc::clone(&scheduler),
         threads: Arc::clone(&threads) as Arc<dyn ThreadFactory>,
         registry: Arc::clone(&registry),
+        deployment: "deployment-under-test".to_owned(),
         log: silent(),
         make_id: Some(Arc::new(move || {
             let mut id = id.lock().unwrap();
@@ -832,6 +834,30 @@ fn started(outcome: &StartOutcome) -> &SessionHandle {
 
 fn refused_reason(outcome: &StartOutcome) -> String {
     outcome.refused_reason().to_owned()
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_launch_carries_the_deployment_id() {
+    with_manager(|harness| {
+        Box::pin(async move {
+            harness.manager.start(message("go", "m1")).await;
+            harness
+                .manager
+                .end_thread("thread-1", EndReason::Idle)
+                .await;
+            settle().await;
+            harness
+                .manager
+                .resume("thread-1", message("carry on", "m2"))
+                .await;
+
+            let launched = harness.sandbox.launched.lock().unwrap();
+            assert_eq!(launched.len(), 2);
+            assert_eq!(launched[0].deployment, "deployment-under-test");
+            assert_eq!(launched[1].deployment, "deployment-under-test");
+        })
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
