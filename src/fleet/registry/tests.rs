@@ -12,7 +12,7 @@ use crate::fleet::registry::{
 };
 use crate::issues::poll::{PollCounters, PollStatus};
 use crate::log::{LogFields, LogLevel, Logger};
-use crate::node::protocol::Limits;
+use crate::node::protocol::{FRAME_VERSION, Frame, Limits};
 
 #[derive(Default)]
 struct State {
@@ -180,6 +180,62 @@ fn status() -> NodeStatus {
             max_queue_length: 14,
         },
     }
+}
+
+/// A heartbeat carries every admission field from its named producer, and
+/// the registry writes each one under the node that reported it.
+#[test]
+fn a_heartbeat_writes_every_field_from_its_producer() {
+    let (mut head, _files, clock, _lines) = registry(None);
+    head.load();
+    let now = clock.now_ms();
+    let frame = Frame::Heartbeat {
+        version: FRAME_VERSION,
+        node: "node-b".to_owned(),
+        sessions: 21,
+        queue: 22,
+        bytes_behind: crate::node::protocol::bytes_behind(100, 3),
+        chat_429: 23,
+        provider_429: 24,
+        identify_count: 25,
+        poll_count: 26,
+        not_modified_count: 27,
+        limits: frame_limits(),
+    };
+    head.record_heartbeat(&frame);
+
+    let written = head
+        .nodes()
+        .into_iter()
+        .find(|status| status.name == "node-b")
+        .expect("the node was recorded");
+    assert_eq!(written.heartbeat_at, Some(now));
+    assert_eq!(written.sessions, 21);
+    assert_eq!(written.queue, 22);
+    assert_eq!(written.bytes_behind, 97);
+    assert_eq!(written.chat429, 23);
+    assert_eq!(written.provider429, 24);
+    assert_eq!(written.identifies, 25);
+    assert_eq!(written.poll.poll_count, 26);
+    assert_eq!(written.poll.not_modified_count, 27);
+    assert_eq!(written.limits, frame_limits());
+}
+
+fn frame_limits() -> Limits {
+    Limits {
+        max_concurrent_turns: 28,
+        max_live_sessions: 29,
+        max_queue_length: 30,
+    }
+}
+
+/// The log's last sequence minus the applied sequence is the bytes behind,
+/// and a head that has applied everything reports zero.
+#[test]
+fn bytes_behind_come_from_the_log_sequence() {
+    assert_eq!(crate::node::protocol::bytes_behind(120, 20), 100);
+    assert_eq!(crate::node::protocol::bytes_behind(20, 120), 0);
+    assert_eq!(crate::node::protocol::bytes_behind(0, 0), 0);
 }
 
 /// Both files are written under a temporary name, restricted, then renamed.

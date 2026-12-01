@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::schema::FleetConfig;
 use crate::issues::poll::PollCounters;
 use crate::log::{LogValue, Logger, fields};
-use crate::node::protocol::Limits;
+use crate::node::protocol::{Frame, Limits};
 
 /// Filename of the fleet registry inside the daemon's state directory.
 pub const REGISTRY_FILENAME: &str = "nodes.json";
@@ -341,6 +341,53 @@ impl NodeRegistry {
     pub fn save(&self) {
         self.save_nodes();
         self.save_deployment();
+    }
+
+    /// Records the status a node reported in a heartbeat.
+    ///
+    /// Every admission field comes from the frame, so each has a named
+    /// producer: the node counts sessions and queue, the sequenced log gives
+    /// the bytes behind, the chat budget and provider counter give the two
+    /// 429 counts, the gateway gives identifies, and the head's poller gives
+    /// the poll counters. The heartbeat time comes from the injected clock,
+    /// because the frame carries no time of its own. A frame from a node the
+    /// registry does not know is recorded under its reported name.
+    pub fn record_heartbeat(&mut self, frame: &Frame) {
+        let Frame::Heartbeat {
+            node,
+            sessions,
+            queue,
+            bytes_behind,
+            chat_429,
+            provider_429,
+            identify_count,
+            poll_count,
+            not_modified_count,
+            limits,
+            ..
+        } = frame
+        else {
+            self.warn("a non-heartbeat frame was offered as a heartbeat", "");
+            return;
+        };
+        let status = NodeStatus {
+            name: node.clone(),
+            heartbeat_at: Some(self.clock.now_ms()),
+            sessions: *sessions,
+            queue: *queue,
+            bytes_behind: *bytes_behind,
+            chat429: *chat_429,
+            provider429: *provider_429,
+            identifies: *identify_count,
+            poll: PollCounters {
+                last_poll_at: None,
+                last_status: None,
+                poll_count: *poll_count,
+                not_modified_count: *not_modified_count,
+            },
+            limits: *limits,
+        };
+        self.update(status);
     }
 
     /// Records a node's latest status and writes the registry.

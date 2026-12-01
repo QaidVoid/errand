@@ -11,6 +11,7 @@
 //! called.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -49,6 +50,34 @@ impl SpentAccounts {
             .expect("the spent accounts lock")
             .get(provider)
             .cloned()
+    }
+}
+
+/// Counts the rate-limit responses providers send back to a node.
+///
+/// A provider answers a busy turn with a 429 and the agent reports it as a
+/// retry. The proactive quota gate catches a spent window before a session
+/// starts, but it cannot catch a provider that starts refusing after that
+/// answer was read. This counter records the 429s that reach the retry path,
+/// so the head can show how often a node had to back off. It is shared by
+/// every session on one node and starts at zero on each launch.
+#[derive(Clone, Default)]
+pub struct Provider429Counter {
+    /// The 429s seen so far, held behind an atomic so every session's retry
+    /// handler can increment it without locking the node.
+    count: Arc<AtomicU64>,
+}
+
+impl Provider429Counter {
+    /// Records one provider 429.
+    pub fn increment(&self) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many provider 429s have been recorded so far.
+    #[must_use]
+    pub fn get(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
     }
 }
 

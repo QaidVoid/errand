@@ -856,6 +856,7 @@ struct SessionTestCase {
     github_api: Option<crate::session::pr::Api>,
     unavailable: Option<Unavailable>,
     spent_accounts: Option<SpentAccounts>,
+    provider429: crate::provider::usage::Provider429Counter,
     available_models: Vec<AvailableModel>,
     /// The catalog the session reads. Given one is held by the test, which is
     /// how a change to the configuration is simulated after the session is
@@ -887,6 +888,7 @@ impl Default for SessionTestCase {
             github_api: None,
             unavailable: None,
             spent_accounts: None,
+            provider429: crate::provider::usage::Provider429Counter::default(),
             available_models: Vec::new(),
             catalog: None,
             start: true,
@@ -995,6 +997,7 @@ async fn with_session(
         delegate_base_url: None,
         unavailable: case.unavailable.clone(),
         spent_accounts: case.spent_accounts.clone().unwrap_or_default(),
+        provider429: case.provider429.clone(),
         operator_ids: Vec::new(),
         guest_ids: case.guest_ids.clone(),
         on_guests_changed: None,
@@ -1290,6 +1293,39 @@ async fn a_turn_that_failed_after_speaking_says_why() {
                 said.contains("the turn failed: 429 rate limit exceeded"),
                 "{said}"
             );
+        })
+    })
+    .await;
+}
+
+/// A provider 429 that reaches the retry path is counted, so the node can
+/// report it on its heartbeat. A quota 429 is permanent and does not count.
+#[tokio::test(start_paused = true)]
+async fn a_provider_429_counts_on_the_retry_path() {
+    use crate::provider::usage::Provider429Counter;
+
+    let counter = Provider429Counter::default();
+    let seen = counter.clone();
+    let case = SessionTestCase {
+        provider429: counter,
+        ..SessionTestCase::default()
+    };
+    with_session(case, |harness| {
+        Box::pin(async move {
+            let controls = harness.controls();
+            let prompt = controls
+                .written()
+                .iter()
+                .rev()
+                .map(|line| serde_json::from_str::<Value>(line).expect("JSON"))
+                .find(|frame| frame.get("method").and_then(Value::as_str) == Some("session/prompt"))
+                .expect("the first prompt");
+            controls.send(&json!({
+                "jsonrpc": "2.0", "id": prompt["id"],
+                "error": { "code": -32000, "message": "429 rate limit exceeded" },
+            }));
+            settle().await;
+            assert_eq!(seen.get(), 1);
         })
     })
     .await;

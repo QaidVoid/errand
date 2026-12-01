@@ -1496,6 +1496,7 @@ async fn run(
     }
 
     let spent_accounts = SpentAccounts::default();
+    let provider429 = crate::provider::usage::Provider429Counter::default();
     let unavailable: Option<Unavailable> = {
         let sources = Arc::clone(&sources);
         let spent_accounts = spent_accounts.clone();
@@ -1692,6 +1693,7 @@ async fn run(
         delegate_base_url,
         unavailable,
         spent_accounts,
+        provider429: provider429.clone(),
         restart: exe.as_ref().ok().map(|exe| {
             Restarter::new(
                 exe.clone(),

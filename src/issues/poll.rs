@@ -38,7 +38,7 @@ pub enum PollStatus {
     dead_code,
     reason = "the fleet status reader arrives in a later change"
 )]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PollCounters {
     /// When the last poll finished, in milliseconds since the epoch.
     pub last_poll_at: Option<i64>,

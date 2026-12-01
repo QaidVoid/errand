@@ -565,6 +565,9 @@ pub struct SessionOptions {
     /// Records a provider as spent when its agent reports a permanent quota
     /// failure, so later starts on it are refused before a sandbox opens.
     pub spent_accounts: crate::provider::usage::SpentAccounts,
+    /// Counts provider 429s that reach this node's retry path, for the
+    /// heartbeat the head records.
+    pub provider429: crate::provider::usage::Provider429Counter,
     /// Accounts that may control any session, not only their own.
     pub operator_ids: Vec<String>,
     /// Accounts the owner has invited to take part in this thread.
@@ -1303,6 +1306,7 @@ impl Running {
                     self.start_pending_turn().await;
                 }
                 Signal::Retry(detail) => {
+                    self.options.provider429.increment();
                     self.options.scheduler.note_rate_limit();
                     self.log.warn(
                         "the agent is retrying the model provider",

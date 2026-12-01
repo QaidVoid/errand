@@ -13,12 +13,16 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
+use crate::chat::budget::ResponseCounter;
 use crate::config::schema::{Config, EgressMode, NetworkMode};
+use crate::issues::poll::PollCounters;
 use crate::log::{LogValue, Logger, fields};
-use crate::node::protocol::{FRAME_VERSION, Frame, Limits, RejectReason, Spec};
+use crate::node::protocol::{FRAME_VERSION, Frame, Limits, RejectReason, Spec, bytes_behind};
 use crate::node::stdio::StdioLink;
+use crate::provider::usage::Provider429Counter;
 use crate::session::event::SessionEvent;
 
 /// The clock that stamps session progress. Injected so a test can advance it.
@@ -171,6 +175,30 @@ pub enum DriveOutcome {
     Shutdown,
 }
 
+/// Where the daemon reads the head's forge poll counters.
+///
+/// The head owns the polls, so the node only needs a snapshot when it writes
+/// a heartbeat. A closure keeps the poller and the daemon independent.
+pub struct PollSource(Arc<dyn Fn() -> PollCounters + Send + Sync>);
+
+impl PollSource {
+    /// A source that reports the given counters.
+    pub fn new(source: impl Fn() -> PollCounters + Send + Sync + 'static) -> Self {
+        Self(Arc::new(source))
+    }
+
+    /// The counters at this moment.
+    pub fn counters(&self) -> PollCounters {
+        (self.0)()
+    }
+}
+
+impl Default for PollSource {
+    fn default() -> Self {
+        Self::new(PollCounters::default)
+    }
+}
+
 /// What the rest of the program supplies to a node daemon.
 pub struct NodeDaemonOptions {
     /// The nonce announced on every link the daemon attaches.
@@ -181,6 +209,16 @@ pub struct NodeDaemonOptions {
     pub ops: Arc<dyn SessionOps>,
     /// The admission limits advertised on a heartbeat.
     pub limits: Limits,
+    /// Provider 429s counted by the sessions on this node.
+    pub provider429: Provider429Counter,
+    /// Invalid chat responses the head observed, read from its budget.
+    pub chat_429: ResponseCounter,
+    /// Gateway identifies the head counted.
+    pub identifies: Arc<AtomicU64>,
+    /// The head's forge poll counters.
+    pub poll: PollSource,
+    /// The highest sequence the head has applied across sessions.
+    pub applied_seq: u64,
     /// The provider and egress rules this node admits starts under.
     pub admission: Arc<dyn AdmissionRules>,
     /// Where the daemon reports link and session transitions.
@@ -301,7 +339,7 @@ impl NodeDaemon {
         state.link = Some(link);
         let hello = Self::hello(&self.options.nonce);
         Self::write_link(&mut state, &hello)?;
-        let heartbeat = Self::heartbeat(&state, &self.options.limits);
+        let heartbeat = Self::heartbeat(&state, &self.options);
         Self::write_link(&mut state, &heartbeat)
     }
 
@@ -431,11 +469,11 @@ impl NodeDaemon {
             Frame::Hello { .. } => {
                 let hello = Self::hello(&self.options.nonce);
                 Self::write_link(&mut state, &hello)?;
-                let heartbeat = Self::heartbeat(&state, &self.options.limits);
+                let heartbeat = Self::heartbeat(&state, &self.options);
                 Self::write_link(&mut state, &heartbeat)?;
             }
             Frame::Heartbeat { .. } => {
-                let heartbeat = Self::heartbeat(&state, &self.options.limits);
+                let heartbeat = Self::heartbeat(&state, &self.options);
                 Self::write_link(&mut state, &heartbeat)?;
             }
             Frame::Withdraw {
@@ -516,7 +554,7 @@ impl NodeDaemon {
             return Ok(());
         }
         if state.sessions.contains_key(&thread_id) {
-            let heartbeat = Self::heartbeat(state, &self.options.limits);
+            let heartbeat = Self::heartbeat(state, &self.options);
             return Self::write_link(state, &heartbeat);
         }
         if let Err(reason) = self.options.admission.allows(&spec) {
@@ -546,7 +584,7 @@ impl NodeDaemon {
                     "a session started on this node",
                     &fields([("thread", LogValue::from(thread_id))]),
                 );
-                let heartbeat = Self::heartbeat(state, &self.options.limits);
+                let heartbeat = Self::heartbeat(state, &self.options);
                 Self::write_link(state, &heartbeat)
             }
             Err(reason) => {
@@ -574,18 +612,22 @@ impl NodeDaemon {
         }
     }
 
-    fn heartbeat(state: &State, limits: &Limits) -> Frame {
+    fn heartbeat(state: &State, options: &NodeDaemonOptions) -> Frame {
+        let last_seq = state.sessions.values().map(SessionRecord::last_seq).max();
         Frame::Heartbeat {
             version: FRAME_VERSION,
+            node: options.nonce.clone(),
             sessions: u32::try_from(state.sessions.len()).unwrap_or(u32::MAX),
             queue: 0,
-            bytes_behind: 0,
-            chat_429: 0,
-            provider_429: 0,
-            identify_count: 0,
-            poll_count: 0,
-            not_modified_count: 0,
-            limits: *limits,
+            bytes_behind: bytes_behind(last_seq.unwrap_or(0), options.applied_seq),
+            chat_429: options.chat_429.rate_limited_total(),
+            provider_429: options.provider429.get(),
+            identify_count: options
+                .identifies
+                .load(std::sync::atomic::Ordering::Relaxed),
+            poll_count: options.poll.counters().poll_count,
+            not_modified_count: options.poll.counters().not_modified_count,
+            limits: options.limits,
         }
     }
 

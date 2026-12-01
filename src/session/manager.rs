@@ -202,6 +202,8 @@ pub struct ManagerOptions {
     /// Checked before a fallback is chosen so a fallback cannot start on a
     /// provider that has already refused a turn.
     pub spent_accounts: SpentAccounts,
+    /// Counts provider 429s on the node, for the registry's heartbeat fields.
+    pub provider429: crate::provider::usage::Provider429Counter,
     /// Who may control any session, when it is not the configured list.
     pub operator_ids: Option<Vec<String>>,
     /// Memory, or none when it is switched off.
@@ -258,6 +260,7 @@ struct Shared {
     delegate_base_url: Option<String>,
     unavailable: Option<Unavailable>,
     spent_accounts: SpentAccounts,
+    provider429: crate::provider::usage::Provider429Counter,
     launcher: Launcher,
     guild_id: Arc<Mutex<Option<String>>>,
     registry: Arc<Mutex<ThreadRegistry>>,
@@ -336,6 +339,7 @@ impl SessionManager {
             delegate_base_url: options.delegate_base_url.clone(),
             unavailable: options.unavailable.clone(),
             spent_accounts: options.spent_accounts.clone(),
+            provider429: options.provider429.clone(),
             launcher: {
                 let sandbox = Arc::clone(&options.sandbox);
                 let log = options.log.clone();
@@ -903,6 +907,7 @@ impl SessionManager {
             delegate_base_url: self.shared.delegate_base_url.clone(),
             unavailable: self.shared.unavailable.clone(),
             spent_accounts: self.shared.spent_accounts.clone(),
+            provider429: self.shared.provider429.clone(),
             operator_ids: self.shared.operator_ids.clone(),
             guest_ids: Vec::new(),
             on_guests_changed: Some(on_guests_changed(&self.shared.registry, &thread.id)),
@@ -1267,6 +1272,7 @@ impl SessionManager {
             delegate_base_url: self.shared.delegate_base_url.clone(),
             unavailable: self.shared.unavailable.clone(),
             spent_accounts: self.shared.spent_accounts.clone(),
+            provider429: self.shared.provider429.clone(),
             operator_ids: self.shared.operator_ids.clone(),
             guest_ids: record.guests.clone(),
             on_guests_changed: Some(on_guests_changed(&self.shared.registry, thread_id)),

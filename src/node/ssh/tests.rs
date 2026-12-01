@@ -317,6 +317,7 @@ fn a_matching_head_is_accepted_before_frames_flow() {
     let identity = HeadIdentity::new("SHA256:head-key");
     let heartbeat = Frame::Heartbeat {
         version: FRAME_VERSION,
+        node: "node-1".to_owned(),
         sessions: 1,
         queue: 0,
         bytes_behind: 0,

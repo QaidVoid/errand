@@ -726,6 +726,7 @@ async fn with_models_and_plan<O, P>(
         })),
         unavailable,
         spent_accounts: spent_accounts.clone(),
+        provider429: crate::provider::usage::Provider429Counter::default(),
         operator_ids: None,
         memory: remembering.then(|| {
             Arc::new(MemoryStore::open(root.path().join("memory.db")).expect("the store opens"))
@@ -799,6 +800,7 @@ async fn with_paced_manager(
         })),
         unavailable: None,
         spent_accounts: spent_accounts.clone(),
+        provider429: crate::provider::usage::Provider429Counter::default(),
         operator_ids: None,
         memory: None,
         describe_images: None,

@@ -190,6 +190,21 @@ impl ResponseCounter {
             .unwrap_or_default()
     }
 
+    /// How many 429 responses have been observed on every route.
+    ///
+    /// A response is counted once per route and once per id it carries, so
+    /// this is the number of observations rather than the number of service
+    /// responses. The head reports it as the count it has seen.
+    #[must_use]
+    pub fn rate_limited_total(&self) -> u64 {
+        self.by_route
+            .lock()
+            .expect("the response counter lock")
+            .values()
+            .map(|counts| u64::try_from(counts.rate_limited).unwrap_or(u64::MAX))
+            .sum()
+    }
+
     /// A copy of every route's counts, for reporting.
     #[allow(
         dead_code,
