@@ -11,3 +11,10 @@
 )]
 /// The durable registry of node heartbeats, counters and deployment identity.
 pub mod registry;
+
+#[allow(
+    dead_code,
+    reason = "the head that places sessions arrives in later work"
+)]
+/// Static placement of sessions on the configured nodes.
+pub mod placement;
