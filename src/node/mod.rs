@@ -5,6 +5,9 @@
 //! sides exchange goes through the framed messages in [`protocol`], which
 //! carry event data and names but no routing or secret material.
 
+/// The persistent session runtime a node keeps across link changes.
+pub mod daemon;
+
 /// The versioned message stream a head and a node exchange.
 #[expect(
     dead_code,

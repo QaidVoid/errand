@@ -1,0 +1,414 @@
+//! Tests for the node runtime, driven by an injected control link and clock.
+
+use std::io::{BufReader, Cursor};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use super::{Clock, DriveOutcome, Link, NodeDaemon, NodeDaemonOptions, SessionOps};
+use crate::log::{LogFields, Logger};
+use crate::node::protocol::{FRAME_VERSION, Frame, Limits, RejectReason, Spec};
+use crate::node::stdio::StdioLink;
+use crate::session::event::{NoticeLevel, SessionEvent};
+
+fn limits() -> Limits {
+    Limits {
+        max_concurrent_turns: 1,
+        max_live_sessions: 2,
+        max_queue_length: 3,
+    }
+}
+
+fn spec() -> Spec {
+    Spec {
+        project: "project".to_owned(),
+        model: "model".to_owned(),
+        provider: "provider".to_owned(),
+        initial_prompt: "hello".to_owned(),
+    }
+}
+
+fn silent() -> Logger {
+    Logger::new(LogFields::new(), Arc::new(|_level, _line| {}))
+}
+
+/// A clock the test advances, so stamping progress needs no waiting.
+fn clock(at: Arc<AtomicI64>) -> Clock {
+    Arc::new(move || at.load(Ordering::SeqCst))
+}
+
+/// A runtime double that records what it was asked and holds events to emit.
+#[derive(Default)]
+struct FakeOps {
+    started: Mutex<Vec<(String, Spec)>>,
+    stopped: Mutex<Vec<String>>,
+    withdrawn: Mutex<Vec<(String, String)>>,
+    pending: Mutex<Vec<SessionEvent>>,
+    refuse: Mutex<Option<RejectReason>>,
+}
+
+impl SessionOps for FakeOps {
+    fn start(&self, thread_id: &str, spec: &Spec) -> Result<Vec<SessionEvent>, RejectReason> {
+        self.started
+            .lock()
+            .expect("the started lock")
+            .push((thread_id.to_owned(), spec.clone()));
+        if let Some(reason) = self.refuse.lock().expect("the refuse lock").take() {
+            return Err(reason);
+        }
+        Ok(vec![SessionEvent::Notice {
+            text: "started".to_owned(),
+            level: NoticeLevel::Started,
+            card: None,
+        }])
+    }
+
+    fn events(&self, _thread_id: &str, _after_seq: u64) -> Vec<SessionEvent> {
+        std::mem::take(&mut *self.pending.lock().expect("the pending lock"))
+    }
+
+    fn withdraw(&self, thread_id: &str, message_id: &str) {
+        self.withdrawn
+            .lock()
+            .expect("the withdrawn lock")
+            .push((thread_id.to_owned(), message_id.to_owned()));
+    }
+
+    fn stop(&self, thread_id: &str) {
+        self.stopped
+            .lock()
+            .expect("the stopped lock")
+            .push(thread_id.to_owned());
+    }
+}
+
+/// The bytes the daemon wrote, shared with the test.
+type Written = Arc<Mutex<Vec<u8>>>;
+
+/// A link made from an in-memory frame stream, like the standard-io bridge.
+fn buffered_link(frames: &[Frame], written: Written) -> Box<dyn Link> {
+    let mut input = Vec::new();
+    for frame in frames {
+        input.extend_from_slice(
+            format!(
+                "{}\n",
+                serde_json::to_string(frame).expect("a frame serializes")
+            )
+            .as_bytes(),
+        );
+    }
+    Box::new(StdioLink::new(
+        BufReader::new(Cursor::new(input)),
+        RecordingWriter(written),
+    ))
+}
+
+/// A writer that keeps the frame bytes in memory instead of a pipe.
+struct RecordingWriter(Written);
+
+impl std::io::Write for RecordingWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("the written lock")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn daemon(ops: Arc<FakeOps>, at: Arc<AtomicI64>) -> (NodeDaemon, Written) {
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let options = NodeDaemonOptions {
+        nonce: "node-1".to_owned(),
+        clock: clock(at),
+        ops,
+        limits: limits(),
+        log: silent(),
+    };
+    (NodeDaemon::new(options), written)
+}
+
+fn frames(written: &Written) -> Vec<Frame> {
+    let bytes = written.lock().expect("the written lock").clone();
+    let text = String::from_utf8(bytes).expect("frames are UTF-8");
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("a written line is a frame"))
+        .collect()
+}
+
+#[test]
+fn attaching_a_link_announces_the_node_and_its_limits() {
+    let (daemon, written) = daemon(Arc::new(FakeOps::default()), Arc::new(AtomicI64::new(1)));
+    let link = buffered_link(&[], Arc::clone(&written));
+    daemon.attach_link(link).expect("the node announces itself");
+
+    assert_eq!(
+        frames(&written),
+        vec![
+            Frame::Hello {
+                version: FRAME_VERSION,
+                nonce: "node-1".to_owned(),
+            },
+            Frame::Heartbeat {
+                version: FRAME_VERSION,
+                sessions: 0,
+                queue: 0,
+                bytes_behind: 0,
+                chat_429: 0,
+                provider_429: 0,
+                identify_count: 0,
+                poll_count: 0,
+                not_modified_count: 0,
+                limits: limits(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_session_survives_the_link_being_dropped() {
+    let ops = Arc::new(FakeOps::default());
+    let now = Arc::new(AtomicI64::new(5));
+    let (daemon, written) = daemon(Arc::clone(&ops), Arc::clone(&now));
+    let link = buffered_link(&[], Arc::clone(&written));
+    daemon.attach_link(link).expect("the first link attaches");
+    let start = Frame::Start {
+        version: FRAME_VERSION,
+        thread_id: "thread-1".to_owned(),
+        spec: spec(),
+    };
+    {
+        let link = buffered_link(&[start], Arc::clone(&written));
+        daemon.attach_link(link).expect("a link takes the start");
+    }
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+    assert_eq!(daemon.sessions().len(), 1);
+    assert_eq!(daemon.sessions()[0].thread_id, "thread-1");
+
+    now.store(5_000, Ordering::SeqCst);
+    daemon.advance();
+    assert_eq!(daemon.sessions()[0].updated_at, 5_000);
+    assert_eq!(daemon.sessions()[0].events, 1);
+    assert_eq!(daemon.drive(), DriveOutcome::Idle);
+    assert_eq!(daemon.sessions().len(), 1);
+    assert_eq!(
+        ops.started.lock().expect("the started lock").len(),
+        1,
+        "the session was not restarted by the link loss"
+    );
+}
+
+#[test]
+fn a_new_link_reports_the_same_session_and_replays_it() {
+    let (daemon, written) = daemon(Arc::new(FakeOps::default()), Arc::new(AtomicI64::new(1)));
+    let start = Frame::Start {
+        version: FRAME_VERSION,
+        thread_id: "thread-1".to_owned(),
+        spec: spec(),
+    };
+    let first = buffered_link(&[start], Arc::clone(&written));
+    daemon.attach_link(first).expect("the first link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+
+    let second = buffered_link(&[], Arc::new(Mutex::new(Vec::new())));
+    daemon.attach_link(second).expect("a new link attaches");
+    assert_eq!(daemon.sessions()[0].thread_id, "thread-1");
+    assert!(
+        frames(&written)
+            .iter()
+            .any(|frame| matches!(frame, Frame::Heartbeat { sessions: 1, .. }))
+    );
+
+    let replay_written = Arc::new(Mutex::new(Vec::new()));
+    let replay_link = buffered_link(
+        &[Frame::Replay {
+            version: FRAME_VERSION,
+            thread_id: "thread-1".to_owned(),
+            from_seq: 1,
+        }],
+        Arc::clone(&replay_written),
+    );
+    daemon
+        .attach_link(replay_link)
+        .expect("the replay link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+    let sent = frames(&replay_written);
+    assert!(
+        sent.iter().any(|frame| matches!(
+            frame,
+            Frame::Event {
+                thread_id,
+                seq: 1,
+                ..
+            } if thread_id == "thread-1"
+        )),
+        "the session's event was not replayed: {sent:?}"
+    );
+}
+
+#[test]
+fn a_session_continues_while_the_link_future_is_gone_and_then_reconnects() {
+    let ops = Arc::new(FakeOps::default());
+    let now = Arc::new(AtomicI64::new(10));
+    let (daemon, written) = daemon(Arc::clone(&ops), Arc::clone(&now));
+    let start = Frame::Start {
+        version: FRAME_VERSION,
+        thread_id: "long-session".to_owned(),
+        spec: spec(),
+    };
+    let first = buffered_link(&[start], Arc::clone(&written));
+    daemon.attach_link(first).expect("the first link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+
+    ops.pending
+        .lock()
+        .expect("the pending lock")
+        .push(SessionEvent::Busy { busy: true });
+    now.store(30_000, Ordering::SeqCst);
+    daemon.advance();
+    assert_eq!(daemon.sessions()[0].updated_at, 30_000);
+    assert_eq!(daemon.sessions()[0].events, 2);
+
+    let second_written = Arc::new(Mutex::new(Vec::new()));
+    let second = buffered_link(
+        &[Frame::Replay {
+            version: FRAME_VERSION,
+            thread_id: "long-session".to_owned(),
+            from_seq: 2,
+        }],
+        Arc::clone(&second_written),
+    );
+    daemon.attach_link(second).expect("the new link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+    assert_eq!(daemon.sessions().len(), 1);
+    assert_eq!(daemon.sessions()[0].thread_id, "long-session");
+    assert!(
+        frames(&second_written).iter().any(|frame| matches!(
+            frame,
+            Frame::Event {
+                seq: 2,
+                event: SessionEvent::Busy { busy: true },
+                ..
+            }
+        )),
+        "the event seen without a link was not replayed on the new link"
+    );
+}
+
+#[test]
+fn a_rejected_start_does_not_leave_a_session() {
+    let ops = Arc::new(FakeOps::default());
+    *ops.refuse.lock().expect("the refuse lock") = Some(RejectReason::AtCapacity);
+    let (daemon, written) = daemon(ops, Arc::new(AtomicI64::new(1)));
+    let start = Frame::Start {
+        version: FRAME_VERSION,
+        thread_id: "full".to_owned(),
+        spec: spec(),
+    };
+    let link = buffered_link(&[start], Arc::clone(&written));
+    daemon.attach_link(link).expect("the link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+    assert!(daemon.sessions().is_empty());
+    assert!(frames(&written).iter().any(|frame| matches!(
+        frame,
+        Frame::Rejected {
+            reason: RejectReason::AtCapacity,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn withdraw_reaches_the_runtime_and_the_recorded_event() {
+    let ops = Arc::new(FakeOps::default());
+    let (daemon, _) = daemon(Arc::clone(&ops), Arc::new(AtomicI64::new(1)));
+    let start = Frame::Start {
+        version: FRAME_VERSION,
+        thread_id: "thread-1".to_owned(),
+        spec: spec(),
+    };
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let link = buffered_link(
+        &[
+            start,
+            Frame::Withdraw {
+                version: FRAME_VERSION,
+                thread_id: "thread-1".to_owned(),
+                message_id: "message-1".to_owned(),
+            },
+        ],
+        written,
+    );
+    daemon.attach_link(link).expect("the link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+    assert_eq!(
+        ops.withdrawn.lock().expect("the withdrawn lock").as_slice(),
+        &[("thread-1".to_owned(), "message-1".to_owned())]
+    );
+}
+
+#[test]
+fn shutdown_ends_every_session_and_stops_the_runtime() {
+    let ops = Arc::new(FakeOps::default());
+    let (daemon, written) = daemon(Arc::clone(&ops), Arc::new(AtomicI64::new(1)));
+    let start = Frame::Start {
+        version: FRAME_VERSION,
+        thread_id: "thread-1".to_owned(),
+        spec: spec(),
+    };
+    let link = buffered_link(
+        &[
+            start,
+            Frame::Shutdown {
+                version: FRAME_VERSION,
+            },
+        ],
+        written,
+    );
+    daemon.attach_link(link).expect("the link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Shutdown);
+    assert_eq!(
+        ops.stopped.lock().expect("the stopped lock").as_slice(),
+        &["thread-1".to_owned()]
+    );
+    assert_eq!(daemon.drive(), DriveOutcome::Idle);
+}
+
+#[test]
+fn a_hello_on_a_new_link_reannounces_the_node_without_losing_sessions() {
+    let (daemon, written) = daemon(Arc::new(FakeOps::default()), Arc::new(AtomicI64::new(1)));
+    let start = Frame::Start {
+        version: FRAME_VERSION,
+        thread_id: "thread-1".to_owned(),
+        spec: spec(),
+    };
+    let first = buffered_link(&[start], Arc::clone(&written));
+    daemon.attach_link(first).expect("the first link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+
+    let second_written = Arc::new(Mutex::new(Vec::new()));
+    let second = buffered_link(
+        &[Frame::Hello {
+            version: FRAME_VERSION,
+            nonce: "node-1".to_owned(),
+        }],
+        Arc::clone(&second_written),
+    );
+    daemon.attach_link(second).expect("the new link attaches");
+    assert_eq!(daemon.drive(), DriveOutcome::Lost);
+    let sent = frames(&second_written);
+    assert!(sent.iter().any(|frame| matches!(
+        frame,
+        Frame::Hello { nonce, .. } if nonce == "node-1"
+    )));
+    assert!(
+        sent.iter()
+            .any(|frame| matches!(frame, Frame::Heartbeat { sessions: 1, .. }))
+    );
+    assert_eq!(daemon.sessions()[0].thread_id, "thread-1");
+}
