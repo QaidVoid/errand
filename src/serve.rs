@@ -38,7 +38,8 @@ use crate::config::load::Environment;
 use crate::config::redact::{contains_secret, redact_text, secret_values};
 use crate::config::route::RoutePolicy;
 use crate::config::schema::{
-    AgentConfig, Config, EgressMode, ForgeConfig, ForgeTrigger, SandboxConfig, TimeoutsConfig,
+    AgentConfig, CREDENTIAL_VAR_PREFIX, Config, EgressMode, ForgeConfig, ForgeTrigger, Role,
+    SandboxConfig, TimeoutsConfig,
 };
 use crate::config::usage::UsageShape;
 use crate::config::watch::{AfterReload, POLL, watch};
@@ -904,6 +905,85 @@ fn check_house_rules(config: &Config, log: &Logger) -> Result<(), Exit> {
     }
 }
 
+/// Whether a variable's name reads as a provider credential.
+///
+/// The variable does not have to belong to a configured provider: a key set
+/// under any provider-shaped name reaches the head all the same. Names errand
+/// picks carry its own prefix, and an operator-named one conventionally ends
+/// in a key or token suffix, so either shape is enough to refuse a head.
+pub(crate) fn looks_like_credential_var(name: &str) -> bool {
+    name.starts_with(CREDENTIAL_VAR_PREFIX)
+        || ["_API_KEY", "_TOKEN", "_KEY"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+/// Checks that a head holds no provider credential at startup.
+///
+/// Validation refuses a head whose configuration file declares a credential.
+/// A key can still reach the process through its environment, under a name
+/// that belongs to a configured provider or one that merely looks like a
+/// provider credential. Both are read here before anything is built, so a
+/// head cannot keep a provider key in its memory or environment. The
+/// environment is injected, as it is in the loader, so a test never touches
+/// the process's own variables. A node runs sessions and needs its
+/// credentials, so no check applies to one.
+pub(crate) fn check_no_provider_credentials(
+    config: &Config,
+    env: &Environment,
+    log: &Logger,
+) -> Result<(), Exit> {
+    if config.role != Role::Head {
+        return Ok(());
+    }
+
+    let in_config: Vec<String> = config
+        .agent
+        .providers
+        .iter()
+        .filter(|(_, definition)| {
+            definition
+                .get("credential")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    let in_env: Vec<String> = env
+        .keys()
+        .filter(|name| looks_like_credential_var(name))
+        .cloned()
+        .collect();
+
+    if in_config.is_empty() && in_env.is_empty() {
+        return Ok(());
+    }
+
+    let mut detail = Vec::new();
+    if !in_config.is_empty() {
+        detail.push(format!(
+            "credentials are set for {}",
+            in_config
+                .iter()
+                .map(|name| format!("agent.providers.{name}.credential"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !in_env.is_empty() {
+        detail.push(format!("the environment sets {}", in_env.join(", ")));
+    }
+    log.error(
+        &format!(
+            "a head must not hold a provider credential: {}; move the provider definition to a \
+             node",
+            detail.join(" and ")
+        ),
+        &fields([]),
+    );
+    Err(Exit::Refused)
+}
+
 /// Keeps the usage window shown under the bot's name up to date.
 ///
 /// A reconnect resets the presence, so the status is put back by the same call
@@ -1099,6 +1179,13 @@ async fn run(
     // connected cannot be rewired underneath a live session.
     let config = live.get();
     let config = &config;
+
+    // A head that holds a provider key would defeat the split even if every
+    // session were placed on a node, so refuse before building the runtime
+    // rather than keep the key in this process's memory and environment.
+    if let Err(code) = check_no_provider_credentials(config, env, log) {
+        return code;
+    }
 
     // Asked before anything starts: without it the daemon runs but cannot
     // read a session's own files, which is a puzzle rather than a failure.

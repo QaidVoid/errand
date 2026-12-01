@@ -490,7 +490,7 @@ impl AgentConfig {
 
 /// Marks a variable errand picked for itself, so it cannot collide with one
 /// the operator named for something else.
-const CREDENTIAL_VAR_PREFIX: &str = "ERRAND_PROVIDER_";
+pub(crate) const CREDENTIAL_VAR_PREFIX: &str = "ERRAND_PROVIDER_";
 
 /// A provider id as the tail of a variable name.
 ///
