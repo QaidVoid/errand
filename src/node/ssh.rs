@@ -581,4 +581,6 @@ impl<P: Process> SshSession<P> {
 }
 
 #[cfg(test)]
+mod live_tests;
+#[cfg(test)]
 mod tests;
