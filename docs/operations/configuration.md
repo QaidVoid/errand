@@ -111,3 +111,31 @@ Some things are never collected automatically:
 `gc` and `remove` refuse while the daemon is running, because the daemon owns
 the thread index and alone knows which sessions are live. Stop it first.
 `gc --dry-run` only reads, so it works either way.
+
+## How the forge poll remembers its place
+
+The daemon keeps a cursor in `poll-cursor.json` beside the thread index. It
+holds the start of the window being read, where reading of each thread last
+stopped, the validators the forge last answered with, and the ids already
+acted on. The file is written under a temporary name and renamed into place,
+restricted to its owner.
+
+On the first run there is no cursor, so the window looks back 24 hours rather
+than starting at the current time. On a restart the saved window is resumed
+instead of being pushed forward, so nothing in it is skipped.
+
+Each poll sends the last validators back as conditional headers. A 304 answer
+means the list has not changed: nothing is read and nothing is handed on, and
+only the validators are kept. The change of state is logged once, not on every
+poll.
+
+A comment written while the daemon was down is fetched at least once and
+acted on at most once. Each poll reads the thread again, but the ids already
+acted on keep an old comment from being handed on twice. That set is bounded
+to the thousand most recent ids.
+
+The wait between polls is a floor of 60 seconds. A forge that asks for more
+time through `X-Poll-Interval` or `Retry-After` is honoured, up to a cap of 300
+seconds so a server cannot stop the poll. The wait is then shifted by up to
+ten percent with a fresh random draw, so daemons started in the same minute
+do not poll in the same second.
