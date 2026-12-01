@@ -346,6 +346,7 @@ fn defaults_table() -> BTreeMap<&'static str, Value> {
         "guestUid": defaults::INCUS_GUEST_UID,
     });
     BTreeMap::from([
+        ("root/role", Value::from("head")),
         (
             "chat/startonmention",
             Value::Bool(defaults::START_ON_MENTION),
@@ -649,6 +650,7 @@ fn json_type(type_: &str, sections: &[Section]) -> Value {
             "type": "object",
             "additionalProperties": { "type": "string" },
         }),
+        "Role" => json!({ "type": "string", "enum": ["head", "node"], "default": "head" }),
         "SandboxBackend" => json!({ "type": "string", "enum": ["podman", "bailey", "incus"] }),
         "NetworkMode" => json!({ "type": "string", "enum": ["restricted", "none"] }),
         "ForgeKind" => json!({ "type": "string", "enum": ["github", "forgejo"] }),

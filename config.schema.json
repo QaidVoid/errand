@@ -3,6 +3,15 @@
   "description": "The fully resolved configuration the daemon runs on.",
   "additionalProperties": false,
   "properties": {
+    "role": {
+      "type": "string",
+      "enum": [
+        "head",
+        "node"
+      ],
+      "default": "head",
+      "description": "Which half of the deployment this daemon serves. Omitted means `head`, the shape existing configurations already have with chat present."
+    },
     "chat": {
       "type": "object",
       "description": "Chat connection and who may drive the bot, or none when this daemon serves no chat channel and starts no gateway.",
