@@ -54,7 +54,7 @@ impl BlockedWriter {
 
 #[tokio::test]
 async fn observe_returns_while_the_writer_is_blocked() {
-    let (view, queue) = LinkView::paired(DEFAULT_QUEUE_LIMIT);
+    let (view, queue) = LinkView::paired(DEFAULT_QUEUE_LIMIT, usize::MAX);
     let fan = Arc::new(ViewFanOut::new(silent()));
     let attached = fan.clone().attach(Arc::new(view)).await;
 
@@ -98,7 +98,7 @@ async fn observe_returns_while_the_writer_is_blocked() {
 
 #[tokio::test]
 async fn observe_clones_the_event_into_the_queue() {
-    let (view, queue) = LinkView::paired(4);
+    let (view, queue) = LinkView::paired(4, usize::MAX);
     view.observe(&post("held")).await.unwrap();
     assert_eq!(queue.len(), 1);
     assert_eq!(queue.drain(), vec![post("held")]);
@@ -107,21 +107,22 @@ async fn observe_clones_the_event_into_the_queue() {
 
 #[tokio::test]
 async fn a_full_queue_is_reported_without_blocking() {
-    let (view, queue) = LinkView::paired(1);
+    let (view, queue) = LinkView::paired(1, usize::MAX);
     view.observe(&post("first")).await.unwrap();
     let second = view.observe(&post("second")).await;
     assert!(second.is_err());
     assert_eq!(queue.len(), 1);
     assert_eq!(queue.overflow_count(), 1);
+    assert!(queue.closed());
 
     assert_eq!(queue.drain(), vec![post("first")]);
-    view.observe(&post("third")).await.unwrap();
-    assert_eq!(queue.drain(), vec![post("third")]);
+    assert!(view.observe(&post("third")).await.is_err());
+    assert_eq!(queue.overflow_count(), 2);
 }
 
 #[tokio::test]
 async fn a_full_queue_does_not_delay_the_fan_out() {
-    let (view, queue) = LinkView::paired(1);
+    let (view, queue) = LinkView::paired(1, usize::MAX);
     let fan = Arc::new(ViewFanOut::new(silent()));
     let attached = fan.clone().attach(Arc::new(view)).await;
 
@@ -140,7 +141,7 @@ async fn a_full_queue_does_not_delay_the_fan_out() {
 
 #[tokio::test]
 async fn recv_waits_for_an_event_and_wakes_on_arrival() {
-    let (view, mut queue) = LinkView::paired(2);
+    let (view, mut queue) = LinkView::paired(2, usize::MAX);
     let sending = tokio::spawn(async move {
         tokio::task::yield_now().await;
         view.observe(&post("woken")).await.unwrap();
@@ -155,7 +156,7 @@ async fn recv_waits_for_an_event_and_wakes_on_arrival() {
 
 #[tokio::test]
 async fn closing_the_queue_ends_recv() {
-    let (_view, mut queue) = LinkView::paired(2);
+    let (_view, mut queue) = LinkView::paired(2, usize::MAX);
     let go_ahead = Arc::new(Notify::new());
     let closer_task = {
         let queue = queue.sender();
@@ -363,23 +364,71 @@ fn every_event_variant_has_its_protocol_class() {
 }
 
 #[tokio::test]
-async fn an_overflowing_live_event_is_dropped_without_a_view_error() {
-    let (view, queue) = LinkView::paired(1);
+async fn an_overflowing_live_event_is_dropped_and_counted() {
+    let (view, queue) = LinkView::paired(1, usize::MAX);
     view.observe(&post("first")).await.unwrap();
     let live = SessionEvent::Busy { busy: true };
     assert_eq!(class_of(&live), SessionViewClass::Live);
     view.observe(&live).await.unwrap();
     assert_eq!(queue.len(), 1);
     assert_eq!(queue.overflow_count(), 1);
+    assert!(!queue.closed());
 }
 
 #[tokio::test]
-async fn an_overflowing_durable_event_is_reported_for_replay() {
-    let (view, queue) = LinkView::paired(1);
+async fn an_overflowing_durable_event_closes_the_queue_for_replay() {
+    let (view, queue) = LinkView::paired(1, usize::MAX);
     view.observe(&post("first")).await.unwrap();
     let second = post("second");
     assert_eq!(class_of(&second), SessionViewClass::Durable);
-    assert!(view.observe(&second).await.is_err());
+    let error = view
+        .observe(&second)
+        .await
+        .expect_err("durable overflow is reported");
+    assert!(error.to_string().contains("replayed"));
     assert_eq!(queue.len(), 1);
     assert_eq!(queue.overflow_count(), 1);
+    assert!(queue.closed());
+}
+
+#[tokio::test]
+async fn a_byte_bound_is_enforced_independently_of_the_event_count() {
+    let (view, queue) = LinkView::paired(usize::MAX, 200);
+    let big = post(&"x".repeat(500));
+    assert!(view.observe(&big).await.is_err());
+    assert!(queue.closed());
+    assert_eq!(queue.len(), 0);
+    assert_eq!(queue.overflow_count(), 1);
+}
+
+#[tokio::test]
+async fn a_byte_bound_admits_small_events_until_full() {
+    let (view, queue) = LinkView::paired(usize::MAX, 200);
+    let small = post("small");
+    assert!(view.observe(&small).await.is_ok());
+    assert_eq!(queue.len(), 1);
+    assert!(!queue.closed());
+    assert!(view.observe(&small).await.is_ok());
+    assert_eq!(queue.len(), 2);
+    assert!(!queue.closed());
+    assert_eq!(queue.drain(), vec![small.clone(), small]);
+}
+
+#[tokio::test]
+async fn a_full_queue_does_not_stall_session_fan_out() {
+    let (view, queue) = LinkView::paired(1, usize::MAX);
+    let fan = Arc::new(ViewFanOut::new(silent()));
+    let attached = fan.clone().attach(Arc::new(view)).await;
+    let sends = async {
+        for text in ["one", "two", "three"] {
+            fan.send(post(text)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_millis(200), sends)
+        .await
+        .expect("a full queue must never stall the session");
+    assert_eq!(queue.drain(), vec![post("one")]);
+    assert_eq!(queue.overflow_count(), 2);
+    assert!(queue.closed());
+    attached.detach();
 }
