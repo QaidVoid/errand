@@ -5,24 +5,40 @@ use std::sync::{Arc, Mutex};
 use super::{ConfiguredNode, Dial, PlacementFailure, Placer, SessionLink};
 use crate::config::schema::{FleetConfig, LimitsConfig, NodeConfig};
 use crate::log::{LogFields, Logger};
-use crate::node::protocol::{FRAME_VERSION, Frame, RejectReason, Spec};
+use crate::node::protocol::{FRAME_VERSION, Frame, Limits, RejectReason, Spec};
 
 fn limits() -> LimitsConfig {
+    limits_with(1, 1, 1)
+}
+
+fn limits_with(turns: u32, sessions: u32, queue: u32) -> LimitsConfig {
     LimitsConfig {
-        max_concurrent_turns: 1,
-        max_live_sessions: 1,
-        max_queue_length: 1,
+        max_concurrent_turns: turns,
+        max_live_sessions: sessions,
+        max_queue_length: queue,
         max_queue_wait_ms: 1_000,
         allowed_attachment_hosts: Vec::new(),
     }
 }
 
+fn advertised(turns: u32, sessions: u32, queue: u32) -> Limits {
+    Limits {
+        max_concurrent_turns: turns,
+        max_live_sessions: sessions,
+        max_queue_length: queue,
+    }
+}
+
 fn node(name: &str) -> NodeConfig {
+    node_with(name, limits())
+}
+
+fn node_with(name: &str, limits: LimitsConfig) -> NodeConfig {
     NodeConfig {
         name: name.to_owned(),
         address: format!("ssh://{name}.example"),
         key: format!("/state/head/{name}"),
-        limits: limits(),
+        limits,
     }
 }
 
@@ -30,10 +46,11 @@ fn fleet(names: &[&str]) -> Option<FleetConfig> {
     if names.is_empty() {
         return None;
     }
-    Some(FleetConfig {
-        nodes: names.iter().map(|name| node(name)).collect(),
-        epoch: 0,
-    })
+    Some(fleet_with(names.iter().map(|name| node(name)).collect()))
+}
+
+fn fleet_with(nodes: Vec<NodeConfig>) -> FleetConfig {
+    FleetConfig { nodes, epoch: 0 }
 }
 
 fn silent() -> Logger {
@@ -306,5 +323,170 @@ fn only_configured_nodes_are_tried_in_configured_order() {
             node: "build-1".to_owned(),
             reason: RejectReason::AtCapacity,
         }
+    );
+}
+
+#[test]
+fn a_node_at_its_own_session_cap_is_skipped_without_a_dial() {
+    let dial = FakeDial::default();
+    let placer = Placer::new(
+        Some(fleet_with(vec![
+            node_with("build-1", limits_with(2, 1, 2)),
+            node_with("build-2", limits_with(2, 2, 2)),
+        ]))
+        .as_ref(),
+        &dial,
+        silent(),
+    );
+
+    let first = placer
+        .place(&spec(), "first")
+        .expect("the first node admits");
+    assert_eq!(first.node, "build-1");
+    let second = placer
+        .place(&spec(), "second")
+        .expect("the second node admits");
+    assert_eq!(second.node, "build-2");
+
+    assert_eq!(
+        *dial.dialed.lock().expect("the dialed lock"),
+        vec!["build-1".to_owned(), "build-2".to_owned()],
+        "the full node was not dialled for the second start"
+    );
+}
+
+#[test]
+fn a_full_node_reports_at_capacity_when_no_other_node_has_room() {
+    let dial = FakeDial::default();
+    let placer = Placer::new(fleet(&["build-1"]).as_ref(), &dial, silent());
+
+    let first = placer
+        .place(&spec(), "first")
+        .expect("the node admits once");
+    assert_eq!(first.reservation.node(), "build-1");
+    assert_eq!(first.reservation.thread(), "first");
+
+    let Err(failure) = placer.place(&spec(), "second") else {
+        panic!("the node has no room for a second session");
+    };
+    assert_eq!(
+        failure,
+        PlacementFailure::AllRejected {
+            node: "build-1".to_owned(),
+            reason: RejectReason::AtCapacity,
+        }
+    );
+    assert_eq!(
+        *dial.dialed.lock().expect("the dialed lock"),
+        vec!["build-1".to_owned()],
+        "the full node was not dialled again"
+    );
+}
+
+#[test]
+fn the_fleet_sum_cap_refuses_when_nodes_together_are_exhausted() {
+    let dial = FakeDial::default();
+    let placer = Placer::new(fleet(&["build-1", "build-2"]).as_ref(), &dial, silent());
+
+    let first = placer.place(&spec(), "first").expect("the first admits");
+    let second = placer.place(&spec(), "second").expect("the second admits");
+    assert_eq!(first.node, "build-1");
+    assert_eq!(second.node, "build-2");
+
+    let Err(failure) = placer.place(&spec(), "third") else {
+        panic!("the fleet sum is exhausted even though each node has room");
+    };
+    assert_eq!(
+        failure,
+        PlacementFailure::AllRejected {
+            node: "build-2".to_owned(),
+            reason: RejectReason::AtCapacity,
+        }
+    );
+    assert_eq!(
+        *dial.dialed.lock().expect("the dialed lock"),
+        vec!["build-1".to_owned(), "build-2".to_owned()],
+        "no node was dialled for the third start"
+    );
+}
+
+#[test]
+fn the_fleet_sum_is_enforced_even_when_each_node_still_has_room() {
+    let dial = FakeDial::default();
+    let mut placer = Placer::new(fleet(&["build-1", "build-2"]).as_ref(), &dial, silent());
+    assert!(placer.advertise("build-1", advertised(4, 4, 4)));
+    assert!(placer.advertise("build-2", advertised(4, 4, 4)));
+
+    let first = placer.place(&spec(), "first").expect("the first admits");
+    let second = placer.place(&spec(), "second").expect("the second admits");
+    assert_eq!(first.node, "build-1");
+    assert_eq!(second.node, "build-1");
+
+    let Err(failure) = placer.place(&spec(), "third") else {
+        panic!("the fleet sum is two even though both nodes advertise four");
+    };
+    assert_eq!(
+        failure,
+        PlacementFailure::AllRejected {
+            node: "build-2".to_owned(),
+            reason: RejectReason::AtCapacity,
+        }
+    );
+    assert_eq!(
+        *dial.dialed.lock().expect("the dialed lock"),
+        vec!["build-1".to_owned(), "build-1".to_owned()],
+        "no node was dialled after the fleet filled"
+    );
+}
+
+#[test]
+fn changing_advertised_limits_is_seen_on_the_next_start() {
+    let dial = FakeDial::default();
+    let mut placer = Placer::new(fleet(&["build-1", "build-2"]).as_ref(), &dial, silent());
+
+    let first = placer.place(&spec(), "first").expect("the node admits");
+    assert_eq!(first.node, "build-1");
+    assert!(!placer.advertise("build-3", advertised(2, 2, 2)));
+    assert!(placer.advertise("build-2", advertised(0, 0, 0)));
+
+    let Err(failure) = placer.place(&spec(), "second") else {
+        panic!("the lowered cap refuses a further start");
+    };
+    assert_eq!(
+        failure,
+        PlacementFailure::AllRejected {
+            node: "build-2".to_owned(),
+            reason: RejectReason::AtCapacity,
+        }
+    );
+
+    assert!(placer.advertise("build-2", advertised(2, 2, 2)));
+    let second = placer
+        .place(&spec(), "third")
+        .expect("the raised cap admits another");
+    assert_eq!(second.node, "build-2");
+    assert_eq!(
+        *dial.dialed.lock().expect("the dialed lock"),
+        vec!["build-1".to_owned(), "build-2".to_owned()],
+        "only admitted starts opened a link"
+    );
+}
+
+#[test]
+fn releasing_a_reservation_frees_capacity_for_the_next_start() {
+    let dial = FakeDial::default();
+    let placer = Placer::new(fleet(&["build-1"]).as_ref(), &dial, silent());
+
+    let first = placer.place(&spec(), "first").expect("the node admits");
+    assert!(placer.place(&spec(), "second").is_err(), "the node is full");
+    placer.release(&first.reservation);
+    let third = placer
+        .place(&spec(), "third")
+        .expect("the freed slot admits another");
+    assert_eq!(third.node, "build-1");
+    assert_eq!(
+        *dial.dialed.lock().expect("the dialed lock"),
+        vec!["build-1".to_owned(), "build-1".to_owned()],
+        "the full node was not dialled while exhausted"
     );
 }
