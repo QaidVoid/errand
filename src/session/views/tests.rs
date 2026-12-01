@@ -1,6 +1,10 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::Notify;
 
 use super::{
     DEFAULT_TRANSCRIPT_LIMIT, Held, Recorder, SessionView, ViewError, ViewFanOut, WITHDRAWN_NOTE,
@@ -587,6 +591,86 @@ impl Recorder for Keeping {
     }
 }
 
+/// A recorder that holds a keep until the test releases it, and reports when
+/// it is inside the write. `enable` registers the signal before `keep` can
+/// send it, so a notification cannot be lost to a waiter that has not polled.
+struct BlockedKeeping {
+    bytes_seen: Mutex<usize>,
+    entered: Arc<Notify>,
+    release: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl Recorder for BlockedKeeping {
+    fn append(&self, _entry: &SessionEvent, _turn: u32) {}
+
+    fn keep(&self, name: &str, bytes: &[u8]) -> Option<String> {
+        *self.bytes_seen.lock().unwrap() += bytes.len();
+        let signal = self.entered.notified();
+        tokio::pin!(signal);
+        signal.as_mut().enable();
+        self.entered.notify_one();
+        self.release
+            .lock()
+            .expect("the release lock")
+            .recv()
+            .expect("the test releases the keep");
+        Some(format!("kept-{name}"))
+    }
+}
+
+/// Keeping a large upload is a synchronous write on the session path: the
+/// whole upload reaches the recorder before `send` returns. It happens before
+/// the fan-out lock, so a concurrent `attach`, which needs that lock, is not
+/// held up while the keep is blocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_upload_keeps_on_the_session_path_but_outside_the_fan_out_lock() {
+    let amount = 20 * 1024 * 1024;
+    let entered = Arc::new(Notify::new());
+    let (release_tx, release_rx) = mpsc::channel();
+    let sink = Arc::new(BlockedKeeping {
+        bytes_seen: Mutex::new(0),
+        entered: Arc::clone(&entered),
+        release: Arc::new(Mutex::new(release_rx)),
+    });
+    let recorded: Arc<dyn Recorder> = sink.clone();
+    let fan = Arc::new(ViewFanOut::with_recorder(
+        silent(),
+        DEFAULT_TRANSCRIPT_LIMIT,
+        Some(recorded),
+    ));
+
+    let send_fan = fan.clone();
+    let sending = tokio::spawn(async move {
+        send_fan
+            .send(SessionEvent::Upload {
+                name: "big.png".to_owned(),
+                bytes: vec![7; amount],
+                caption: String::new(),
+            })
+            .await;
+    });
+
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    entered_wait.as_mut().enable();
+    tokio::time::timeout(Duration::from_secs(2), entered_wait)
+        .await
+        .expect("the recorder must enter keep");
+    assert_eq!(*sink.bytes_seen.lock().unwrap(), amount);
+    let attach_fan = fan.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let joiner = tokio::spawn(async move {
+        let attached = attach_fan.attach(FakeView::new()).await;
+        let _ = done_tx.send(attached);
+    });
+    let attached = mpsc::Receiver::recv_timeout(&done_rx, Duration::from_secs(2))
+        .expect("attach must not wait on the keep");
+    let _ = release_tx.send(());
+    sending.await.unwrap();
+    joiner.await.unwrap();
+    attached.detach();
+}
+
 /// An upload is recorded as where it was kept, never with its bytes, and a
 /// view is shown the upload and then that, so a thread can post the file and
 /// an interface can fetch it.
@@ -626,4 +710,65 @@ async fn an_upload_is_recorded_as_where_it_was_kept() {
         .position(|line| line.starts_with("attachment"))
         .expect("what it was kept as");
     assert!(upload < attachment, "{seen:?}");
+}
+
+/// Captures the exact bytes a recorder writes, with a fixed clock.
+struct Bytes(Mutex<Vec<String>>);
+
+impl Recorder for Bytes {
+    fn append(&self, entry: &SessionEvent, turn: u32) {
+        self.0.lock().unwrap().push(
+            serde_json::to_string(&serde_json::json!({
+                "at": 0,
+                "turn": turn,
+                "entry": entry,
+            }))
+            .unwrap(),
+        );
+    }
+
+    fn keep(&self, name: &str, _bytes: &[u8]) -> Option<String> {
+        Some(format!("kept-{name}"))
+    }
+}
+
+/// Runs a short exchange once and returns the transcript bytes it produced.
+async fn transcript_with(link_view: Option<Arc<dyn SessionView>>) -> Vec<String> {
+    let sink = Arc::new(Bytes(Mutex::new(Vec::new())));
+    let recorded: Arc<dyn Recorder> = sink.clone();
+    let fan = Arc::new(
+        ViewFanOut::with_recorder(silent(), DEFAULT_TRANSCRIPT_LIMIT, Some(recorded))
+            .with_clock(|| 0),
+    );
+    if let Some(view) = link_view {
+        fan.clone().attach(view).await;
+    }
+
+    fan.send(SessionEvent::BeginTurn { turn: 1 }).await;
+    fan.send(SessionEvent::Upload {
+        name: "pic.png".to_owned(),
+        bytes: vec![1, 2, 3, 4],
+        caption: "> a caption".to_owned(),
+    })
+    .await;
+    fan.send(SessionEvent::Post {
+        text: "after the upload".to_owned(),
+        card: None,
+    })
+    .await;
+
+    sink.0.lock().unwrap().clone()
+}
+
+/// Attaching an enqueuing view must not change one byte of the transcript.
+#[tokio::test]
+async fn transcript_bytes_are_identical_with_and_without_an_enqueuing_view() {
+    use crate::session::link_view::{LinkQueue, LinkView};
+
+    let without = transcript_with(None).await;
+    let queue = LinkQueue::new(64);
+    let with_view: Arc<dyn SessionView> = Arc::new(LinkView::new(&queue));
+    let with = transcript_with(Some(with_view)).await;
+
+    assert_eq!(with, without);
 }
