@@ -65,6 +65,7 @@ fn usage(env: &Vars) -> String {
         "  fleet status         report the fleet from the local registry".to_owned(),
         "  threads [command]    manage remembered threads and their data".to_owned(),
         "  node stdio           serve framed node messages over stdio".to_owned(),
+        "  node retire <name>   remove one sandbox this deployment owns".to_owned(),
         "  version              the version and the commit it was built from".to_owned(),
         "  help                 this".to_owned(),
         String::new(),
@@ -376,6 +377,128 @@ fn is_node_stdio(args: &[String]) -> bool {
         && args.get(1).is_some_and(|subcommand| subcommand == "stdio")
 }
 
+/// Whether the arguments ask to retire one named sandbox.
+fn is_node_retire(args: &[String]) -> bool {
+    args.first().is_some_and(|command| command == "node")
+        && args.get(1).is_some_and(|subcommand| subcommand == "retire")
+}
+
+/// Reads one line of an answer to a confirmation.
+type ReadLine = Arc<dyn Fn(&mut String) -> std::io::Result<usize> + Send + Sync>;
+
+/// Asks for a yes on standard output and reads the answer through `read_line`.
+///
+/// Only an explicit yes counts, so an empty line, a closed stream, or a read
+/// error all leave the sandbox alone.
+fn confirm_yes(prompt: &str, read_line: &ReadLine) -> bool {
+    println!("{prompt}");
+    let mut answer = String::new();
+    match read_line(&mut answer) {
+        Ok(_) => matches!(answer.trim(), "yes" | "y"),
+        Err(_) => false,
+    }
+}
+
+/// Names the live session recorded in the index for `sandbox`, if any.
+///
+/// A separate command cannot see the daemon's memory, so liveness is read
+/// from the durable index: a record not marked stopped still owns its
+/// sandbox, and retiring it would cut a session the operator did not stop.
+fn recorded_live_session(state_dir: &str, sandbox: &str, log: &Logger) -> Option<String> {
+    let path = ThreadRegistry::path_for(state_dir);
+    let mut registry = ThreadRegistry::new(path, log.clone());
+    registry.load();
+    registry.all().into_iter().find_map(|record| {
+        if record.stopped {
+            return None;
+        }
+        let podman = crate::sandbox::backend::sandbox_name(&record.session_id);
+        let incus = crate::sandbox::incus::instance_name(&record.session_id);
+        (podman == sandbox || incus == sandbox).then_some(record.session_id)
+    })
+}
+
+/// Removes one sandbox this deployment owns, after confirmation.
+///
+/// The backend is built from the same configuration the daemon uses, so the
+/// label query names the sandboxes this deployment would recognise. Nothing
+/// is removed until the operator answers yes and no live session claims the
+/// sandbox.
+async fn node_retire(args: &[String], env: &Vars, level: LogLevel) -> Result<i32, ConfigError> {
+    let log = logger(level);
+    let (_path, config, warnings) = load(env)?;
+    say_warnings(&warnings, &log);
+    let Some(name) = args.get(2) else {
+        eprintln!("say which sandbox, as `errand node retire <name>`");
+        return Ok(Exit::Refused.code());
+    };
+    let deployment =
+        crate::fleet::registry::NodeRegistry::deployment_id_for(&config.state_dir, &log);
+    let storage = Arc::new(Plan::for_host(&config));
+    let backend = Arc::new(crate::daemon::create_sandbox(
+        &config,
+        log.clone(),
+        None,
+        BTreeMap::new(),
+        storage,
+    ));
+
+    let listing = Arc::clone(&backend);
+    let list: crate::cli::node::ListOrphans = Arc::new(move || {
+        let backend = Arc::clone(&listing);
+        Box::pin(async move { backend.list_orphans().await })
+    });
+    let removal = Arc::clone(&backend);
+    let remove: crate::cli::node::RemoveOrphans = Arc::new(move |names| {
+        let backend = Arc::clone(&removal);
+        Box::pin(async move { backend.remove_orphans(&names).await })
+    });
+    let read_line: ReadLine = Arc::new(|answer| std::io::stdin().read_line(answer));
+    let confirm: crate::cli::node::Confirm =
+        Arc::new(move |prompt| confirm_yes(prompt, &read_line));
+    let state_dir = config.state_dir.clone();
+    let live_log = log.clone();
+    let live_session: crate::cli::node::LiveSessionOf =
+        Arc::new(move |sandbox| recorded_live_session(&state_dir, sandbox, &live_log));
+
+    let outcome = crate::cli::node::retire(&crate::cli::node::Retire {
+        name: name.clone(),
+        deployment,
+        list,
+        remove,
+        confirm,
+        live_session,
+    })
+    .await;
+    let code = match outcome {
+        crate::cli::node::Outcome::Removed => {
+            println!("retired sandbox {name}");
+            Exit::Served.code()
+        }
+        crate::cli::node::Outcome::NotFound => {
+            eprintln!("no sandbox named {name} belongs to this deployment");
+            Exit::Refused.code()
+        }
+        crate::cli::node::Outcome::Foreign => {
+            eprintln!("sandbox {name} belongs to another deployment and was left alone");
+            Exit::Refused.code()
+        }
+        crate::cli::node::Outcome::Live { session } => {
+            eprintln!("sandbox {name} still has a live session {session}; stop it first");
+            Exit::Refused.code()
+        }
+        crate::cli::node::Outcome::Declined => {
+            eprintln!("nothing was removed");
+            Exit::Refused.code()
+        }
+        crate::cli::node::Outcome::ListFailed { reason } => {
+            eprintln!("could not list sandboxes: {reason}");
+            Exit::Failed.code()
+        }
+    };
+    Ok(code)
+}
+
 /// Runs the node's framed standard-input and output bridge.
 ///
 /// The logger is bound to stderr before the link starts, so every line a node
@@ -441,6 +564,7 @@ async fn dispatch(mut args: Vec<String>, env: Vars) -> Result<i32, ConfigError> 
         "fleet" if is_fleet_status(&args) => fleet_status(&env, level),
         "threads" => threads(&args[1..], &env, level).await,
         "node" if is_node_stdio(&args) => node_stdio(level),
+        "node" if is_node_retire(&args) => node_retire(&args, &env, level).await,
         "help" | "--help" => {
             println!("{}", usage(&env));
             Ok(0)
