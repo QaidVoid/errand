@@ -114,6 +114,26 @@ Some things are never collected automatically:
 the thread index and alone knows which sessions are live. Stop it first.
 `gc --dry-run` only reads, so it works either way.
 
+## Session link queue bounds
+
+The node's writer drains one queue per session, and each queue holds at most
+256 events and 4 MiB. The bounds keep a busy turn or a large upload from
+pinning unbounded memory while the writer is behind. A session never waits
+for the link.
+
+The link protocol defines two event classes: durable and live display. A
+durable event changes the conversation or its recorded state, so the link
+must carry it. A live display event presents current state, such as progress
+lines, turn markers and the current busy, waiting and agent counts.
+
+When either bound is reached, the queue reports an overflow and counts it
+once. A live display event is dropped on overflow and counted, and replay
+brings it back later from the sequenced log. A durable event that cannot be
+queued closes the link to that session, and the head relies on replay from
+the sequenced log to recover it. The sequenced log keeps every event whatever
+its class, so dropping a live display event from the link loses nothing from
+the record.
+
 ## How the forge poll remembers its place
 
 The daemon keeps a cursor in `poll-cursor.json` beside the thread index. It
