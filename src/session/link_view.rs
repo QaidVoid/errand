@@ -32,10 +32,11 @@ pub const DEFAULT_QUEUE_LIMIT: usize = 256;
 /// per link. The receiving half is handed to the writer, where `recv` waits
 /// without holding up a session. Both halves are `Send`, so a view can be
 /// attached to a fan-out driven from any task.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LinkQueue {
     state: Arc<Mutex<QueueState>>,
     arriving: Arc<Notify>,
+    wake: Arc<Notify>,
 }
 
 /// What the two halves of a queue share.
@@ -62,6 +63,7 @@ impl LinkQueue {
                 closed: false,
             })),
             arriving: Arc::new(Notify::new()),
+            wake: Arc::new(Notify::new()),
         }
     }
 
@@ -77,6 +79,7 @@ impl LinkQueue {
         LinkSender {
             state: Arc::clone(&self.state),
             arriving: Arc::clone(&self.arriving),
+            wake: Arc::clone(&self.wake),
         }
     }
 
@@ -111,6 +114,17 @@ impl LinkQueue {
         std::mem::take(&mut self.state.lock().expect("the link queue lock").pending).into()
     }
 
+    /// Takes at most `limit` events waiting now, leaving the rest queued.
+    ///
+    /// A writer that serves several sessions uses a bounded batch so one
+    /// session with a full queue cannot hold the others behind its backlog.
+    #[must_use]
+    pub fn drain_up_to(&self, limit: usize) -> Vec<SessionEvent> {
+        let mut state = self.state.lock().expect("the link queue lock");
+        let count = limit.min(state.pending.len());
+        state.pending.drain(..count).collect()
+    }
+
     /// How many events are waiting.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -132,6 +146,48 @@ impl LinkQueue {
     pub fn overflow_count(&self) -> usize {
         self.state.lock().expect("the link queue lock").overflow
     }
+
+    /// Whether the next event waiting is an attachment.
+    ///
+    /// The writer uses this to keep an upload and the attachment kept from it
+    /// adjacent on the link, without sending anything else in between.
+    #[must_use]
+    pub fn front_is_attachment(&self) -> bool {
+        matches!(
+            self.state
+                .lock()
+                .expect("the link queue lock")
+                .pending
+                .front(),
+            Some(SessionEvent::Attachment { .. })
+        )
+    }
+
+    /// Whether `close` has been called on the shared queue.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().expect("the link queue lock").closed
+    }
+
+    /// Waits until an event is queued or the queue is closed.
+    ///
+    /// The writer waits on several of these at once. The two-step wait and
+    /// recheck closes the window between looking at the queue and registering
+    /// as a waiter, so an event arriving in that window is never missed.
+    pub async fn ready(&self) {
+        loop {
+            let notified = self.wake.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.state.lock().expect("the link queue lock");
+                if !state.pending.is_empty() || state.closed {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
 }
 
 /// The sending half of a [`LinkQueue`], held by a [`LinkView`].
@@ -139,6 +195,7 @@ impl LinkQueue {
 pub struct LinkSender {
     state: Arc<Mutex<QueueState>>,
     arriving: Arc<Notify>,
+    wake: Arc<Notify>,
 }
 
 impl LinkSender {
@@ -158,15 +215,17 @@ impl LinkSender {
         state.pending.push_back(event);
         drop(state);
         self.arriving.notify_one();
+        self.wake.notify_waiters();
         true
     }
 
-    /// Stops the queue shared with a writer, waking a waiting `recv`.
+    /// Stops the queue shared with a writer, waking a waiting `recv` or `ready`.
     pub fn close(&self) {
         let mut state = self.state.lock().expect("the link queue lock");
         state.closed = true;
         drop(state);
         self.arriving.notify_waiters();
+        self.wake.notify_waiters();
     }
 }
 
