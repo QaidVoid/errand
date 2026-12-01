@@ -11,3 +11,6 @@
     reason = "the transport that sends and receives frames arrives in later work"
 )]
 pub mod protocol;
+
+/// The framed line stream a node speaks over standard input and output.
+pub mod stdio;

@@ -62,6 +62,7 @@ fn usage(env: &Vars) -> String {
         String::new(),
         "  run                  run the daemon until it is told to stop".to_owned(),
         "  threads [command]    manage remembered threads and their data".to_owned(),
+        "  node stdio           serve framed node messages over stdio".to_owned(),
         "  version              the version and the commit it was built from".to_owned(),
         "  help                 this".to_owned(),
         String::new(),
@@ -339,6 +340,65 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// Whether the arguments ask for the node's framed standard-io bridge.
+fn is_node_stdio(args: &[String]) -> bool {
+    args.first().is_some_and(|command| command == "node")
+        && args.get(1).is_some_and(|subcommand| subcommand == "stdio")
+}
+
+/// Runs the node's framed standard-input and output bridge.
+///
+/// The logger is bound to stderr before the link starts, so every line a node
+/// writes stays off the frame stream. The startup check refuses to run if a
+/// log line could land on stdout.
+fn node_stdio(level: LogLevel) -> Result<i32, ConfigError> {
+    use crate::log::stderr_sink;
+    use crate::node::protocol::{FRAME_VERSION, Frame};
+    use crate::node::stdio::{StdioLink, check_frame_stream, frame_logger};
+
+    let log = frame_logger(level, stderr_sink());
+    if let Err(error) = check_frame_stream(level, &log) {
+        eprintln!("cannot start the node frame stream: {error}");
+        return Ok(Exit::Refused.code());
+    }
+    let stdin = std::io::stdin().lock();
+    let stdout = std::io::stdout().lock();
+    let mut link = StdioLink::new(stdin, stdout);
+    let nonce = format!("node-{}", std::process::id());
+    if let Err(error) = link.write_frame(&Frame::Hello {
+        version: FRAME_VERSION,
+        nonce,
+    }) {
+        log.error(
+            "the node could not announce itself",
+            &fields([("detail", LogValue::from(error))]),
+        );
+        return Ok(Exit::Failed.code());
+    }
+    loop {
+        match link.read_frame() {
+            Ok(Frame::Shutdown { .. }) => return Ok(Exit::Served.code()),
+            Ok(frame) => {
+                let tag = serde_json::to_value(&frame)
+                    .ok()
+                    .and_then(|value| value["type"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                log.info(
+                    "the node ignored a frame it cannot act on yet",
+                    &fields([("type", LogValue::from(tag))]),
+                );
+            }
+            Err(error) => {
+                log.error(
+                    "the node frame stream ended",
+                    &fields([("detail", LogValue::from(error))]),
+                );
+                return Ok(Exit::Failed.code());
+            }
+        }
+    }
+}
+
 async fn dispatch(mut args: Vec<String>, env: Vars) -> Result<i32, ConfigError> {
     let level = take_verbosity(&mut args);
     let Some(command) = args.first().cloned() else {
@@ -348,6 +408,7 @@ async fn dispatch(mut args: Vec<String>, env: Vars) -> Result<i32, ConfigError> 
     match command.as_str() {
         "run" => Ok(run(&env, level).await),
         "threads" => threads(&args[1..], &env, level).await,
+        "node" if is_node_stdio(&args) => node_stdio(level),
         "help" | "--help" => {
             println!("{}", usage(&env));
             Ok(0)
@@ -372,9 +433,11 @@ mod tests {
     use std::sync::Mutex;
 
     use super::grant_pair;
+    use super::is_node_stdio;
     use super::project_of;
     use super::project_reader;
     use super::remove_thread_data;
+    use super::usage;
     use super::workspace_grant;
     use crate::config::schema::NetworkMode;
     use crate::config::schema::defaults;
@@ -385,6 +448,17 @@ mod tests {
     use crate::serve::Exit;
     use crate::storage::Plan;
     use crate::storage::testing::FakeProbe;
+
+    /// The node's framed bridge is a real command, named in the usage text
+    /// and matched by dispatch, not an unknown command.
+    #[test]
+    fn dispatch_knows_node_stdio() {
+        let args = vec!["node".to_owned(), "stdio".to_owned()];
+        assert!(is_node_stdio(&args));
+        assert!(!is_node_stdio(&["node".to_owned()]));
+        assert!(!is_node_stdio(&["threads".to_owned(), "stdio".to_owned()]));
+        assert!(usage(&BTreeMap::new()).contains("node stdio"));
+    }
 
     /// A temporary primary project root and state root, both created.
     fn primary_roots() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
