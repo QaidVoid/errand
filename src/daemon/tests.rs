@@ -19,6 +19,7 @@ use crate::chat::threads::ChatBudget;
 use crate::config::live::LiveConfig;
 use crate::config::schema::Config;
 use crate::config::schema::RequestBudgetConfig;
+use crate::config::schema::Role;
 use crate::config::schema::SandboxBackend;
 use crate::config::validate::validate_config;
 use crate::log::{LogFields, LogLevel, Logger};
@@ -52,6 +53,49 @@ const OWNER: &str = "100000000000000001";
 
 fn silent() -> Logger {
     Logger::new(LogFields::new(), Arc::new(|_level, _line| {}))
+}
+
+/// A head that carries a provider credential is refused before the daemon
+/// builds any runtime. This covers both a credential in the file and one in
+/// the environment under a name no configured provider declares: a head must
+/// hold neither, whatever a configuration happens to name.
+#[test]
+fn a_head_with_an_unconfigured_credential_var_is_refused() {
+    let config = validate_config(&serde_json::json!({
+        "role": "head",
+        "chat": { "token": "chat-token", "channelId": "c", "allowedUserIds": ["u"] },
+        "agent": {
+            "provider": "gateway",
+            "providers": {
+                "gateway": {
+                    "baseUrl": "https://gateway.example/v1",
+                    "models": [{ "id": "m" }],
+                },
+            },
+        },
+        "projectRoot": "/tmp/p",
+        "stateDir": "/tmp/s",
+    }))
+    .expect("a head with no credential resolves");
+    assert_eq!(config.role, Role::Head);
+
+    let env = BTreeMap::from([("STRAY_API_KEY".to_owned(), "provider-secret".to_owned())]);
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let kept = Arc::clone(&lines);
+    let log = Logger::new(
+        LogFields::new(),
+        Arc::new(move |_level, line| kept.lock().unwrap().push(line.to_owned())),
+    );
+
+    let exit = crate::serve::check_no_provider_credentials(&config, &env, &log)
+        .expect_err("a head with a credential-looking variable is refused");
+
+    assert_eq!(exit, crate::serve::Exit::Refused);
+    let lines = lines.lock().unwrap();
+    assert!(
+        lines.iter().any(|line| line.contains("STRAY_API_KEY")),
+        "{lines:?}"
+    );
 }
 
 /// An agent that answers its readiness call and otherwise says nothing.

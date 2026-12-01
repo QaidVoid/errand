@@ -12,11 +12,13 @@ use serenity::model::id::ChannelId;
 
 use super::{
     BoxedGateRead, NO_CHAT_REPLY, addressed, answer_in, brokerable_providers,
-    brokering_credential_names, check_provider_names, due_providers, fixed_until_restart, host_of,
-    next_wake, provider_upstreams, read_usage, rebuild_catalog, refusal, refuse_gateway_budget,
-    reload_launch_settings, reply_callbacks, reply_to, usage_sources,
+    brokering_credential_names, check_no_provider_credentials, check_provider_names, due_providers,
+    fixed_until_restart, host_of, looks_like_credential_var, next_wake, provider_upstreams,
+    read_usage, rebuild_catalog, refusal, refuse_gateway_budget, reload_launch_settings,
+    reply_callbacks, reply_to, usage_sources,
 };
 use crate::chat::gateway_budget::Refusal;
+use crate::config::schema::Role;
 use crate::config::validate::validate_config;
 use crate::log::{LogFields, LogLevel, Logger};
 use crate::provider::discover::Catalog;
@@ -58,6 +60,188 @@ fn budget_refusal_uses_exit_five() {
     assert!(line.contains("remaining=2"), "{line}");
     assert!(line.contains("resetAfterMs=45000"), "{line}");
     assert!(line.contains("identifyFloor"), "{line}");
+}
+
+/// A head configuration that carries a provider credential is refused before
+/// the runtime is built. Validation refuses such a file, so this starts from a
+/// valid head and injects a credential into the resolved definition: the
+/// runtime check is the second line of defence when the two disagree.
+#[test]
+fn a_head_with_a_provider_credential_in_config_is_refused() {
+    let mut config = head_config();
+    config
+        .agent
+        .providers
+        .get_mut("gateway")
+        .expect("the head defines a provider")
+        .as_object_mut()
+        .expect("a provider definition is an object")
+        .insert("credential".to_owned(), json!("provider-secret"));
+
+    assert_eq!(config.role, Role::Head);
+    let (exit, line) = checked_head(&config, &BTreeMap::new());
+
+    assert_eq!(exit, super::Exit::Refused);
+    assert!(
+        line.contains("agent.providers.gateway.credential"),
+        "{line}"
+    );
+    assert!(
+        line.contains("move the provider definition to a node"),
+        "{line}"
+    );
+}
+
+/// A credential can reach a head through its environment without appearing in
+/// the configuration file. The check reads the injected environment, so a key
+/// in a provider's named variable is refused without touching the real one.
+#[test]
+fn a_head_with_a_provider_credential_in_the_environment_is_refused() {
+    let mut config = head_config();
+    config
+        .agent
+        .providers
+        .get_mut("gateway")
+        .expect("the head defines a provider")
+        .as_object_mut()
+        .expect("a provider definition is an object")
+        .insert("credentialName".to_owned(), json!("GATEWAY_API_KEY"));
+    let env = BTreeMap::from([("GATEWAY_API_KEY".to_owned(), "provider-secret".to_owned())]);
+
+    assert_eq!(config.role, Role::Head);
+    let (exit, line) = checked_head(&config, &env);
+
+    assert_eq!(exit, super::Exit::Refused);
+    assert!(line.contains("GATEWAY_API_KEY"), "{line}");
+    assert!(
+        line.contains("move the provider definition to a node"),
+        "{line}"
+    );
+}
+
+/// A credential-looking variable need not name a configured provider to be
+/// refused: a key that reaches a head under any such name defeats the split,
+/// so the scan reads the names in the environment rather than the ones the
+/// configuration happens to declare.
+#[test]
+fn a_head_refuses_a_credential_var_without_a_configured_provider() {
+    let config = head_config();
+    let env = BTreeMap::from([
+        ("HOME".to_owned(), "/tmp/home".to_owned()),
+        ("PATH".to_owned(), "/usr/bin".to_owned()),
+        ("STRAY_API_KEY".to_owned(), "provider-secret".to_owned()),
+    ]);
+
+    assert_eq!(config.role, Role::Head);
+    let (exit, line) = checked_head(&config, &env);
+
+    assert_eq!(exit, super::Exit::Refused);
+    assert!(line.contains("STRAY_API_KEY"), "{line}");
+    assert!(
+        line.contains("move the provider definition to a node"),
+        "{line}"
+    );
+}
+
+/// Only provider-shaped names are refused; a head still runs with the
+/// variables every process carries.
+#[test]
+fn unrelated_environment_variables_are_accepted() {
+    let config = head_config();
+    let env = BTreeMap::from([
+        ("HOME".to_owned(), "/tmp/home".to_owned()),
+        ("PATH".to_owned(), "/usr/bin".to_owned()),
+        ("ERRAND_CONFIG".to_owned(), "/tmp/config.json".to_owned()),
+    ]);
+
+    assert_eq!(config.role, Role::Head);
+    let (exit, lines) = checked_head_with_lines(&config, &env);
+
+    assert_eq!(exit, Ok(()));
+    assert!(lines.is_empty(), "{lines:?}");
+    assert!(!looks_like_credential_var("HOME"));
+    assert!(!looks_like_credential_var("PATH"));
+    assert!(!looks_like_credential_var("ERRAND_CONFIG"));
+    assert!(looks_like_credential_var("ERRAND_PROVIDER_GATEWAY_API_KEY"));
+    assert!(looks_like_credential_var("GATEWAY_API_KEY"));
+    assert!(looks_like_credential_var("GATEWAY_TOKEN"));
+    assert!(looks_like_credential_var("GATEWAY_KEY"));
+}
+
+/// A node runs sessions and needs its provider credentials, so the same check
+/// accepts one that carries a key in both the file and its environment.
+#[test]
+fn a_node_with_credentials_is_accepted() {
+    let config = validate_config(&json!({
+        "role": "node",
+        "agent": {
+            "provider": "gateway",
+            "providers": {
+                "gateway": {
+                    "credentialName": "GATEWAY_API_KEY",
+                    "credential": "provider-secret",
+                    "models": [{ "id": "m" }],
+                },
+            },
+        },
+        "projectRoot": "/tmp/p",
+        "stateDir": "/tmp/s",
+    }))
+    .expect("a node with a credential resolves");
+    let env = BTreeMap::from([("GATEWAY_API_KEY".to_owned(), "provider-secret".to_owned())]);
+
+    assert_eq!(config.role, Role::Node);
+    let (exit, lines) = checked_head_with_lines(&config, &env);
+
+    assert_eq!(exit, Ok(()));
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
+/// A valid head with a provider definition but no credential. The tests that
+/// need one inject it into the resolved definition, so a credential can be
+/// placed in either the config or the environment independently.
+fn head_config() -> crate::config::schema::Config {
+    validate_config(&json!({
+        "role": "head",
+        "chat": { "token": "chat-token", "channelId": "c", "allowedUserIds": ["u"] },
+        "agent": {
+            "provider": "gateway",
+            "providers": {
+                "gateway": {
+                    "baseUrl": "https://gateway.example/v1",
+                    "models": [{ "id": "m" }],
+                },
+            },
+        },
+        "projectRoot": "/tmp/p",
+        "stateDir": "/tmp/s",
+    }))
+    .expect("a head with no credential resolves")
+}
+
+/// Runs the startup check with a captured log and returns its exit and one
+/// joined line, so a test needs neither the process environment nor stderr.
+fn checked_head(
+    config: &crate::config::schema::Config,
+    env: &BTreeMap<String, String>,
+) -> (super::Exit, String) {
+    let (result, lines) = checked_head_with_lines(config, env);
+    let exit = result.expect_err("a refusal is expected");
+    (exit, lines.join("\n"))
+}
+
+fn checked_head_with_lines(
+    config: &crate::config::schema::Config,
+    env: &BTreeMap<String, String>,
+) -> (Result<(), super::Exit>, Vec<String>) {
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let kept = Arc::clone(&lines);
+    let log = Logger::new(
+        LogFields::new(),
+        Arc::new(move |_level, line| kept.lock().unwrap().push(line.to_owned())),
+    );
+    let result = check_no_provider_credentials(config, env, &log);
+    (result, lines.lock().unwrap().clone())
 }
 
 /// A file without chat validates without any channel settings and starts no
