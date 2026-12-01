@@ -8,7 +8,9 @@
 //!
 //! The sequenced log remains the durable record, and the recorder still runs
 //! synchronously in the fan-out's existing delivery, so nothing here changes
-//! when an event is logged or written to the transcript.
+//! when an event is logged or written to the transcript. Event classes come
+//! from the link protocol: under overflow a live display event is dropped,
+//! while a durable event is reported so replay can recover it.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -17,6 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 
+use crate::node::protocol::{SessionViewClass, class_of};
 use crate::session::event::SessionEvent;
 use crate::session::views::{SessionView, ViewError};
 
@@ -142,9 +145,9 @@ impl LinkSender {
     /// Copies an event into the queue and returns without waiting for the
     /// writer.
     ///
-    /// Returns false when the queue is full. The event is not retried here:
-    /// an overflow policy belongs to the writer that knows the event classes,
-    /// so the session is never the place that decides what to drop.
+    /// Returns false when the queue is full. The caller decides what the
+    /// class of a refused event requires: a durable event must be reported
+    /// so replay can recover it, while a live display event may be dropped.
     #[must_use]
     pub fn try_send(&self, event: SessionEvent) -> bool {
         let mut state = self.state.lock().expect("the link queue lock");
@@ -199,10 +202,12 @@ impl SessionView for LinkView {
         event: &'a SessionEvent,
     ) -> Pin<Box<dyn Future<Output = Result<(), ViewError>> + Send + 'a>> {
         let accepted = self.sender.try_send(event.clone());
-        let result = if accepted {
+        let result = if accepted || class_of(event) == SessionViewClass::Live {
             Ok(())
         } else {
-            Err(Box::new(std::io::Error::other("the link queue is full")) as ViewError)
+            Err(Box::new(std::io::Error::other(
+                "the link queue is full and the event must be replayed",
+            )) as ViewError)
         };
         Box::pin(std::future::ready(result))
     }
