@@ -195,6 +195,7 @@ impl<D: Dial + Send + Sync + 'static> Head<D> {
             ]),
         );
         let link = Arc::new(Mutex::new(admitted.session));
+        let node = admitted.node.clone();
         let reader = link.lock().expect("the head link lock").take_reader();
         self.links
             .lock()
@@ -205,7 +206,7 @@ impl<D: Dial + Send + Sync + 'static> Head<D> {
             .expect("the head reservations lock")
             .insert(created.id.clone(), admitted.reservation);
         if let Some(reader) = reader {
-            self.read_frames(created.id, reader, created.view);
+            self.read_frames(created.id, node, reader, created.view);
         }
     }
 
@@ -274,6 +275,7 @@ impl<D: Dial + Send + Sync + 'static> Head<D> {
     fn read_frames(
         &self,
         thread_id: String,
+        node: String,
         mut reader: Box<dyn FrameReader>,
         view: Arc<dyn SessionView>,
     ) {
@@ -303,7 +305,10 @@ impl<D: Dial + Send + Sync + 'static> Head<D> {
                             );
                         }
                     }
-                    Ok(frame @ Frame::Heartbeat { .. }) => {
+                    Ok(mut frame @ Frame::Heartbeat { .. }) => {
+                        if let Frame::Heartbeat { node: reported, .. } = &mut frame {
+                            reported.clone_from(&node);
+                        }
                         let mut registry = registry.lock().expect("the node registry lock");
                         registry.record_heartbeat(&frame);
                         registry.save();

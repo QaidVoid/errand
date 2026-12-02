@@ -239,10 +239,12 @@ impl NodeDaemon {
 
     /// Attaches a new link and reports what it must send first.
     ///
-    /// The returned frames are the node's `Hello` and first `Heartbeat`. The
-    /// returned queues are the sessions already running, which the caller
-    /// hands to its writer before live events arrive. A previously attached
-    /// link is replaced: the caller closes it before this call.
+    /// The returned frames are the node's `Hello`. The returned queues are
+    /// the sessions already running, which the caller hands to its writer
+    /// before live events arrive. A previously attached link is replaced:
+    /// the caller closes it before this call. The first `Heartbeat` follows
+    /// the head's first start or delivery, so placement sees the answer to
+    /// its own start rather than an attach-time heartbeat.
     pub fn attach(
         &self,
         applied_seq: BTreeMap<String, u64>,
@@ -261,7 +263,7 @@ impl NodeDaemon {
         for (thread, _) in &queues {
             state.added.insert(thread.clone());
         }
-        let frames = vec![Self::hello(&state.applied_seq), self.heartbeat(&state)];
+        let frames = vec![Self::hello(&state.applied_seq)];
         (frames, queues)
     }
 

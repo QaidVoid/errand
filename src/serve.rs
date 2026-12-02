@@ -1424,6 +1424,15 @@ async fn run_head(
     }
 
     let budget = ChatBudget::new(&chat.request_budget);
+    if let Ok(Channel::Guild(guild)) = served_channel.to_channel(&http).await
+        && let Err(error) = register_commands(&http, guild.guild_id, log).await
+    {
+        log.warn(&error.to_string(), &fields([]));
+        log.warn(
+            "slash commands are unavailable; the ! commands still work",
+            &fields([]),
+        );
+    }
     let factory = ChatThreadFactory::new(
         *served_channel,
         Arc::clone(&http),

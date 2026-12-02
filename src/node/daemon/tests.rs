@@ -164,21 +164,12 @@ async fn attaching_announces_the_node_and_its_limits() {
 
     assert!(queues.is_empty());
     assert_eq!(
-        frames[0],
-        Frame::Hello {
+        frames,
+        vec![Frame::Hello {
             version: FRAME_VERSION,
             applied_seq: BTreeMap::new(),
-        }
+        }]
     );
-    assert!(matches!(
-        frames[1],
-        Frame::Heartbeat {
-            version: FRAME_VERSION,
-            sessions: 0,
-            limits: reported,
-            ..
-        } if reported == limits()
-    ));
 }
 
 #[tokio::test]
@@ -236,7 +227,7 @@ async fn a_link_that_is_replaced_keeps_its_sessions() {
     let (frames, queues) = node.attach(BTreeMap::new());
     assert_eq!(queues.len(), 1);
     assert_eq!(queues[0].0, "thread-1");
-    assert!(matches!(frames[1], Frame::Heartbeat { sessions: 1, .. }));
+    assert!(matches!(frames[0], Frame::Hello { .. }));
 }
 
 #[tokio::test]
