@@ -163,6 +163,17 @@ writes the file again. A head that dies without stopping may repeat up to
 that much in each thread. A thread whose node is no longer configured, or
 whose chat thread is gone, is logged and forgotten.
 
+## Commands in the channel
+
+A command typed in the channel, outside any thread, is answered by the head
+from what its nodes last reported, without asking a node and waiting. Each
+heartbeat carries the models the node serves and each provider's usage window
+as the node last read it. `!model` lists every model some node serves,
+`!usage` shows one window per provider, `!status` shows each configured node's
+state and load, and `!help` answers as it does anywhere. A command that acts
+on a node's host, such as `!gc`, is refused in the channel with a pointer to a
+session thread, where the node that runs the session answers it.
+
 ## Fleet status
 
 `errand fleet status` reports from the head's local registry only. It reads

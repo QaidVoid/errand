@@ -229,6 +229,8 @@ fn frames() -> Vec<Frame> {
             poll_count: 7,
             not_modified_count: 8,
             limits: limits(),
+            models: Vec::new(),
+            usage: Vec::new(),
         },
         Frame::Gap {
             version: FRAME_VERSION,
@@ -544,4 +546,34 @@ fn a_card_is_still_only_event_data() {
     for marker in MARKERS {
         assert!(!bytes.contains(marker), "a frame exposed {marker}: {bytes}");
     }
+}
+
+/// A heartbeat with no models and no usage leaves both keys out, and one
+/// without them reads back as empty, so an idle node's heartbeat stays small.
+#[test]
+fn a_heartbeat_without_models_or_usage_omits_them() {
+    let frame = Frame::Heartbeat {
+        version: FRAME_VERSION,
+        node: "node-1".to_owned(),
+        sessions: 0,
+        queue: 0,
+        bytes_behind: 0,
+        chat_429: 0,
+        provider_429: 0,
+        identify_count: 0,
+        poll_count: 0,
+        not_modified_count: 0,
+        limits: Limits {
+            max_concurrent_turns: 1,
+            max_live_sessions: 1,
+            max_queue_length: 1,
+        },
+        models: Vec::new(),
+        usage: Vec::new(),
+    };
+    let value = serde_json::to_value(&frame).expect("the frame serializes");
+    assert!(value.get("models").is_none());
+    assert!(value.get("usage").is_none());
+    let back: Frame = serde_json::from_value(value).expect("the frame reads back");
+    assert_eq!(back, frame);
 }

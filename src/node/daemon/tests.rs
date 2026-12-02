@@ -139,6 +139,8 @@ fn daemon(ops: Arc<FakeOps>) -> NodeDaemon {
         identifies: Arc::new(AtomicU64::new(0)),
         poll: PollSource::default(),
         admission: Arc::new(Admission::new(["acme"], EgressMode::Proxy)),
+        catalog: crate::provider::discover::Catalog::default(),
+        usage: Arc::default(),
         log: silent(),
     })
 }
@@ -395,4 +397,60 @@ async fn a_replaced_link_cannot_clear_the_new_links_writer() {
         .try_recv()
         .expect("the new link's writer got the queue");
     assert_eq!(thread, "thread-1");
+}
+
+/// A heartbeat carries the models the node serves and the usage windows it
+/// last read, so the head can answer `!model` and `!usage` without asking.
+#[tokio::test]
+async fn a_heartbeat_reports_the_models_served_and_the_usage_read() {
+    let ops = Arc::new(FakeOps::default());
+    let catalog = crate::provider::discover::Catalog::default();
+    catalog.replace(
+        serde_json::Map::new(),
+        vec![crate::provider::models::AvailableModel {
+            provider: "acme".to_owned(),
+            id: "muse-lite".to_owned(),
+            default_level: None,
+        }],
+        BTreeMap::new(),
+    );
+    let window = crate::node::protocol::UsageWindow {
+        provider: "acme".to_owned(),
+        percentage: Some(42.0),
+        resets_at: Some(1_700_000_000_000),
+    };
+    let node = NodeDaemon::new(NodeDaemonOptions {
+        node: "node-1".to_owned(),
+        ops,
+        limits: limits(),
+        provider429: Provider429Counter::default(),
+        chat_429: ResponseCounter::default(),
+        identifies: Arc::new(AtomicU64::new(0)),
+        poll: PollSource::default(),
+        admission: Arc::new(Admission::new(["acme"], EgressMode::Proxy)),
+        catalog,
+        usage: Arc::new(std::sync::Mutex::new(vec![window.clone()])),
+        log: silent(),
+    });
+    node.attach(BTreeMap::new());
+
+    let answer = node
+        .handle(Frame::Hello {
+            version: FRAME_VERSION,
+            applied_seq: BTreeMap::new(),
+        })
+        .await
+        .expect("the frame is handled");
+
+    let [Frame::Heartbeat { models, usage, .. }] = answer.as_slice() else {
+        panic!("a heartbeat answers a heartbeat: {answer:?}");
+    };
+    assert_eq!(
+        models,
+        &[crate::node::protocol::ServedModel {
+            provider: "acme".to_owned(),
+            id: "muse-lite".to_owned(),
+        }]
+    );
+    assert_eq!(usage, &[window]);
 }

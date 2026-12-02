@@ -712,6 +712,8 @@ async fn an_unreachable_node_is_retried_and_marked_lost() {
                 max_live_sessions: 2,
                 max_queue_length: 2,
             },
+            models: Vec::new(),
+            usage: Vec::new(),
         },
     );
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -829,6 +831,84 @@ async fn heartbeats_are_asked_for_and_placements_are_kept() {
         kept() == Some(("build-1".to_owned(), 5))
     })
     .await;
+}
+
+fn channel(content: &str) -> SlashCommand {
+    SlashCommand {
+        thread_id: None,
+        user_id: "owner".to_owned(),
+        user_name: "OctoCat".to_owned(),
+        content: content.to_owned(),
+    }
+}
+
+/// A command typed in the channel is answered from what the nodes last
+/// reported, without asking a node.
+#[tokio::test]
+async fn channel_commands_are_answered_from_node_reports() {
+    let fleet = fleet(&[("build-1", 2), ("build-2", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    assert!(
+        harness
+            .head
+            .run_command(&channel("!model"))
+            .await
+            .contains("no node has reported")
+    );
+
+    harness.start("m-1").await;
+    harness.nodes.push(
+        "build-1",
+        Frame::Heartbeat {
+            version: FRAME_VERSION,
+            node: "anything".to_owned(),
+            sessions: 1,
+            queue: 3,
+            bytes_behind: 0,
+            chat_429: 0,
+            provider_429: 0,
+            identify_count: 0,
+            poll_count: 0,
+            not_modified_count: 0,
+            limits: crate::node::protocol::Limits {
+                max_concurrent_turns: 2,
+                max_live_sessions: 2,
+                max_queue_length: 4,
+            },
+            models: vec![crate::node::protocol::ServedModel {
+                provider: "acme".to_owned(),
+                id: "muse-lite".to_owned(),
+            }],
+            usage: vec![crate::node::protocol::UsageWindow {
+                provider: "acme".to_owned(),
+                percentage: Some(40.0),
+                resets_at: None,
+            }],
+        },
+    );
+    eventually("the report is kept", || {
+        harness.head.shared.lock().reports.contains_key("build-1")
+    })
+    .await;
+
+    let models = harness.head.run_command(&channel("!model")).await;
+    assert!(models.contains("muse-lite"), "{models}");
+    let usage = harness.head.run_command(&channel("!usage")).await;
+    assert!(usage.contains("acme"), "{usage}");
+    let status = harness.head.run_command(&channel("!status")).await;
+    assert!(
+        status.contains("build-1: up, 1/2 sessions, 3 waiting"),
+        "{status}"
+    );
+    assert!(status.contains("build-2: not heard from yet"), "{status}");
+    let help = harness.head.run_command(&channel("!help")).await;
+    assert!(!help.is_empty());
+    let other = harness.head.run_command(&channel("!gc")).await;
+    assert!(other.contains("inside a session thread"), "{other}");
+    assert_eq!(
+        starts(&harness.nodes.received("build-2")),
+        Vec::<String>::new()
+    );
 }
 
 #[tokio::test]

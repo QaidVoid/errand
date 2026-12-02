@@ -1094,6 +1094,34 @@ pub(crate) fn check_no_provider_credentials(
 /// refreshing on that same interval adds no requests the daemon was not
 /// already making. A window that cannot be read clears the status rather than
 /// leaving a stale number under the bot's name.
+/// Reads every provider's usage window on the same period presence does,
+/// and keeps the last reading where a node's heartbeat can report it.
+///
+/// A heartbeat is answered at once, so it reports this copy rather than
+/// waiting on a provider.
+fn keep_usage(
+    sources: &Arc<tokio::sync::Mutex<Vec<UsageSource<BoxedGateRead>>>>,
+) -> Arc<std::sync::Mutex<Vec<crate::node::protocol::UsageWindow>>> {
+    let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sources = Arc::clone(sources);
+    let writing = Arc::clone(&kept);
+    tokio::spawn(async move {
+        loop {
+            let rows = read_usage(&mut sources.lock().await, false).await;
+            *writing.lock().expect("the usage lock") = rows
+                .into_iter()
+                .map(|(provider, quota)| crate::node::protocol::UsageWindow {
+                    provider,
+                    percentage: quota.as_ref().map(|quota| quota.percentage),
+                    resets_at: quota.and_then(|quota| quota.resets_at),
+                })
+                .collect();
+            tokio::time::sleep(std::time::Duration::from_millis(QUOTA_TTL_MS as u64)).await;
+        }
+    });
+    kept
+}
+
 fn refresh_presence(
     sources: &Arc<tokio::sync::Mutex<Vec<UsageSource<BoxedGateRead>>>>,
     gateway: &Arc<Gateway>,
@@ -2195,6 +2223,8 @@ async fn run(
             identifies: Arc::new(AtomicU64::new(0)),
             poll: PollSource::default(),
             admission: Arc::new(Admission::from_config(config)),
+            catalog: catalog.clone(),
+            usage: keep_usage(&sources),
             log: log.clone(),
         }));
         let listener = match socket::listen(&config.state_dir, log) {

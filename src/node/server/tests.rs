@@ -121,6 +121,8 @@ fn node(ops: Arc<FakeOps>) -> NodeDaemon {
         identifies: Arc::new(AtomicU64::new(0)),
         poll: PollSource::default(),
         admission: Arc::new(Admission::new(["acme"], EgressMode::Proxy)),
+        catalog: crate::provider::discover::Catalog::default(),
+        usage: Arc::default(),
         log: silent(),
     })
 }
@@ -258,6 +260,8 @@ async fn a_session_survives_the_link_that_started_it() {
                         max_live_sessions: 2,
                         max_queue_length: 2,
                     },
+                    models: Vec::new(),
+                    usage: Vec::new(),
                 })
                 .expect("the Heartbeat is written");
             client.link.read_frame().expect("the report arrives")

@@ -211,6 +211,29 @@ pub fn class_of(event: &SessionEvent) -> SessionViewClass {
     }
 }
 
+/// One model a node serves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServedModel {
+    /// The provider that serves it.
+    pub provider: String,
+    /// The model id, as a session names it.
+    pub id: String,
+}
+
+/// One provider's usage window, as a node last read it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageWindow {
+    /// The provider the window belongs to.
+    pub provider: String,
+    /// How much of the window is spent, 0 to 100, or none when the provider
+    /// has not answered.
+    pub percentage: Option<f64>,
+    /// When the window rolls over, in epoch milliseconds, where known.
+    pub resets_at: Option<i64>,
+}
+
 /// One message on the link between a head and a node.
 ///
 /// The tag names the message and every variant carries its own format
@@ -306,6 +329,13 @@ pub enum Frame {
         not_modified_count: u64,
         /// The node's own admission bounds.
         limits: Limits,
+        /// The models the node serves, for `!model` asked on the head.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        models: Vec<ServedModel>,
+        /// Each provider's usage window as the node last read it, for
+        /// `!usage` asked on the head.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        usage: Vec<UsageWindow>,
     },
     /// Reports a range of sequences that can no longer be replayed.
     Gap {

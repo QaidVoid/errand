@@ -9,6 +9,10 @@
 //! that names its thread. No sandbox and no session runtime is built here:
 //! the node owns both.
 //!
+//! What each node last reported, its models and usage windows among it, is
+//! kept in memory, so a command typed in the channel is answered here
+//! without asking a node and waiting.
+//!
 //! Which node runs each thread, and the last sequence shown in it, is kept
 //! in the registry. A restarted head reads it back and dials those nodes
 //! naming what it showed, so its threads carry on without a repeat.
@@ -21,6 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::chat::inbound::{InboundDecision, RawMessage};
 use crate::chat::render::thread_name;
+use crate::chat::render::{listed_models, model_pages, usage_card};
 use crate::daemon::{ReplyInChannel, SlashCommand};
 use crate::fleet::placement::{
     Channel, ConfiguredNode, Dial, FrameReader, FrameWriter, PlacementFailure, Placer, Reservation,
@@ -28,10 +33,14 @@ use crate::fleet::placement::{
 use crate::fleet::registry::{NodeRegistry, Placement};
 use crate::log::{LogValue, Logger, fields};
 use crate::node::protocol::{
-    Attachment, EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, Spec,
+    Attachment, EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, ServedModel, Spec,
+    UsageWindow,
 };
+use crate::provider::models::AvailableModel;
+use crate::provider::usage::Quota;
 use crate::session::attachments::RawAttachment;
-use crate::session::event::{Answer, NoticeLevel, SessionEvent};
+use crate::session::commands::{answer_without_session, argument_of, first_word};
+use crate::session::event::{Answer, Card, CardColor, NoticeLevel, SessionEvent};
 use crate::session::manager::ThreadFactory;
 use crate::session::session::IncomingMessage;
 use crate::session::views::SessionView;
@@ -101,6 +110,7 @@ struct State {
     threads: BTreeMap<String, Placed>,
     pending: BTreeMap<String, Pending>,
     lost: BTreeSet<String>,
+    reports: BTreeMap<String, Report>,
     generation: u64,
     closing: bool,
 }
@@ -112,6 +122,13 @@ type Writer = Arc<Mutex<Box<dyn FrameWriter>>>;
 struct Link {
     generation: u64,
     writer: Writer,
+}
+
+/// What a node said it serves in its last heartbeat.
+#[derive(Default)]
+struct Report {
+    models: Vec<ServedModel>,
+    usage: Vec<UsageWindow>,
 }
 
 /// A thread whose session runs on a node.
@@ -218,7 +235,7 @@ impl Head {
             .next()
             .unwrap_or_default();
         let Some(thread_id) = command.thread_id.as_deref() else {
-            return "commands that need a session run inside a thread".to_owned();
+            return self.shared.answer_in_channel(&command.content);
         };
         if word == "!stop" {
             self.shared.end_thread(thread_id, EndCause::Stopped).await;
@@ -827,7 +844,19 @@ impl Shared {
                     ),
                 );
             }
-            Frame::Heartbeat { ref limits, .. } => {
+            Frame::Heartbeat {
+                ref limits,
+                ref models,
+                ref usage,
+                ..
+            } => {
+                self.lock().reports.insert(
+                    node.to_owned(),
+                    Report {
+                        models: models.clone(),
+                        usage: usage.clone(),
+                    },
+                );
                 let mut frame = frame.clone();
                 if let Frame::Heartbeat { node: reported, .. } = &mut frame {
                     node.clone_into(reported);
@@ -851,6 +880,120 @@ impl Shared {
             }
         }
         Ok(())
+    }
+
+    /// Answers a command typed in the channel from what the nodes reported.
+    ///
+    /// Nothing here waits on a node. A command that acts on a node's host,
+    /// rather than describing the fleet, is refused with where to ask.
+    fn answer_in_channel(&self, content: &str) -> String {
+        if let Some(card) = answer_without_session(content) {
+            return card.words();
+        }
+        match first_word(content) {
+            "!status" => self.fleet_status(),
+            "!model" if argument_of(content, "!model").is_empty() => self.fleet_models(),
+            "!model" => "a session runs on one model at a time, so switch it inside a session \
+                         thread with `!model <name>`"
+                .to_owned(),
+            "!usage" if argument_of(content, "!usage").is_empty() => {
+                let rows = self.fleet_usage();
+                if rows.is_empty() {
+                    "no node has reported a usage window yet".to_owned()
+                } else {
+                    usage_card(&rows).words()
+                }
+            }
+            "!usage" => {
+                "a head shows the windows its nodes last read; say `!usage` alone".to_owned()
+            }
+            _ => "that command runs on a node, so say it inside a session thread".to_owned(),
+        }
+    }
+
+    /// Each configured node's state and load, as the registry last saw it.
+    fn fleet_status(&self) -> String {
+        let registry = self.options.registry.lock().expect("the registry lock");
+        let known = registry.nodes();
+        let mut lines = vec![format!("{} nodes", self.options.placer.nodes().len())];
+        for node in self.options.placer.nodes() {
+            let status = known.iter().find(|status| status.name == node.name);
+            let line = match status {
+                Some(status) if status.lost => format!(
+                    "{}: lost, last seen with {} sessions",
+                    node.name, status.sessions
+                ),
+                Some(status) if status.heartbeat_at.is_some() => format!(
+                    "{}: up, {}/{} sessions, {} waiting",
+                    node.name, status.sessions, status.limits.max_live_sessions, status.queue
+                ),
+                _ => format!("{}: not heard from yet", node.name),
+            };
+            lines.push(line);
+        }
+        lines.join("\n")
+    }
+
+    /// Every model some node serves, listed the way a combined daemon lists
+    /// its own.
+    fn fleet_models(&self) -> String {
+        let mut available: Vec<AvailableModel> = Vec::new();
+        for report in self.lock().reports.values() {
+            for model in &report.models {
+                if !available
+                    .iter()
+                    .any(|known| known.provider == model.provider && known.id == model.id)
+                {
+                    available.push(AvailableModel {
+                        provider: model.provider.clone(),
+                        id: model.id.clone(),
+                        default_level: None,
+                    });
+                }
+            }
+        }
+        if available.is_empty() {
+            return "no node has reported its models yet".to_owned();
+        }
+        let shown = if self.options.model.is_empty() {
+            "each node's default".to_owned()
+        } else {
+            format!("`{}/{}`", self.options.provider, self.options.model)
+        };
+        let list = listed_models(
+            &available,
+            &self.options.provider,
+            &self.options.model,
+            &BTreeMap::new(),
+        );
+        Card::paged(
+            CardColor::Ready,
+            "models on this fleet".to_owned(),
+            model_pages(&format!("a new session runs on {shown}"), &list),
+            Some("switch with `!model <name>` in a session thread".to_owned()),
+        )
+        .words()
+    }
+
+    /// One usage window per provider, as the first node to report it read it.
+    fn fleet_usage(&self) -> Vec<(String, Option<Quota>)> {
+        let mut rows: Vec<(String, Option<Quota>)> = Vec::new();
+        for report in self.lock().reports.values() {
+            for window in &report.usage {
+                if rows
+                    .iter()
+                    .any(|(provider, _)| *provider == window.provider)
+                {
+                    continue;
+                }
+                let quota = window.percentage.map(|percentage| Quota {
+                    percentage,
+                    resets_at: window.resets_at,
+                });
+                rows.push((window.provider.clone(), quota));
+            }
+        }
+        rows
     }
 
     /// Hands a start its answer, and reports whether one was waiting.
@@ -1042,6 +1185,8 @@ fn ping(node: &str) -> Frame {
             max_live_sessions: 0,
             max_queue_length: 0,
         },
+        models: Vec::new(),
+        usage: Vec::new(),
     }
 }
 

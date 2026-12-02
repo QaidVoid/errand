@@ -19,8 +19,10 @@ use crate::config::schema::{Config, EgressMode, NetworkMode};
 use crate::issues::poll::PollCounters;
 use crate::log::{LogValue, Logger, fields};
 use crate::node::protocol::{
-    EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, Spec, bytes_behind,
+    EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, ServedModel, Spec, UsageWindow,
+    bytes_behind,
 };
+use crate::provider::discover::Catalog;
 use crate::provider::usage::Provider429Counter;
 use crate::session::event_log::EventRecord;
 use crate::session::link_view::LinkQueue;
@@ -196,6 +198,10 @@ pub struct NodeDaemonOptions {
     pub poll: PollSource,
     /// The provider and egress rules this node admits starts under.
     pub admission: Arc<dyn AdmissionRules>,
+    /// The models this node serves, reported on each heartbeat.
+    pub catalog: Catalog,
+    /// Each provider's usage window as last read, reported on each heartbeat.
+    pub usage: Arc<Mutex<Vec<UsageWindow>>>,
     /// Where the daemon reports link and session transitions.
     pub log: Logger,
 }
@@ -485,6 +491,17 @@ impl NodeDaemon {
             poll_count: self.options.poll.counters().poll_count,
             not_modified_count: self.options.poll.counters().not_modified_count,
             limits: self.options.limits,
+            models: self
+                .options
+                .catalog
+                .models()
+                .into_iter()
+                .map(|model| ServedModel {
+                    provider: model.provider,
+                    id: model.id,
+                })
+                .collect(),
+            usage: self.options.usage.lock().expect("the usage lock").clone(),
         }
     }
 }

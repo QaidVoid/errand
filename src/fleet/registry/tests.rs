@@ -203,6 +203,8 @@ fn a_heartbeat_writes_every_field_from_its_producer() {
         poll_count: 26,
         not_modified_count: 27,
         limits: frame_limits(),
+        models: Vec::new(),
+        usage: Vec::new(),
     };
     head.record_heartbeat(&frame);
 
@@ -552,6 +554,8 @@ fn a_lost_node_keeps_its_report_until_a_heartbeat_clears_it() {
         poll_count: 0,
         not_modified_count: 0,
         limits: frame_limits(),
+        models: Vec::new(),
+        usage: Vec::new(),
     });
     assert!(!head.nodes()[0].lost);
 }
