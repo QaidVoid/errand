@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::{
-    Clock, MAX_ATTEMPTS, Process, RETRY_DELAY, Sleep, Spawn, SshRunner, SshSession, Streams,
-    ssh_argv,
+    Clock, MAX_ATTEMPTS, Process, RETRY_DELAY, Sleep, Spawn, SshError, SshRunner, SshSession,
+    Streams, ssh_argv,
 };
 use crate::config::schema::{LimitsConfig, NodeConfig};
 use crate::log::{LogFields, Logger};
@@ -167,12 +167,26 @@ fn the_argv_pins_one_ssh_channel_and_no_forwarding() {
             "StrictHostKeyChecking=yes",
             "-o",
             "UserKnownHostsFile=/state/known_hosts",
+            "--",
             "ssh://node.example",
             "errand",
             "node",
             "stdio",
         ]
     );
+}
+
+/// An address ssh would read as an option is refused before ssh sees it, so
+/// a value like `-oProxyCommand=...` cannot run a command on the head.
+#[test]
+fn an_address_that_reads_as_an_option_is_refused() {
+    let mut node = node();
+    node.address = "-oProxyCommand=touch /tmp/owned".to_owned();
+
+    assert!(matches!(
+        ssh_argv(&node, "/state"),
+        Err(SshError::Address { .. })
+    ));
 }
 
 #[test]

@@ -675,9 +675,16 @@ fn validate_fleet(raw: &Map<String, Value>, problems: &mut Problems) -> Option<F
                         "{place}.limits must be an object of advertised limits"
                     ));
                 }
+                let address = required_string(fields, "address", &place, problems);
+                if address.trim_start().starts_with('-') {
+                    problems.add(format!(
+                        "{place}.address must not start with '-', which ssh would read as an \
+                         option; write ssh://user@host:port"
+                    ));
+                }
                 nodes.push(NodeConfig {
                     name,
-                    address: required_string(fields, "address", &place, problems),
+                    address,
                     identity_file: required_string(fields, "identityFile", &place, problems),
                     limits: limits_from(
                         &section(fields, "limits"),

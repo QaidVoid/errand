@@ -160,6 +160,12 @@ fn destination(address: &str) -> Result<String, SshError> {
             detail: "the node address is empty".to_owned(),
         });
     }
+    if trimmed.starts_with('-') {
+        return Err(SshError::Address {
+            detail: "the node address starts with '-', which ssh would read as an option"
+                .to_owned(),
+        });
+    }
     Ok(trimmed.to_owned())
 }
 
@@ -196,6 +202,7 @@ pub fn ssh_argv(node: &NodeConfig, state_dir: &str) -> Result<Vec<String>, SshEr
         "StrictHostKeyChecking=yes".to_owned(),
         "-o".to_owned(),
         format!("UserKnownHostsFile={}", known_hosts.display()),
+        "--".to_owned(),
         destination,
         "errand".to_owned(),
         "node".to_owned(),

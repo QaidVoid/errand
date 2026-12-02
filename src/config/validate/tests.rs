@@ -3518,6 +3518,24 @@ fn a_fleet_names_its_nodes_addresses_identity_files_limits_and_epoch() {
     );
 }
 
+/// A node address that starts with `-` would reach ssh as an option, so the
+/// file is refused with the URI form to use instead.
+#[test]
+fn a_node_address_that_reads_as_an_option_is_refused() {
+    assert!(problems_contain(
+        &valid(json!({
+            "fleet": {
+                "nodes": [{
+                    "name": "node-a",
+                    "address": "-oProxyCommand=touch /tmp/owned",
+                    "identityFile": "a-key",
+                }],
+            },
+        })),
+        "fleet.nodes[0].address must not start with '-'"
+    ));
+}
+
 /// A fleet with no epoch says it is the first list; an epoch is reported
 /// unchanged rather than derived from the nodes.
 #[test]
