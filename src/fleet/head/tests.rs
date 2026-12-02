@@ -1,17 +1,20 @@
-//! Tests for the head's dispatch over fake nodes.
+//! Tests for the head's dispatch over scripted in-memory nodes.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use super::{Head, HeadOptions};
 use crate::chat::inbound::{InboundDecision, RawMessage};
 use crate::config::schema::{FleetConfig, LimitsConfig, NodeConfig};
 use crate::daemon::SlashCommand;
-use crate::fleet::placement::{Dial, FrameReader, Placer, SessionLink};
+use crate::fleet::placement::{Channel, ConfiguredNode, Dial, FrameReader, FrameWriter, Placer};
 use crate::fleet::registry::NodeRegistry;
 use crate::log::{LogFields, Logger};
-use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, Message, Spec};
+use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, RejectReason};
 use crate::session::event::{Answer, SessionEvent};
 use crate::session::manager::{CreatedThread, FoundView, MadeThread, ThreadFactory};
 use crate::session::session::IncomingMessage;
@@ -21,113 +24,180 @@ fn silent() -> Logger {
     Logger::new(LogFields::new(), Arc::new(|_level, _line| {}))
 }
 
-fn limits() -> LimitsConfig {
+fn limits(sessions: u32) -> LimitsConfig {
     LimitsConfig {
-        max_concurrent_turns: 1,
-        max_live_sessions: 1,
-        max_queue_length: 1,
+        max_concurrent_turns: sessions,
+        max_live_sessions: sessions,
+        max_queue_length: sessions,
         max_queue_wait_ms: 1_000,
         allowed_attachment_hosts: Vec::new(),
     }
 }
 
-fn fleet() -> FleetConfig {
+fn fleet(nodes: &[(&str, u32)]) -> FleetConfig {
     FleetConfig {
         epoch: 1,
-        nodes: vec![NodeConfig {
-            name: "build-1".to_owned(),
-            address: "ssh://build.example".to_owned(),
-            identity_file: "/state/id_ed25519".to_owned(),
-            limits: limits(),
-        }],
+        nodes: nodes
+            .iter()
+            .map(|(name, sessions)| NodeConfig {
+                name: (*name).to_owned(),
+                address: format!("ssh://{name}.example"),
+                identity_file: "/state/id_ed25519".to_owned(),
+                limits: limits(*sessions),
+            })
+            .collect(),
     }
 }
 
-/// What a fake link was asked to do.
+/// How a scripted node answers.
+#[derive(Clone, Copy)]
+enum Script {
+    Admit,
+    Refuse(RejectReason),
+    Silent,
+    Unreachable,
+    OtherVersion,
+}
+
+/// A fleet of in-memory nodes that answer by script and record every frame.
 #[derive(Default)]
-struct Sent {
-    started: Mutex<Vec<(String, Spec)>>,
-    delivered: Mutex<Vec<(String, Message)>>,
-    ended: Mutex<Vec<(String, EndCause)>>,
+struct Nodes {
+    scripts: Mutex<BTreeMap<String, Script>>,
+    dialed: Mutex<Vec<String>>,
+    received: Mutex<Vec<(String, Frame)>>,
+    feeds: Mutex<BTreeMap<String, mpsc::Sender<Result<Frame, String>>>>,
 }
 
-struct FakeLink {
-    sent: Arc<Sent>,
-}
+impl Nodes {
+    fn with(scripts: &[(&str, Script)]) -> Arc<Self> {
+        let nodes = Self::default();
+        *nodes.scripts.lock().expect("the script lock") = scripts
+            .iter()
+            .map(|(name, script)| ((*name).to_owned(), *script))
+            .collect();
+        Arc::new(nodes)
+    }
 
-impl SessionLink for FakeLink {
-    fn start(&mut self, thread: &str, spec: &Spec) -> Result<(), String> {
-        self.sent
-            .started
+    fn script(&self, node: &str) -> Script {
+        self.scripts
             .lock()
-            .expect("the started lock")
-            .push((thread.to_owned(), spec.clone()));
-        Ok(())
+            .expect("the script lock")
+            .get(node)
+            .copied()
+            .unwrap_or(Script::Admit)
     }
 
-    fn reply(&mut self) -> Result<Frame, String> {
-        Ok(Frame::Heartbeat {
-            version: FRAME_VERSION,
-            node: "build-1".to_owned(),
-            sessions: 1,
-            queue: 0,
-            bytes_behind: 0,
-            chat_429: 0,
-            provider_429: 0,
-            identify_count: 0,
-            poll_count: 0,
-            not_modified_count: 0,
-            limits: crate::node::protocol::Limits {
-                max_concurrent_turns: 1,
-                max_live_sessions: 1,
-                max_queue_length: 1,
-            },
-        })
+    /// Sends a frame to the head as if the named node had written it.
+    fn push(&self, node: &str, frame: Frame) {
+        let feeds = self.feeds.lock().expect("the feed lock");
+        let _ = feeds
+            .get(node)
+            .expect("the node was dialled")
+            .send(Ok(frame));
     }
 
-    fn deliver(&mut self, thread: &str, message: &Message) -> Result<(), String> {
-        self.sent
-            .delivered
+    /// Ends the named node's link as a dropped connection would.
+    fn cut(&self, node: &str) {
+        let feeds = self.feeds.lock().expect("the feed lock");
+        let _ = feeds
+            .get(node)
+            .expect("the node was dialled")
+            .send(Err("the channel closed".to_owned()));
+    }
+
+    fn received(&self, node: &str) -> Vec<Frame> {
+        self.received
             .lock()
-            .expect("the delivered lock")
-            .push((thread.to_owned(), message.clone()));
-        Ok(())
+            .expect("the received lock")
+            .iter()
+            .filter(|(name, _)| name == node)
+            .map(|(_, frame)| frame.clone())
+            .collect()
     }
 
-    fn end(&mut self, thread: &str, cause: EndCause) -> Result<(), String> {
-        self.sent
-            .ended
-            .lock()
-            .expect("the ended lock")
-            .push((thread.to_owned(), cause));
-        Ok(())
-    }
-
-    fn withdraw(&mut self, _thread: &str, _message_id: &str) -> Result<(), String> {
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> Result<(), String> {
-        Ok(())
-    }
-
-    fn take_reader(&mut self) -> Option<Box<dyn FrameReader>> {
-        None
+    fn dialed(&self) -> Vec<String> {
+        self.dialed.lock().expect("the dialed lock").clone()
     }
 }
 
-struct FakeDial {
-    sent: Arc<Sent>,
+struct FakeDial(Arc<Nodes>);
+
+struct FakeWriter {
+    node: String,
+    nodes: Arc<Nodes>,
+    feed: mpsc::Sender<Result<Frame, String>>,
+}
+
+impl FrameWriter for FakeWriter {
+    fn write(&mut self, frame: &Frame) -> Result<(), String> {
+        self.nodes
+            .received
+            .lock()
+            .expect("the received lock")
+            .push((self.node.clone(), frame.clone()));
+        let script = self.nodes.script(&self.node);
+        let answer = match (frame, script) {
+            (Frame::Hello { .. }, Script::OtherVersion) => Some(Frame::Hello {
+                version: FRAME_VERSION + 1,
+                applied_seq: BTreeMap::new(),
+            }),
+            (Frame::Hello { .. }, _) => Some(Frame::Hello {
+                version: FRAME_VERSION,
+                applied_seq: BTreeMap::new(),
+            }),
+            (Frame::Start { thread_id, .. }, Script::Admit) => Some(Frame::Started {
+                version: FRAME_VERSION,
+                thread_id: thread_id.clone(),
+            }),
+            (Frame::Start { thread_id, .. }, Script::Refuse(reason)) => Some(Frame::Rejected {
+                version: FRAME_VERSION,
+                thread_id: thread_id.clone(),
+                reason,
+            }),
+            _ => None,
+        };
+        if let Some(answer) = answer {
+            let _ = self.feed.send(Ok(answer));
+        }
+        Ok(())
+    }
+}
+
+struct FakeReader(mpsc::Receiver<Result<Frame, String>>);
+
+impl FrameReader for FakeReader {
+    fn read(&mut self) -> Result<Frame, String> {
+        self.0
+            .recv()
+            .unwrap_or_else(|_| Err("the channel closed".to_owned()))
+    }
 }
 
 impl Dial for FakeDial {
-    fn dial(
-        &self,
-        _node: &crate::fleet::placement::ConfiguredNode,
-    ) -> Result<Box<dyn SessionLink>, String> {
-        Ok(Box::new(FakeLink {
-            sent: Arc::clone(&self.sent),
-        }))
+    fn dial(&self, node: &ConfiguredNode) -> Result<Channel, String> {
+        let nodes = &self.0;
+        nodes
+            .dialed
+            .lock()
+            .expect("the dialed lock")
+            .push(node.name.clone());
+        if matches!(nodes.script(&node.name), Script::Unreachable) {
+            return Err("connection refused".to_owned());
+        }
+        let (feed, reading) = mpsc::channel();
+        nodes
+            .feeds
+            .lock()
+            .expect("the feed lock")
+            .insert(node.name.clone(), feed.clone());
+        Ok(Channel {
+            writer: Box::new(FakeWriter {
+                node: node.name.clone(),
+                nodes: Arc::clone(nodes),
+                feed,
+            }),
+            reader: Box::new(FakeReader(reading)),
+        })
     }
 }
 
@@ -135,6 +205,12 @@ impl Dial for FakeDial {
 #[derive(Default)]
 struct FakeView {
     seen: Mutex<Vec<SessionEvent>>,
+}
+
+impl FakeView {
+    fn seen(&self) -> Vec<SessionEvent> {
+        self.seen.lock().expect("the seen lock").clone()
+    }
 }
 
 impl SessionView for FakeView {
@@ -147,17 +223,36 @@ impl SessionView for FakeView {
     }
 }
 
-/// A thread factory that always makes the same thread.
+/// A thread factory that names each thread after the message that opened
+/// it, and keeps the view it gave each one.
+#[derive(Default)]
 struct FakeThreads {
-    view: Arc<FakeView>,
+    views: Mutex<BTreeMap<String, Arc<FakeView>>>,
+}
+
+impl FakeThreads {
+    fn view(&self, thread: &str) -> Arc<FakeView> {
+        Arc::clone(
+            self.views
+                .lock()
+                .expect("the views lock")
+                .get(thread)
+                .expect("the thread was made"),
+        )
+    }
 }
 
 impl ThreadFactory for FakeThreads {
-    fn create(self: Arc<Self>, _message: IncomingMessage, _name: String) -> MadeThread {
-        let view = Arc::clone(&self.view);
+    fn create(self: Arc<Self>, message: IncomingMessage, _name: String) -> MadeThread {
+        let view = Arc::new(FakeView::default());
+        let id = format!("thread-{}", message.id);
+        self.views
+            .lock()
+            .expect("the views lock")
+            .insert(id.clone(), Arc::clone(&view));
         Box::pin(async move {
             Ok(CreatedThread {
-                id: "thread-1".to_owned(),
+                id,
                 view: view as Arc<dyn SessionView>,
             })
         })
@@ -172,25 +267,73 @@ impl ThreadFactory for FakeThreads {
     }
 }
 
-fn head(sent: Arc<Sent>, view: Arc<FakeView>) -> Head<FakeDial> {
-    let dial = FakeDial { sent };
-    let placer = Arc::new(Placer::new(Some(&fleet()), dial, silent()));
+/// A head over scripted nodes, with what it made and said kept for checks.
+struct Harness {
+    head: Head,
+    nodes: Arc<Nodes>,
+    threads: Arc<FakeThreads>,
+    replies: Arc<Mutex<Vec<String>>>,
+    _state: tempfile::TempDir,
+}
+
+fn harness(fleet: &FleetConfig, nodes: Arc<Nodes>) -> Harness {
+    let state = tempfile::tempdir().expect("a temporary directory");
     let registry = NodeRegistry::new(
-        "/tmp/errand-head-test",
-        Some(&fleet()),
+        &state.path().display().to_string(),
+        Some(fleet),
         Box::new(crate::fleet::registry::disk::Disk),
         Arc::new(crate::fleet::registry::SystemClock),
         silent(),
     );
-    Head::new(HeadOptions {
-        placer,
-        threads: Arc::new(FakeThreads { view }),
-        reply_in_channel: Arc::new(|_, _: Answer| Box::pin(async {})),
+    let threads = Arc::new(FakeThreads::default());
+    let replies = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&replies);
+    let head = Head::new(HeadOptions {
+        placer: Arc::new(Placer::new(Some(fleet))),
+        dial: Arc::new(FakeDial(Arc::clone(&nodes))),
+        threads: Arc::clone(&threads) as Arc<dyn ThreadFactory>,
+        reply_in_channel: Arc::new(move |_, answer: Answer| {
+            if let Answer::Text(text) = answer {
+                kept.lock().expect("the reply lock").push(text);
+            }
+            Box::pin(async {})
+        }),
         registry: Arc::new(Mutex::new(registry)),
         provider: "acme".to_owned(),
         model: "muse-lite".to_owned(),
+        answer_timeout: Duration::from_millis(200),
         log: silent(),
-    })
+    });
+    Harness {
+        head,
+        nodes,
+        threads,
+        replies,
+        _state: state,
+    }
+}
+
+impl Harness {
+    async fn start(&self, id: &str) {
+        self.head
+            .handle(raw(id, "fix the tests"), InboundDecision::Start)
+            .await;
+    }
+
+    async fn say(&self, thread: &str, id: &str, content: &str) {
+        self.head
+            .handle(
+                raw(id, content),
+                InboundDecision::Thread {
+                    thread_id: thread.to_owned(),
+                },
+            )
+            .await;
+    }
+
+    fn replies(&self) -> Vec<String> {
+        self.replies.lock().expect("the reply lock").clone()
+    }
 }
 
 fn raw(id: &str, content: &str) -> RawMessage {
@@ -206,117 +349,366 @@ fn raw(id: &str, content: &str) -> RawMessage {
     }
 }
 
-#[tokio::test]
-async fn a_channel_message_places_a_session_on_a_node() {
-    let sent = Arc::new(Sent::default());
-    let head = head(Arc::clone(&sent), Arc::new(FakeView::default()));
+fn post(text: &str) -> SessionEvent {
+    SessionEvent::Post {
+        text: text.to_owned(),
+        card: None,
+    }
+}
 
-    head.handle(raw("m-1", "fix the tests"), InboundDecision::Start)
-        .await;
+fn event(thread: &str, seq: u64, text: &str) -> Frame {
+    Frame::Event {
+        version: FRAME_VERSION,
+        thread_id: thread.to_owned(),
+        seq,
+        event: post(text),
+    }
+}
 
-    let started = sent.started.lock().expect("the started lock");
-    assert_eq!(started.len(), 1);
-    assert_eq!(started[0].0, "thread-1");
-    assert_eq!(started[0].1.provider, "acme");
-    assert_eq!(started[0].1.initial_prompt, "fix the tests");
+fn starts(frames: &[Frame]) -> Vec<String> {
+    frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Start { thread_id, .. } => Some(thread_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ends(frames: &[Frame]) -> Vec<(String, EndCause)> {
+    frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::End {
+                thread_id, reason, ..
+            } => Some((thread_id.clone(), *reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn posts(view: &FakeView) -> Vec<String> {
+    view.seen()
+        .into_iter()
+        .filter_map(|event| match event {
+            SessionEvent::Post { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+fn notices(view: &FakeView) -> Vec<String> {
+    view.seen()
+        .into_iter()
+        .filter_map(|event| match event {
+            SessionEvent::Notice { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Waits until a condition holds, since a reader task applies frames on
+/// its own time.
+async fn eventually(what: &str, check: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if check() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("{what} did not happen");
 }
 
 #[tokio::test]
-async fn a_thread_message_is_delivered_to_the_placed_link() {
-    let sent = Arc::new(Sent::default());
-    let head = head(Arc::clone(&sent), Arc::new(FakeView::default()));
-    head.handle(raw("m-1", "fix the tests"), InboundDecision::Start)
-        .await;
+async fn a_channel_message_places_a_session_after_saying_hello() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
 
-    head.handle(
-        raw("m-2", "again"),
-        InboundDecision::Thread {
-            thread_id: "thread-1".to_owned(),
-        },
-    )
+    harness.start("m-1").await;
+
+    let frames = harness.nodes.received("build-1");
+    assert!(matches!(frames[0], Frame::Hello { .. }), "{frames:?}");
+    let Frame::Start {
+        thread_id, spec, ..
+    } = &frames[1]
+    else {
+        panic!("the start follows the Hello: {frames:?}");
+    };
+    assert_eq!(thread_id, "thread-m-1");
+    assert_eq!(spec.provider, "acme");
+    assert_eq!(spec.initial_prompt, "fix the tests");
+    assert!(harness.replies().is_empty(), "{:?}", harness.replies());
+}
+
+#[tokio::test]
+async fn two_sessions_on_one_node_share_one_link() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+
+    harness.start("m-1").await;
+    harness.start("m-2").await;
+
+    assert_eq!(harness.nodes.dialed(), ["build-1"]);
+    assert_eq!(
+        starts(&harness.nodes.received("build-1")),
+        ["thread-m-1", "thread-m-2"]
+    );
+}
+
+/// Events from one link reach only the thread they name, each once, and an
+/// event for a thread the head does not place there is dropped.
+#[tokio::test]
+async fn each_thread_sees_only_its_own_events_once() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    harness.start("m-1").await;
+    harness.start("m-2").await;
+
+    harness
+        .nodes
+        .push("build-1", event("thread-m-2", 1, "two-a"));
+    harness
+        .nodes
+        .push("build-1", event("thread-m-1", 1, "one-a"));
+    harness
+        .nodes
+        .push("build-1", event("thread-m-1", 1, "one-a"));
+    harness
+        .nodes
+        .push("build-1", event("thread-elsewhere", 1, "stray"));
+    harness
+        .nodes
+        .push("build-1", event("thread-m-2", 2, "two-b"));
+
+    let first = harness.threads.view("thread-m-1");
+    let second = harness.threads.view("thread-m-2");
+    eventually("both threads see their events", || {
+        posts(&second).len() == 2 && posts(&first).len() == 1
+    })
     .await;
-
-    let delivered = sent.delivered.lock().expect("the delivered lock");
-    assert_eq!(delivered.len(), 1);
-    assert_eq!(delivered[0].0, "thread-1");
-    assert_eq!(delivered[0].1.content, "again");
+    assert_eq!(posts(&first), ["one-a"]);
+    assert_eq!(posts(&second), ["two-a", "two-b"]);
 }
 
 #[tokio::test]
-async fn closing_a_thread_ends_its_session() {
-    let sent = Arc::new(Sent::default());
-    let head = head(Arc::clone(&sent), Arc::new(FakeView::default()));
-    head.handle(raw("m-1", "fix the tests"), InboundDecision::Start)
-        .await;
+async fn a_refusal_tries_the_next_node_and_the_last_reason_is_reported() {
+    let fleet = fleet(&[("build-1", 2), ("build-2", 2)]);
+    let nodes = Nodes::with(&[
+        ("build-1", Script::Refuse(RejectReason::UnknownProvider)),
+        ("build-2", Script::Refuse(RejectReason::NonProxyEgress)),
+    ]);
+    let harness = harness(&fleet, nodes);
 
-    head.thread_closed("thread-1");
+    harness.start("m-1").await;
+
+    assert_eq!(harness.nodes.dialed(), ["build-1", "build-2"]);
+    let replies = harness.replies();
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0].contains("build-2"), "{replies:?}");
+    assert!(replies[0].contains("NonProxyEgress"), "{replies:?}");
+}
+
+/// A refused start gives its slot back, so the node's one slot is still
+/// there for the next start.
+#[tokio::test]
+async fn a_refusal_returns_its_capacity() {
+    let fleet = fleet(&[("build-1", 1)]);
+    let nodes = Nodes::with(&[("build-1", Script::Refuse(RejectReason::Refused))]);
+    let harness = harness(&fleet, Arc::clone(&nodes));
+    harness.start("m-1").await;
+
+    nodes
+        .scripts
+        .lock()
+        .expect("the script lock")
+        .insert("build-1".to_owned(), Script::Admit);
+    harness.start("m-2").await;
+    harness.start("m-3").await;
 
     assert_eq!(
-        *sent.ended.lock().expect("the ended lock"),
-        vec![("thread-1".to_owned(), EndCause::ThreadArchived)]
+        starts(&harness.nodes.received("build-1")),
+        ["thread-m-1", "thread-m-2"],
+        "the full node is not asked again"
     );
+    let replies = harness.replies();
+    assert!(
+        replies
+            .last()
+            .is_some_and(|said| said.contains("AtCapacity")),
+        "{replies:?}"
+    );
+}
+
+/// A node that never answers is told to end the thread, the thread is told
+/// why it waited, and the next node takes the session.
+#[tokio::test]
+async fn a_node_that_does_not_answer_is_ended_and_the_next_is_tried() {
+    let fleet = fleet(&[("build-1", 2), ("build-2", 2)]);
+    let nodes = Nodes::with(&[("build-1", Script::Silent)]);
+    let harness = harness(&fleet, nodes);
+
+    harness.start("m-1").await;
+
+    assert_eq!(
+        ends(&harness.nodes.received("build-1")),
+        [("thread-m-1".to_owned(), EndCause::Stopped)]
+    );
+    assert_eq!(starts(&harness.nodes.received("build-2")), ["thread-m-1"]);
+    let said = notices(&harness.threads.view("thread-m-1"));
+    assert!(said.iter().any(|text| text.contains("build-1")), "{said:?}");
+    assert!(harness.replies().is_empty());
+}
+
+#[tokio::test]
+async fn an_unreachable_node_is_passed_over() {
+    let fleet = fleet(&[("build-1", 2), ("build-2", 2)]);
+    let nodes = Nodes::with(&[("build-1", Script::Unreachable)]);
+    let harness = harness(&fleet, nodes);
+
+    harness.start("m-1").await;
+
+    assert_eq!(starts(&harness.nodes.received("build-2")), ["thread-m-1"]);
+    assert!(harness.replies().is_empty());
+}
+
+#[tokio::test]
+async fn a_node_on_another_frame_version_is_refused_with_both_versions() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let nodes = Nodes::with(&[("build-1", Script::OtherVersion)]);
+    let harness = harness(&fleet, nodes);
+
+    harness.start("m-1").await;
+
+    let replies = harness.replies();
+    assert_eq!(replies.len(), 1);
+    assert!(
+        replies[0].contains(&format!("version {}", FRAME_VERSION + 1)),
+        "{replies:?}"
+    );
+    assert!(
+        replies[0].contains(&format!("speaks {FRAME_VERSION}")),
+        "{replies:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_thread_message_is_delivered_over_the_nodes_link() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    harness.start("m-1").await;
+
+    harness.say("thread-m-1", "m-2", "again").await;
+
+    let delivered: Vec<_> = harness
+        .nodes
+        .received("build-1")
+        .into_iter()
+        .filter_map(|frame| match frame {
+            Frame::Deliver {
+                thread_id, message, ..
+            } => Some((thread_id, message.content)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delivered, [("thread-m-1".to_owned(), "again".to_owned())]);
+}
+
+/// A link that drops is dialled again on the next message, and the new
+/// `Hello` names what the head already showed, so the node replays nothing
+/// twice.
+#[tokio::test]
+async fn a_lost_link_is_redialled_with_what_was_applied() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    harness.start("m-1").await;
+    harness
+        .nodes
+        .push("build-1", event("thread-m-1", 3, "seen"));
+    let view = harness.threads.view("thread-m-1");
+    eventually("the event is shown", || posts(&view).len() == 1).await;
+
+    harness.nodes.cut("build-1");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    harness.say("thread-m-1", "m-2", "again").await;
+
+    assert_eq!(harness.nodes.dialed(), ["build-1", "build-1"]);
+    let hellos: Vec<_> = harness
+        .nodes
+        .received("build-1")
+        .into_iter()
+        .filter_map(|frame| match frame {
+            Frame::Hello { applied_seq, .. } => Some(applied_seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        hellos.last(),
+        Some(&BTreeMap::from([("thread-m-1".to_owned(), 3)]))
+    );
+}
+
+#[tokio::test]
+async fn closing_a_thread_ends_its_session_and_frees_its_slot() {
+    let fleet = fleet(&[("build-1", 1)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    harness.start("m-1").await;
+
+    harness.head.thread_closed("thread-m-1").await;
+    harness.start("m-2").await;
+
+    let frames = harness.nodes.received("build-1");
+    assert_eq!(
+        ends(&frames),
+        [("thread-m-1".to_owned(), EndCause::ThreadArchived)]
+    );
+    assert_eq!(starts(&frames), ["thread-m-1", "thread-m-2"]);
 }
 
 #[tokio::test]
 async fn a_stop_command_ends_the_threads_session() {
-    let sent = Arc::new(Sent::default());
-    let head = head(Arc::clone(&sent), Arc::new(FakeView::default()));
-    head.handle(raw("m-1", "fix the tests"), InboundDecision::Start)
-        .await;
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    harness.start("m-1").await;
 
-    let answer = head.run_command(&SlashCommand {
-        thread_id: Some("thread-1".to_owned()),
-        user_id: "owner".to_owned(),
-        user_name: "OctoCat".to_owned(),
-        content: "!stop".to_owned(),
-    });
+    let answer = harness
+        .head
+        .run_command(&SlashCommand {
+            thread_id: Some("thread-m-1".to_owned()),
+            user_id: "owner".to_owned(),
+            user_name: "OctoCat".to_owned(),
+            content: "!stop".to_owned(),
+        })
+        .await;
 
     assert!(answer.contains("stopped"));
     assert_eq!(
-        *sent.ended.lock().expect("the ended lock"),
-        vec![("thread-1".to_owned(), EndCause::Stopped)]
+        ends(&harness.nodes.received("build-1")),
+        [("thread-m-1".to_owned(), EndCause::Stopped)]
     );
 }
 
-/// A fleet with no nodes refuses a start instead of inventing one.
+/// A head that stops closes its links and ends nothing: the node's
+/// sessions keep running for the next head.
+#[tokio::test]
+async fn a_head_shutdown_ends_no_session() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    harness.start("m-1").await;
+
+    harness.head.shutdown().await;
+
+    let frames = harness.nodes.received("build-1");
+    assert!(ends(&frames).is_empty(), "{frames:?}");
+    assert!(matches!(frames.last(), Some(Frame::Shutdown { .. })));
+}
+
 #[tokio::test]
 async fn a_fleet_with_no_nodes_refuses_a_start() {
-    let sent = Arc::new(Sent::default());
-    let dial = FakeDial {
-        sent: Arc::clone(&sent),
-    };
-    let empty = FleetConfig {
-        epoch: 1,
-        nodes: Vec::new(),
-    };
-    let placer = Arc::new(Placer::new(Some(&empty), dial, silent()));
-    let registry = NodeRegistry::new(
-        "/tmp/errand-head-test",
-        Some(&empty),
-        Box::new(crate::fleet::registry::disk::Disk),
-        Arc::new(crate::fleet::registry::SystemClock),
-        silent(),
-    );
-    let replies = Arc::new(Mutex::new(Vec::new()));
-    let kept = Arc::clone(&replies);
-    let head = Head::new(HeadOptions {
-        placer,
-        threads: Arc::new(FakeThreads {
-            view: Arc::new(FakeView::default()),
-        }),
-        reply_in_channel: Arc::new(move |_, answer: Answer| {
-            kept.lock().expect("the reply lock").push(answer);
-            Box::pin(async {})
-        }),
-        registry: Arc::new(Mutex::new(registry)),
-        provider: "acme".to_owned(),
-        model: "muse-lite".to_owned(),
-        log: silent(),
-    });
+    let fleet = fleet(&[]);
+    let harness = harness(&fleet, Nodes::with(&[]));
 
-    head.handle(raw("m-1", "fix the tests"), InboundDecision::Start)
-        .await;
+    harness.start("m-1").await;
 
-    assert!(sent.started.lock().expect("the started lock").is_empty());
-    assert_eq!(replies.lock().expect("the reply lock").len(), 1);
+    assert!(harness.nodes.dialed().is_empty());
+    assert_eq!(harness.replies().len(), 1);
 }

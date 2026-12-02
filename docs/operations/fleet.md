@@ -14,7 +14,8 @@ role keeps working. Setting `head` or `node` makes the split explicit.
 
 A head holds chat, the gateway, the thread index and a node registry. It
 constructs no session runtime and starts no sandbox. Each session is placed on
-a node and driven over the link that admitted it.
+a node. The head keeps one link to each node and carries every thread on that
+node over it, handing each frame to the thread the frame names.
 
 A node is the same `errand run` service with a node configuration. The node
 holds the provider keys and runs the sessions, together with the sandboxes.
@@ -56,8 +57,13 @@ session keeps running when the ssh channel, or the head, goes away. If the
 socket is missing the relay writes one line naming the path and saying the
 node daemon is not running, then exits non-zero.
 
+The node handles each thread's frames in order and apart from other threads,
+so a start that takes a while to build its sandbox does not hold up messages
+to the node's other sessions.
+
 Restarting a node daemon ends that node's sessions, as restarting a combined
-daemon does today. Sessions survive a lost link, not a restarted process.
+daemon does today. Sessions survive a lost link or a stopped head, not a
+restarted node process. A head that stops closes its links and ends nothing.
 
 ## The forced-command link
 
@@ -95,8 +101,14 @@ An address is written as an ssh URI, such as `ssh://operator@node-one.example:22
 and is passed to ssh intact. `host:port` is a hostname to ssh, not a port.
 
 The node's standard output carries one JSON frame per line and nothing else.
-Every node log line goes to stderr through the service manager. The head
-drains the ssh child's stderr into its own log, never into the frame stream.
+Every node log line goes to stderr through the service manager, and
+`errand node stdio` logs only to stderr. The head drains the ssh child's
+stderr into its own log, never into the frame stream, and reaps the child
+when it exits.
+
+Each link opens with a `Hello` from the head naming what it has applied for
+each thread on the node, and the node answers with its own. A side that sees
+another frame version closes the link and logs both versions.
 
 ## Hardened link settings
 
@@ -113,12 +125,14 @@ attempts run out.
 ## Static placement
 
 The configured node list is the whole candidate set. A head walks it in
-order, asks each node to admit the start and reads the node's answer. The node
-is the final admitter, so a route or capacity decision the head knows nothing
-about still decides the placement. A `Rejected` answer records that node's
-reason and moves to the next. The first other answer admits the session, and
-the link stays open on that node for the rest of the conversation. If every
-node refuses, the head reports the last node's reason.
+order, asks each node to admit the start and waits for the answer that names
+the start's thread. The node is the final admitter, so a route or capacity
+decision the head knows nothing about still decides the placement. `Started`
+admits the session. A `Rejected` answer records that node's reason and moves
+to the next, as does a node that cannot be reached. A node that has not answered
+within three minutes is told to end the thread, the thread says so, and the
+next node is asked. If no node takes the session, the head reports the last
+node's reason.
 
 Before a node is dialled, the head checks the node's advertised caps for
 `maxConcurrentTurns`, `maxLiveSessions` and `maxQueueLength`, and the fleet's

@@ -49,7 +49,7 @@ use crate::daemon::StartError;
 use crate::daemon::maintenance::Restarter;
 use crate::daemon::{Daemon, DaemonOptions, ReplyInChannel, ReplyWithFile};
 use crate::daemon::{create_sandbox, probe_sandbox};
-use crate::fleet::head::{Head, HeadOptions};
+use crate::fleet::head::{Head, HeadOptions, START_ANSWER_TIMEOUT};
 use crate::fleet::placement::Placer;
 use crate::fleet::registry::NodeRegistry;
 use crate::forge;
@@ -1279,8 +1279,7 @@ async fn run_head(
     let (stopped_tx, stopped_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
     let (_restart_tx, restart_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let pager = Arc::new(Pager::new(now_ms));
-    let holder: Arc<tokio::sync::Mutex<Option<Arc<Head<SshDial>>>>> =
-        Arc::new(tokio::sync::Mutex::new(None));
+    let holder: Arc<std::sync::OnceLock<Arc<Head>>> = Arc::new(std::sync::OnceLock::new());
 
     let gateway = Gateway::new(
         chat.clone(),
@@ -1290,7 +1289,7 @@ async fn run_head(
                 Arc::new(move |raw, decision| {
                     let holder = Arc::clone(&holder);
                     tokio::spawn(async move {
-                        if let Some(head) = holder.lock().await.as_ref() {
+                        if let Some(head) = holder.get() {
                             head.handle(raw, decision).await;
                         }
                     });
@@ -1302,13 +1301,16 @@ async fn run_head(
                     move |command: TranslatedCommand, ack: Arc<dyn Fn(&str) + Send + Sync>| {
                         let holder = Arc::clone(&holder);
                         tokio::spawn(async move {
-                            let answer = match holder.lock().await.as_ref() {
-                                Some(head) => head.run_command(&SlashCommand {
-                                    thread_id: command.thread_id.clone(),
-                                    user_id: command.user_id.clone(),
-                                    user_name: command.user_name.clone(),
-                                    content: command.content.clone(),
-                                }),
+                            let answer = match holder.get() {
+                                Some(head) => {
+                                    head.run_command(&SlashCommand {
+                                        thread_id: command.thread_id.clone(),
+                                        user_id: command.user_id.clone(),
+                                        user_name: command.user_name.clone(),
+                                        content: command.content.clone(),
+                                    })
+                                    .await
+                                }
                                 None => "the head is not ready".to_owned(),
                             };
                             ack(&answer);
@@ -1321,8 +1323,8 @@ async fn run_head(
                 Arc::new(move |thread_id| {
                     let holder = Arc::clone(&holder);
                     tokio::spawn(async move {
-                        if let Some(head) = holder.lock().await.as_ref() {
-                            head.thread_closed(&thread_id);
+                        if let Some(head) = holder.get() {
+                            head.thread_closed(&thread_id).await;
                         }
                     });
                 })
@@ -1332,8 +1334,8 @@ async fn run_head(
                 Arc::new(move |message_id, thread_id| {
                     let holder = Arc::clone(&holder);
                     tokio::spawn(async move {
-                        if let Some(head) = holder.lock().await.as_ref() {
-                            head.withdraw(&message_id, thread_id.as_deref());
+                        if let Some(head) = holder.get() {
+                            head.withdraw(&message_id, thread_id.as_deref()).await;
                         }
                     });
                 })
@@ -1462,21 +1464,18 @@ async fn run_head(
     );
     registry.load();
     let registry = Arc::new(std::sync::Mutex::new(registry));
-    let placer = Arc::new(Placer::new(
-        config.fleet.as_ref(),
-        SshDial::new(&config.state_dir, log.clone()),
-        log.clone(),
-    ));
     let head = Arc::new(Head::new(HeadOptions {
-        placer,
+        placer: Arc::new(Placer::new(config.fleet.as_ref())),
+        dial: Arc::new(SshDial::new(&config.state_dir, log.clone())),
         threads,
         reply_in_channel,
         registry,
         provider: config.agent.provider.clone(),
         model: config.agent.model.clone().unwrap_or_default(),
+        answer_timeout: START_ANSWER_TIMEOUT,
         log: log.clone(),
     }));
-    *holder.lock().await = Some(Arc::clone(&head));
+    let _ = holder.set(Arc::clone(&head));
     let _ = path;
 
     if config.web.is_some() {
@@ -1505,7 +1504,7 @@ async fn run_head(
         "shutting down",
         &fields([("reason", LogValue::from(stopped.reason()))]),
     );
-    head.shutdown();
+    head.shutdown().await;
     lock.release();
     stopped.exit()
 }

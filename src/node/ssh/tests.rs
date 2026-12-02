@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::{
-    Clock, MAX_ATTEMPTS, Process, RETRY_DELAY, Sleep, Spawn, SshError, SshRunner, SshSession,
+    Clock, MAX_ATTEMPTS, Process, RETRY_DELAY, Reap, Sleep, Spawn, SshError, SshRunner, SshSession,
     Streams, ssh_argv,
 };
 use crate::config::schema::{LimitsConfig, NodeConfig};
@@ -66,20 +66,9 @@ struct FakeProcess {
 }
 
 impl Process for FakeProcess {
-    fn stdin(&mut self) -> &mut dyn std::io::Write {
-        &mut *self.streams.stdin
-    }
-
-    fn stdout(&mut self) -> &mut dyn std::io::BufRead {
-        &mut *self.streams.stdout
-    }
-
-    fn stderr(&mut self) -> &mut dyn std::io::BufRead {
-        &mut *self.streams.stderr
-    }
-
-    fn wait(&mut self) -> std::io::Result<Option<i32>> {
-        Ok(self.code)
+    fn take_streams(self: Box<Self>) -> (Streams, Reap) {
+        let code = self.code;
+        (self.streams, Box::new(move || Ok(code)))
     }
 }
 
@@ -130,6 +119,10 @@ fn recording_sleep(delays: Arc<Mutex<Vec<Duration>>>) -> Sleep {
 /// A clock that advances one second each time it is read.
 fn advancing_clock(millis: Arc<AtomicU64>) -> Clock {
     Arc::new(move || millis.fetch_add(1_000, Ordering::SeqCst).cast_signed())
+}
+
+fn session(process: FakeProcess, log: Logger) -> SshSession {
+    SshSession::new(Box::new(process), "build-1".to_owned(), known_hosts(), log)
 }
 
 fn runner(spawn: Spawn, sleep: Sleep, clock: Clock) -> SshRunner {
@@ -237,10 +230,10 @@ fn a_started_link_reads_and_writes_frames() {
         applied_seq: std::collections::BTreeMap::new(),
     };
     let (process, written) = FakeProcess::new(std::slice::from_ref(&the_hello), "");
-    let mut session = SshSession::new(process, "build-1".to_owned(), known_hosts(), silent());
+    let (mut reader, mut writer, _) = session(process, silent()).split();
 
-    assert_eq!(session.read_frame().expect("a frame follows"), the_hello);
-    session
+    assert_eq!(reader.read_frame().expect("a frame follows"), the_hello);
+    writer
         .write_frame(&Frame::Shutdown {
             version: FRAME_VERSION,
         })
@@ -263,12 +256,16 @@ fn child_stderr_reaches_the_logger_and_not_the_frame_stream() {
     );
     let (process, written) =
         FakeProcess::new(&[], "Warning: remote port forwarding failed\nsecond line\n");
-    let mut session = SshSession::new(process, "build-1".to_owned(), known_hosts(), log);
-    session.drain_stderr();
+    let (_, _, diagnostics) = session(process, log).split();
+    diagnostics.watch();
     let written_lines = lines.lock().expect("the line lock").clone();
-    assert_eq!(written_lines.len(), 2, "{written_lines:?}");
+    assert_eq!(written_lines.len(), 3, "{written_lines:?}");
     assert!(written_lines[0].contains("remote port forwarding failed"));
     assert!(written_lines[1].contains("second line"));
+    assert!(
+        written_lines[2].contains("the ssh link exited"),
+        "the child is reaped once its stderr closes: {written_lines:?}"
+    );
     assert!(
         written.lock().expect("the written lock").is_empty(),
         "a diagnostic became a frame"
@@ -286,8 +283,8 @@ fn an_unknown_host_key_names_the_known_hosts_file() {
         }),
     );
     let (process, _) = FakeProcess::new(&[], "Host key verification failed.\n");
-    let mut session = SshSession::new(process, "build-1".to_owned(), known_hosts(), log);
-    session.drain_stderr();
+    let (_, _, diagnostics) = session(process, log).split();
+    diagnostics.watch();
 
     let said = lines.lock().expect("the line lock").join("\n");
     assert!(said.contains("/state/known_hosts"), "{said}");
@@ -334,8 +331,7 @@ fn a_later_start_succeeds_inside_the_bound() {
         advancing_clock(clock_millis),
     );
 
-    let mut session = runner.open().expect("the third attempt starts");
-    assert_eq!(session.wait().expect("a wait"), Some(0));
+    let _session = runner.open().expect("the third attempt starts");
     assert_eq!(calls.lock().expect("the call lock").len(), 3);
     assert_eq!(
         *delays.lock().expect("the delay lock"),
@@ -364,9 +360,9 @@ fn every_attempt_uses_the_same_pinned_argv() {
 #[test]
 fn an_ended_frame_stream_is_reported_instead_of_reading_a_frame() {
     let (process, _) = FakeProcess::new(&[], "");
-    let mut session = SshSession::new(process, "build-1".to_owned(), known_hosts(), silent());
+    let (mut reader, _, _) = session(process, silent()).split();
     assert!(
-        matches!(session.read_frame(), Err(super::SshError::Io { .. })),
+        reader.read_frame().is_err(),
         "the stream ending is reported rather than read as a frame"
     );
 }

@@ -32,7 +32,6 @@ struct Channel {
     child: Child,
     stdin: Box<dyn Write + Send>,
     stdout: Box<dyn BufRead + Send>,
-    stderr: Box<dyn BufRead + Send>,
 }
 
 impl Channel {
@@ -42,21 +41,17 @@ impl Channel {
             .args(&argv[1..])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .spawn()
             .map_err(|error| format!("ssh did not start: {error}"))?;
         let stdin = Box::new(child.stdin.take().expect("stdin is piped"));
         let stdout = Box::new(std::io::BufReader::new(
             child.stdout.take().expect("stdout is piped"),
         ));
-        let stderr = Box::new(std::io::BufReader::new(
-            child.stderr.take().expect("stderr is piped"),
-        ));
         Ok(Self {
             child,
             stdin,
             stdout,
-            stderr,
         })
     }
 
@@ -95,6 +90,14 @@ impl Drop for Channel {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+    }
+}
+
+/// The `Hello` a head opens every link with, having applied nothing.
+fn head_hello() -> Frame {
+    Frame::Hello {
+        version: FRAME_VERSION,
+        applied_seq: std::collections::BTreeMap::new(),
     }
 }
 
@@ -191,6 +194,9 @@ fn a_real_ssh_channel_survives_a_head_disappearing() {
     }
     let argv = live_argv(&target, &key, &state);
     let mut first = Channel::open(&argv).expect("the first channel starts");
+    first
+        .write(&head_hello())
+        .expect("the head says Hello first");
     let hello = first.read().expect("the node announces itself");
     assert!(
         matches!(hello, Frame::Hello { version, .. } if version == FRAME_VERSION),
@@ -204,6 +210,9 @@ fn a_real_ssh_channel_survives_a_head_disappearing() {
 
     drop(first);
     let mut second = Channel::open(&argv).expect("a second channel starts");
+    second
+        .write(&head_hello())
+        .expect("the head says Hello first");
     let hello = second.read().expect("the reattached node announces itself");
     assert!(
         matches!(hello, Frame::Hello { version, .. } if version == FRAME_VERSION),
@@ -234,13 +243,14 @@ fn a_key_outside_authorized_keys_gets_no_frame() {
     if !ssh_is_available() {
         return;
     }
-    let mut session = runner(&target, &bad, &state)
+    let (mut reader, _writer, diagnostics) = runner(&target, &bad, &state)
         .open()
-        .expect("ssh starts and is refused during authentication");
-    let answer = session.read_frame();
+        .expect("ssh starts and is refused during authentication")
+        .split();
+    let answer = reader.read_frame();
     assert!(
         answer.is_err(),
         "a key sshd refused still reached a frame: {answer:?}"
     );
-    let _ = session.wait();
+    diagnostics.watch();
 }

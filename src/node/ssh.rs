@@ -9,12 +9,6 @@
 //! waits and the clock are injected, so a test drives the link without
 //! starting `ssh` or sleeping.
 
-#![expect(
-    dead_code,
-    reason = "the head that drives the link arrives in later work"
-)]
-
-use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -23,9 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::schema::{LimitsConfig, NodeConfig};
-use crate::fleet::placement::{ConfiguredNode, Dial, FrameReader, SessionLink};
-use crate::log::{Logger, fields};
-use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, Message, Spec};
+use crate::fleet::placement::{Channel, ConfiguredNode, Dial, FrameReader, FrameWriter};
+use crate::log::{LogValue, Logger, fields};
+use crate::node::protocol::Frame;
 use crate::node::stdio::StdioLink;
 
 /// How many times a head tries to start `ssh` before giving up.
@@ -45,26 +39,20 @@ pub struct Streams {
     pub stderr: Box<dyn BufRead + Send>,
 }
 
+/// Waits for a child that gave up its pipes, and reports its exit code.
+pub type Reap = Box<dyn FnOnce() -> std::io::Result<Option<i32>> + Send>;
+
 /// One child process behind the link.
 ///
 /// Tests implement this with memory buffers; the head implements it with an
 /// operating system process and the same three pipes.
 pub trait Process: Send {
-    /// The child's write pipe.
-    fn stdin(&mut self) -> &mut dyn Write;
-    /// The child's frame stream.
-    fn stdout(&mut self) -> &mut dyn BufRead;
-    /// The child's diagnostics stream.
-    fn stderr(&mut self) -> &mut dyn BufRead;
-    /// Waits for the child and reports its exit code, when it had one.
-    fn wait(&mut self) -> std::io::Result<Option<i32>>;
-    /// Takes the three pipes so a reader and a writer can own them separately.
+    /// Takes the three pipes so a reader and a writer can own them separately,
+    /// with what reaps the child once it exits.
     ///
-    /// A byte relay must read and write at once, so one thread cannot own the
-    /// process through `&mut self`. A test that never splits keeps the default.
-    fn take_streams(self: Box<Self>) -> Option<Streams> {
-        None
-    }
+    /// A link must read and write at once, so the pipes are owned apart
+    /// rather than borrowed through the process.
+    fn take_streams(self: Box<Self>) -> (Streams, Reap);
 }
 
 /// Starts a process from its command line. Injected so tests start no binary.
@@ -82,46 +70,12 @@ struct SystemProcess {
 }
 
 impl Process for SystemProcess {
-    fn stdin(&mut self) -> &mut dyn Write {
-        &mut *self.streams.stdin
-    }
-
-    fn stdout(&mut self) -> &mut dyn BufRead {
-        &mut *self.streams.stdout
-    }
-
-    fn stderr(&mut self) -> &mut dyn BufRead {
-        &mut *self.streams.stderr
-    }
-
-    fn wait(&mut self) -> std::io::Result<Option<i32>> {
-        self.child.wait().map(|status| status.code())
-    }
-
-    fn take_streams(self: Box<Self>) -> Option<Streams> {
-        Some(self.streams)
-    }
-}
-
-impl Process for Box<dyn Process> {
-    fn stdin(&mut self) -> &mut dyn Write {
-        (**self).stdin()
-    }
-
-    fn stdout(&mut self) -> &mut dyn BufRead {
-        (**self).stdout()
-    }
-
-    fn stderr(&mut self) -> &mut dyn BufRead {
-        (**self).stderr()
-    }
-
-    fn wait(&mut self) -> std::io::Result<Option<i32>> {
-        (**self).wait()
-    }
-
-    fn take_streams(self: Box<Self>) -> Option<Streams> {
-        (*self).take_streams()
+    fn take_streams(self: Box<Self>) -> (Streams, Reap) {
+        let mut child = self.child;
+        (
+            self.streams,
+            Box::new(move || child.wait().map(|status| status.code())),
+        )
     }
 }
 
@@ -227,13 +181,6 @@ pub enum SshError {
         /// Why the last attempt failed.
         detail: String,
     },
-    /// A frame could not be read or written, or the child failed to wait.
-    Io {
-        /// The node whose channel failed.
-        node: String,
-        /// What the stream reported.
-        detail: String,
-    },
 }
 
 impl fmt::Display for SshError {
@@ -248,7 +195,6 @@ impl fmt::Display for SshError {
                 f,
                 "ssh to {node} failed after {attempts} attempts: {detail}"
             ),
-            Self::Io { node, detail } => write!(f, "the channel to {node} failed: {detail}"),
         }
     }
 }
@@ -290,6 +236,7 @@ impl SshRunner {
     /// # Errors
     ///
     /// Returns the reason the node address cannot name a destination.
+    #[cfg(test)]
     pub fn with_seams(
         node: NodeConfig,
         state_dir: &str,
@@ -324,15 +271,10 @@ impl SshRunner {
     }
 
     /// The command line used on every attempt.
+    #[cfg(test)]
     #[must_use]
     pub fn argv(&self) -> &[String] {
         &self.argv
-    }
-
-    /// The number of times this runner will try to start `ssh`.
-    #[must_use]
-    pub fn max_attempts(&self) -> u32 {
-        self.max_attempts
     }
 
     /// Starts one `ssh` process, retrying at most `max_attempts` times.
@@ -340,7 +282,7 @@ impl SshRunner {
     /// # Errors
     ///
     /// Returns the last start failure once the retry bound is reached.
-    pub fn open(&self) -> Result<SshSession<Box<dyn Process>>, SshError> {
+    pub fn open(&self) -> Result<SshSession, SshError> {
         let started = (self.clock)();
         let mut attempts = 0;
         loop {
@@ -385,17 +327,17 @@ impl SshRunner {
     }
 }
 
-/// One framed conversation over a pinned `ssh` channel.
-pub struct SshSession<P: Process> {
-    process: P,
+/// One started `ssh` channel, before it is split into its halves.
+pub struct SshSession {
+    process: Box<dyn Process>,
     node: String,
     known_hosts: PathBuf,
     log: Logger,
 }
 
-impl<P: Process> SshSession<P> {
-    /// Wraps a started process in a frame session.
-    pub fn new(process: P, node: String, known_hosts: PathBuf, log: Logger) -> Self {
+impl SshSession {
+    /// Wraps a started process.
+    pub fn new(process: Box<dyn Process>, node: String, known_hosts: PathBuf, log: Logger) -> Self {
         Self {
             process,
             node,
@@ -404,84 +346,106 @@ impl<P: Process> SshSession<P> {
         }
     }
 
-    /// Reads one frame from the channel.
+    /// Splits the channel so a reader can wait while the writer stays free.
     ///
-    /// # Errors
-    ///
-    /// Returns the reason the frame could not be read.
-    pub fn read_frame(&mut self) -> Result<Frame, SshError> {
-        let mut link = StdioLink::new(self.process.stdout(), Vec::new());
-        link.read_frame().map_err(|error| SshError::Io {
-            node: self.node.clone(),
-            detail: error,
-        })
-    }
-
-    /// Writes one frame to the channel.
-    ///
-    /// # Errors
-    ///
-    /// Returns the reason the write failed.
-    pub fn write_frame(&mut self, frame: &Frame) -> Result<(), SshError> {
-        let mut link = StdioLink::new(std::io::empty(), self.process.stdin());
-        link.write_frame(frame).map_err(|error| SshError::Io {
-            node: self.node.clone(),
-            detail: error,
-        })
-    }
-
-    /// Sends what the child wrote to standard error to the daemon logger.
-    ///
-    /// Standard error is drained at the end of a conversation, never into a
-    /// frame, so a line from `ssh` cannot be read as a frame from the node.
-    pub fn drain_stderr(&mut self) {
-        let node = self.node.as_str();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match self.process.stderr().read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let line = line.trim_end().to_owned();
-                    if line.contains("Host key verification failed")
-                        || line.contains("host key is known")
-                    {
-                        self.log.error(
-                            "ssh does not know this node's host key; add it to the errand \
-                             known_hosts file, for example from ssh-keyscan checked out of band",
-                            &fields([
-                                ("node", node.into()),
-                                ("known_hosts", self.known_hosts.display().to_string().into()),
-                                ("detail", line.into()),
-                            ]),
-                        );
-                    } else {
-                        self.log.warn(
-                            "the ssh link wrote to standard error",
-                            &fields([("node", node.into()), ("line", line.into())]),
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// Waits for the child and drains its final diagnostics.
-    ///
-    /// # Errors
-    ///
-    /// Returns the reason the child's exit could not be read.
-    pub fn wait(&mut self) -> Result<Option<i32>, SshError> {
-        let code = self.process.wait().map_err(|error| SshError::Io {
-            node: self.node.clone(),
-            detail: error.to_string(),
-        })?;
-        self.drain_stderr();
-        Ok(code)
+    /// Returns the reader, the writer and the child's diagnostics, which the
+    /// caller watches on a thread of their own.
+    #[must_use]
+    pub fn split(self) -> (SshReader, SshWriter, Diagnostics) {
+        let (streams, reap) = self.process.take_streams();
+        (
+            SshReader {
+                stdout: streams.stdout,
+                node: self.node.clone(),
+            },
+            SshWriter {
+                stdin: streams.stdin,
+                node: self.node.clone(),
+            },
+            Diagnostics {
+                stderr: streams.stderr,
+                reap,
+                node: self.node,
+                known_hosts: self.known_hosts,
+                log: self.log,
+            },
+        )
     }
 }
 
-/// Opens real ssh links for a head's placer.
+/// Logs one line `ssh` wrote to standard error.
+///
+/// An unknown host key is the failure an operator meets first, so it gets
+/// the guidance the fleet guide gives rather than ssh's own words alone.
+fn report_stderr(log: &Logger, node: &str, known_hosts: &std::path::Path, line: &str) {
+    if line.contains("Host key verification failed") || line.contains("host key is known") {
+        log.error(
+            "ssh does not know this node's host key; add it to the errand known_hosts file, \
+             for example from ssh-keyscan checked out of band",
+            &fields([
+                ("node", node.into()),
+                ("known_hosts", known_hosts.display().to_string().into()),
+                ("detail", line.into()),
+            ]),
+        );
+    } else {
+        log.warn(
+            "the ssh link wrote to standard error",
+            &fields([("node", node.into()), ("line", line.into())]),
+        );
+    }
+}
+
+/// What is left of a split channel once the reader and writer are taken:
+/// the child's diagnostics and its exit.
+pub struct Diagnostics {
+    stderr: Box<dyn BufRead + Send>,
+    reap: Reap,
+    node: String,
+    known_hosts: PathBuf,
+    log: Logger,
+}
+
+impl Diagnostics {
+    /// Logs every line the child writes to standard error, then reaps it.
+    ///
+    /// Standard error closes when `ssh` exits, so the wait that follows does
+    /// not block a live link, and no exited child is left as a zombie.
+    pub fn watch(mut self) {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match self.stderr.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => report_stderr(&self.log, &self.node, &self.known_hosts, line.trim_end()),
+            }
+        }
+        match (self.reap)() {
+            Ok(code) => self.log.info(
+                "the ssh link exited",
+                &fields([
+                    ("node", LogValue::from(self.node.as_str())),
+                    (
+                        "code",
+                        code.map_or_else(
+                            || "signal".into(),
+                            |code| LogValue::from(i64::from(code)),
+                        ),
+                    ),
+                ]),
+            ),
+            Err(error) => self.log.warn(
+                "the ssh link could not be reaped",
+                &fields([
+                    ("node", LogValue::from(self.node.as_str())),
+                    ("detail", LogValue::from(error.to_string())),
+                ]),
+            ),
+        }
+    }
+}
+
+/// Opens real ssh channels for a head.
 pub struct SshDial {
     state_dir: String,
     log: Logger,
@@ -499,7 +463,7 @@ impl SshDial {
 }
 
 impl Dial for SshDial {
-    fn dial(&self, node: &ConfiguredNode) -> Result<Box<dyn SessionLink>, String> {
+    fn dial(&self, node: &ConfiguredNode) -> Result<Channel, String> {
         let config = NodeConfig {
             name: node.name.clone(),
             address: node.address.clone(),
@@ -515,102 +479,12 @@ impl Dial for SshDial {
         let runner = SshRunner::new(config, &self.state_dir, self.log.clone())
             .map_err(|error| error.to_string())?;
         let session = runner.open().map_err(|error| error.to_string())?;
-        let (reader, writer, stderr) = session
-            .split()
-            .ok_or_else(|| format!("the ssh link to {} cannot be split", node.name))?;
-        let log = self.log.clone();
-        std::thread::spawn(move || {
-            let mut stderr = stderr;
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match stderr.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => log.warn(
-                        "the ssh link wrote to standard error",
-                        &fields([("line", line.trim_end().to_owned().into())]),
-                    ),
-                }
-            }
-        });
-        let mut link = SshLink {
-            writer,
-            reader: Some(reader),
-        };
-        link.writer
-            .write_frame(&Frame::Hello {
-                version: FRAME_VERSION,
-                applied_seq: BTreeMap::new(),
-            })
-            .map_err(|error| {
-                format!("the ssh link to {} could not say Hello: {error}", node.name)
-            })?;
-        Ok(Box::new(link))
-    }
-}
-
-/// One real ssh link, split so reads and writes do not wait on each other.
-struct SshLink {
-    writer: SshWriter,
-    reader: Option<SshReader>,
-}
-
-impl SessionLink for SshLink {
-    fn start(&mut self, thread: &str, spec: &Spec) -> Result<(), String> {
-        self.writer.write_frame(&Frame::Start {
-            version: FRAME_VERSION,
-            thread_id: thread.to_owned(),
-            spec: spec.clone(),
+        let (reader, writer, diagnostics) = session.split();
+        std::thread::spawn(move || diagnostics.watch());
+        Ok(Channel {
+            writer: Box::new(writer),
+            reader: Box::new(reader),
         })
-    }
-
-    fn reply(&mut self) -> Result<Frame, String> {
-        let reader = self
-            .reader
-            .as_mut()
-            .ok_or_else(|| "the link reader was already taken".to_owned())?;
-        loop {
-            let frame = reader.read_frame()?;
-            if !matches!(frame, Frame::Hello { .. }) {
-                return Ok(frame);
-            }
-        }
-    }
-
-    fn deliver(&mut self, thread: &str, message: &Message) -> Result<(), String> {
-        self.writer.write_frame(&Frame::Deliver {
-            version: FRAME_VERSION,
-            thread_id: thread.to_owned(),
-            message: message.clone(),
-        })
-    }
-
-    fn end(&mut self, thread: &str, cause: EndCause) -> Result<(), String> {
-        self.writer.write_frame(&Frame::End {
-            version: FRAME_VERSION,
-            thread_id: thread.to_owned(),
-            reason: cause,
-        })
-    }
-
-    fn withdraw(&mut self, thread: &str, message_id: &str) -> Result<(), String> {
-        self.writer.write_frame(&Frame::Withdraw {
-            version: FRAME_VERSION,
-            thread_id: thread.to_owned(),
-            message_id: message_id.to_owned(),
-        })
-    }
-
-    fn shutdown(&mut self) -> Result<(), String> {
-        self.writer.write_frame(&Frame::Shutdown {
-            version: FRAME_VERSION,
-        })
-    }
-
-    fn take_reader(&mut self) -> Option<Box<dyn FrameReader>> {
-        self.reader
-            .take()
-            .map(|reader| Box::new(reader) as Box<dyn FrameReader>)
     }
 }
 
@@ -633,7 +507,7 @@ impl SshReader {
     }
 }
 
-impl crate::fleet::placement::FrameReader for SshReader {
+impl FrameReader for SshReader {
     fn read(&mut self) -> Result<Frame, String> {
         self.read_frame()
     }
@@ -658,25 +532,9 @@ impl SshWriter {
     }
 }
 
-impl SshSession<Box<dyn Process>> {
-    /// Splits the channel so a reader can wait while the writer stays free.
-    ///
-    /// Returns the reader, the writer and the diagnostics stream. A process
-    /// that cannot give up its pipes, as a test double may not, returns none.
-    #[must_use]
-    pub fn split(self) -> Option<(SshReader, SshWriter, Box<dyn BufRead + Send>)> {
-        let streams = self.process.take_streams()?;
-        Some((
-            SshReader {
-                stdout: streams.stdout,
-                node: self.node.clone(),
-            },
-            SshWriter {
-                stdin: streams.stdin,
-                node: self.node,
-            },
-            streams.stderr,
-        ))
+impl FrameWriter for SshWriter {
+    fn write(&mut self, frame: &Frame) -> Result<(), String> {
+        self.write_frame(frame)
     }
 }
 
