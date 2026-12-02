@@ -130,17 +130,20 @@ fn spawn_system(argv: &[String]) -> std::io::Result<Box<dyn Process>> {
     Ok(Box::new(SystemProcess { child, streams }))
 }
 
-/// Strips the URI spelling from an address and keeps ssh's destination.
+/// Checks that an address can name an ssh destination.
+///
+/// OpenSSH accepts `ssh://[user@]host[:port]` as a destination, so the URI
+/// spelling is passed through rather than rewritten into `host:port`, which
+/// ssh would read as a hostname.
 fn destination(address: &str) -> Result<String, SshError> {
     let trimmed = address.trim();
     let bare = trimmed.strip_prefix("ssh://").unwrap_or(trimmed);
-    let bare = bare.trim_end_matches('/');
     if bare.is_empty() {
         return Err(SshError::Address {
             detail: "the node address is empty".to_owned(),
         });
     }
-    Ok(bare.to_owned())
+    Ok(trimmed.to_owned())
 }
 
 /// The command line that opens one pinned channel to a node.

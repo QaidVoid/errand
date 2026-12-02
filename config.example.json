@@ -6,7 +6,7 @@
     "nodes": [
       {
         "name": "node-one",
-        "address": "node-one.example:22",
+        "address": "ssh://node-one.example:22",
         "key": "PUT THE NODE'S PUBLIC KEY HERE",
         "limits": {
           "maxConcurrentTurns": 4,

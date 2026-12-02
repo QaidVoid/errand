@@ -171,7 +171,7 @@ fn the_argv_pins_one_ssh_channel_and_no_forwarding() {
             "/state/head/id_ed25519",
             "-o",
             "UserKnownHostsFile=/state/known_hosts",
-            "node.example",
+            "ssh://node.example",
             "errand",
             "node",
             "stdio",
@@ -206,12 +206,11 @@ fn no_forbidden_option_appears_in_the_argv() {
 }
 
 #[test]
-fn the_uri_spelling_is_stripped_from_the_destination() {
+fn the_uri_spelling_is_passed_through_to_ssh() {
     let mut named = node();
-    named.address = "ssh://node.example/".to_owned();
+    named.address = "ssh://operator@node.example:2222".to_owned();
     let argv = ssh_argv(&named, "/state").expect("an argv");
-    assert_eq!(argv[18], "node.example");
-    assert!(!argv[18].contains("ssh://"));
+    assert_eq!(argv[18], "ssh://operator@node.example:2222");
 }
 
 #[test]
