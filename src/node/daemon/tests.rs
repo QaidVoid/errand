@@ -156,7 +156,7 @@ fn start(thread: &str) -> Frame {
 async fn attaching_announces_the_node_and_its_limits() {
     let ops = Arc::new(FakeOps::default());
     let node = daemon(Arc::clone(&ops));
-    let (frames, queues) = node.attach(BTreeMap::new());
+    let (frames, queues, _) = node.attach(BTreeMap::new());
 
     assert!(queues.is_empty());
     assert_eq!(
@@ -198,9 +198,9 @@ async fn an_unknown_provider_is_refused_before_a_session_starts() {
 async fn an_admitted_start_reports_a_session_and_hands_its_queue_to_the_writer() {
     let ops = Arc::new(FakeOps::default());
     let node = daemon(Arc::clone(&ops));
-    node.attach(BTreeMap::new());
+    let (_, _, generation) = node.attach(BTreeMap::new());
     let (writer, mut added) = tokio::sync::mpsc::unbounded_channel();
-    node.set_writer(Some(writer));
+    node.set_writer(generation, writer);
 
     let answer = node
         .handle(start("thread-1"))
@@ -253,7 +253,7 @@ async fn a_link_that_is_replaced_keeps_its_sessions() {
         .await
         .expect("the session starts");
 
-    let (frames, queues) = node.attach(BTreeMap::new());
+    let (frames, queues, _) = node.attach(BTreeMap::new());
     assert_eq!(queues.len(), 1);
     assert_eq!(queues[0].0, "thread-1");
     assert!(matches!(frames[0], Frame::Hello { .. }));
@@ -370,4 +370,30 @@ async fn a_head_closing_its_link_leaves_sessions_running() {
     assert!(answer.is_empty());
     assert!(ops.ended.lock().expect("the ended lock").is_empty());
     assert_eq!(ops.sessions(), ["thread-1"]);
+}
+
+/// A handler of a link that was replaced may finish late. Clearing its
+/// writer then must not take the newer link's writer away.
+#[tokio::test]
+async fn a_replaced_link_cannot_clear_the_new_links_writer() {
+    let ops = Arc::new(FakeOps::default());
+    let node = daemon(Arc::clone(&ops));
+    let (_, _, old) = node.attach(BTreeMap::new());
+    let (stale, _stale_added) = tokio::sync::mpsc::unbounded_channel();
+    node.set_writer(old, stale);
+    let (_, _, new) = node.attach(BTreeMap::new());
+    let (writer, mut added) = tokio::sync::mpsc::unbounded_channel();
+    node.set_writer(new, writer);
+
+    node.clear_writer(old);
+    let (late, _late_added) = tokio::sync::mpsc::unbounded_channel();
+    node.set_writer(old, late);
+    node.handle(start("thread-1"))
+        .await
+        .expect("the session starts");
+
+    let (thread, _) = added
+        .try_recv()
+        .expect("the new link's writer got the queue");
+    assert_eq!(thread, "thread-1");
 }

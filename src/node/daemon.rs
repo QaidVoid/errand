@@ -202,6 +202,14 @@ pub struct NodeDaemonOptions {
 
 struct State {
     applied_seq: BTreeMap<String, u64>,
+    /// Counts links, so a link that was replaced can tell it is stale.
+    generation: u64,
+}
+
+/// The writer of one link, and which link it belongs to.
+struct Writer {
+    generation: u64,
+    additions: UnboundedSender<(String, LinkQueue)>,
 }
 
 /// The persistent control runtime of one node.
@@ -212,7 +220,7 @@ struct State {
 pub struct NodeDaemon {
     options: NodeDaemonOptions,
     state: Mutex<State>,
-    writer: Mutex<Option<UnboundedSender<(String, LinkQueue)>>>,
+    writer: Mutex<Option<Writer>>,
 }
 
 impl NodeDaemon {
@@ -223,6 +231,7 @@ impl NodeDaemon {
             options,
             state: Mutex::new(State {
                 applied_seq: BTreeMap::new(),
+                generation: 0,
             }),
             writer: Mutex::new(None),
         }
@@ -232,16 +241,17 @@ impl NodeDaemon {
     ///
     /// The returned frames are the node's `Hello`. The returned queues are
     /// the sessions already running, which the caller hands to its writer
-    /// before live events arrive. A previously attached link is replaced:
-    /// the caller closes it before this call. The first `Heartbeat` follows
-    /// the head's first start or delivery, so placement sees the answer to
-    /// its own start rather than an attach-time heartbeat.
+    /// before live events arrive. The returned number names this link, so
+    /// its handler can register and later clear its writer without touching
+    /// a newer link's. A previously attached link is replaced: the caller
+    /// closes it before this call.
     pub fn attach(
         &self,
         applied_seq: BTreeMap<String, u64>,
-    ) -> (Vec<Frame>, Vec<(String, LinkQueue)>) {
+    ) -> (Vec<Frame>, Vec<(String, LinkQueue)>, u64) {
         let mut state = self.state.lock().expect("the daemon state lock");
         state.applied_seq = applied_seq;
+        state.generation += 1;
         let queues: Vec<(String, LinkQueue)> = self
             .options
             .ops
@@ -250,12 +260,31 @@ impl NodeDaemon {
             .filter_map(|thread| self.options.ops.queue(&thread).map(|queue| (thread, queue)))
             .collect();
         let frames = vec![Self::hello(&state.applied_seq)];
-        (frames, queues)
+        (frames, queues, state.generation)
     }
 
-    /// Registers the writer this link's live events go to.
-    pub fn set_writer(&self, writer: Option<UnboundedSender<(String, LinkQueue)>>) {
-        *self.writer.lock().expect("the writer lock") = writer;
+    /// Registers the writer link `generation`'s live events go to.
+    ///
+    /// A link that was replaced since it attached registers nothing.
+    pub fn set_writer(&self, generation: u64, additions: UnboundedSender<(String, LinkQueue)>) {
+        let state = self.state.lock().expect("the daemon state lock");
+        if state.generation == generation {
+            *self.writer.lock().expect("the writer lock") = Some(Writer {
+                generation,
+                additions,
+            });
+        }
+    }
+
+    /// Drops link `generation`'s writer, unless a newer link holds the slot.
+    pub fn clear_writer(&self, generation: u64) {
+        let mut writer = self.writer.lock().expect("the writer lock");
+        if writer
+            .as_ref()
+            .is_some_and(|current| current.generation == generation)
+        {
+            *writer = None;
+        }
     }
 
     /// Reads one frame from the head and returns the frames to answer with.
@@ -417,7 +446,7 @@ impl NodeDaemon {
     /// skips every sequence it has sent.
     fn add_queue(&self, thread_id: String, queue: LinkQueue) {
         if let Some(writer) = self.writer.lock().expect("the writer lock").as_ref() {
-            let _ = writer.send((thread_id, queue));
+            let _ = writer.additions.send((thread_id, queue));
         }
     }
 
