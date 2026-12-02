@@ -11,13 +11,7 @@ use crate::session::event::{
 };
 
 /// Placeholder values carrying the markers the link must never see.
-const MARKERS: [&str; 5] = [
-    "secret-token",
-    "sk-key",
-    "https://",
-    "authorization",
-    "egress",
-];
+const MARKERS: [&str; 4] = ["secret-token", "sk-key", "authorization", "egress"];
 
 fn spec() -> Spec {
     Spec {
@@ -25,6 +19,9 @@ fn spec() -> Spec {
         model: "model".to_owned(),
         provider: "provider".to_owned(),
         initial_prompt: "prompt".to_owned(),
+        author_id: "owner".to_owned(),
+        author_name: Some("OctoCat".to_owned()),
+        attachments: Vec::new(),
     }
 }
 
@@ -191,6 +188,28 @@ fn frames() -> Vec<Frame> {
             thread_id: "thread".to_owned(),
             reason: super::RejectReason::UnknownProvider,
         },
+        Frame::Deliver {
+            version: FRAME_VERSION,
+            thread_id: "thread".to_owned(),
+            message: super::Message {
+                id: "message".to_owned(),
+                author_id: "owner".to_owned(),
+                author_name: Some("OctoCat".to_owned()),
+                content: "again".to_owned(),
+                attachments: vec![super::Attachment {
+                    id: "file".to_owned(),
+                    name: "note.txt".to_owned(),
+                    url: "https://cdn.example/note.txt".to_owned(),
+                    size: 4,
+                    content_type: Some("text/plain".to_owned()),
+                }],
+            },
+        },
+        Frame::End {
+            version: FRAME_VERSION,
+            thread_id: "thread".to_owned(),
+            reason: super::EndCause::ThreadArchived,
+        },
         Frame::Hello {
             version: FRAME_VERSION,
             applied_seq: BTreeMap::from([("thread".to_owned(), 7)]),
@@ -254,6 +273,13 @@ fn allowed_keys() -> &'static [&'static str] {
         "model",
         "provider",
         "initialPrompt",
+        "authorId",
+        "authorName",
+        "attachments",
+        "content",
+        "contentType",
+        "url",
+        "message",
         "reason",
         "appliedSeq",
         "thread",
@@ -381,8 +407,7 @@ fn no_frame_can_carry_a_secret_or_a_route() {
                 || key.eq_ignore_ascii_case("mode")
                 || key.contains("credential")
                 || key.contains("token")
-                || key.contains("header")
-                || key.contains("url")),
+                || key.contains("header")),
             "a frame exposed a route or egress setting: {bytes}"
         );
     }

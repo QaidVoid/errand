@@ -193,26 +193,6 @@ pub fn stream_sink(level: LogLevel, line: &str) {
     }
 }
 
-/// Writes every line to stderr, whatever its level.
-///
-/// A process whose stdout carries machine-readable frames uses this sink so
-/// that a log line cannot be mistaken for a frame.
-fn write_stderr(_level: LogLevel, line: &str) {
-    use std::io::Write;
-
-    let line = format!("{line}\n");
-    let _ = std::io::stderr().write_all(line.as_bytes());
-}
-
-/// The one sink shared by loggers that must not write to stdout.
-static STDERR_SINK: std::sync::OnceLock<Sink> = std::sync::OnceLock::new();
-
-/// The shared stderr sink, so a caller can tell whether a logger is bound to
-/// it without writing a line.
-pub fn stderr_sink() -> Sink {
-    Arc::clone(STDERR_SINK.get_or_init(|| Arc::new(write_stderr)))
-}
-
 /// A logger, optionally bound to fields it repeats on every line.
 #[derive(Clone)]
 pub struct Logger {
@@ -242,14 +222,6 @@ impl Logger {
     /// building one that would not.
     pub fn enabled(&self, level: LogLevel) -> bool {
         level <= self.max
-    }
-
-    /// Whether this logger writes to the given sink.
-    ///
-    /// A process that hands stdout to a frame stream uses this to check that
-    /// its logger cannot write a line there before it starts.
-    pub fn uses_sink(&self, sink: &Sink) -> bool {
-        Arc::ptr_eq(&self.sink, sink)
     }
 
     fn emit(&self, level: LogLevel, message: &str, fields: &LogFields) {

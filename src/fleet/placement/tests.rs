@@ -64,6 +64,9 @@ fn spec() -> Spec {
         model: "model".to_owned(),
         provider: "provider".to_owned(),
         initial_prompt: "hello".to_owned(),
+        author_id: "owner".to_owned(),
+        author_name: Some("OctoCat".to_owned()),
+        attachments: Vec::new(),
     }
 }
 

@@ -360,6 +360,29 @@ impl ViewFanOut {
         self.inner.lock().expect("the view fan-out lock").state()
     }
 
+    /// The recorded events at or after `from_seq`, read from the sequenced log.
+    ///
+    /// A node replays a session's history from this, so a link that was away
+    /// receives every event it missed without depending on memory.
+    #[must_use]
+    pub fn records_from(&self, from_seq: u64) -> Vec<EventRecord> {
+        let Some(event_log) = &self.event_log else {
+            return Vec::new();
+        };
+        let owner = event_log.lock().expect("the event log lock");
+        owner.from_seq(from_seq)
+    }
+
+    /// The highest sequence the sequenced log holds, or zero when it is empty.
+    #[must_use]
+    pub fn last_seq(&self) -> u64 {
+        let Some(event_log) = &self.event_log else {
+            return 0;
+        };
+        let owner = event_log.lock().expect("the event log lock");
+        owner.last_seq()
+    }
+
     /// Everything kept for replay, oldest first.
     #[allow(
         dead_code,

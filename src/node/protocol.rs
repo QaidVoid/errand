@@ -20,6 +20,51 @@ use crate::session::event::SessionEvent;
 /// The version written into every new frame.
 pub const FRAME_VERSION: u8 = 1;
 
+/// One attached file, as metadata the node fetches itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Attachment {
+    /// The chat service's own id for the file.
+    pub id: String,
+    /// The name the sender's file had.
+    pub name: String,
+    /// Where to fetch it from, which the service signs and expires.
+    pub url: String,
+    /// How large the service says it is, in bytes.
+    pub size: u64,
+    /// What the service believes it is, when it says.
+    pub content_type: Option<String>,
+}
+
+/// One message to deliver to an existing session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    /// The message's own id, as the head names it.
+    pub id: String,
+    /// Who sent it.
+    pub author_id: String,
+    /// Their display name, when the head had one.
+    pub author_name: Option<String>,
+    /// What was said.
+    pub content: String,
+    /// Files the message carried, as metadata the node fetches.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+}
+
+/// Why a session was ended from the head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EndCause {
+    /// Somebody stopped the session.
+    Stopped,
+    /// The thread it belonged to was archived or deleted.
+    ThreadArchived,
+    /// The head is shutting down.
+    Shutdown,
+}
+
 /// What a session is started with, as the node needs to see it.
 ///
 /// The provider here is a name the node looks up in its own routes. It is not
@@ -35,6 +80,15 @@ pub struct Spec {
     pub provider: String,
     /// The first thing said to the session.
     pub initial_prompt: String,
+    /// Who asked for the session.
+    #[serde(default)]
+    pub author_id: String,
+    /// Their display name, when the head had one.
+    #[serde(default)]
+    pub author_name: Option<String>,
+    /// Files the opening message carried, as metadata the node fetches.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
 }
 
 /// The capacity a node says it can carry, as plain counts.
@@ -76,6 +130,10 @@ pub enum RejectReason {
     NonProxyEgress,
     /// The node has no room for another session.
     AtCapacity,
+    /// The thread has no live or resumable session.
+    NoSession,
+    /// The session runtime refused for a reason of its own.
+    Refused,
 }
 
 /// Why a range of a session's events cannot be replayed.
@@ -172,6 +230,24 @@ pub enum Frame {
         thread_id: String,
         /// What the session starts with.
         spec: Spec,
+    },
+    /// Delivers a message to an existing thread.
+    Deliver {
+        /// The format version of this frame.
+        version: u8,
+        /// The thread the message belongs to.
+        thread_id: String,
+        /// What to deliver.
+        message: Message,
+    },
+    /// Ends a thread's session.
+    End {
+        /// The format version of this frame.
+        version: u8,
+        /// The thread whose session ends.
+        thread_id: String,
+        /// Why it ended.
+        reason: EndCause,
     },
     /// Refuses a start, with the reason the node found.
     Rejected {

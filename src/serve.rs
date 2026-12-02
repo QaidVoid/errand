@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use futures_util::future::join_all;
 use serenity::client::Context;
@@ -61,6 +62,11 @@ use crate::log::{LogValue, Logger, fields};
 use crate::log::{chained, now_ms};
 use crate::memory::store::MemoryStore;
 use crate::net::public_address::{LOOKUP_TIMEOUT, NoAddress, public_addresses};
+use crate::node::daemon::{Admission, NodeDaemon, NodeDaemonOptions, PollSource, SessionOps};
+use crate::node::protocol::Limits;
+use crate::node::runtime::{NodeThreads, SessionManagerOps};
+use crate::node::server as node_server;
+use crate::node::socket;
 use crate::provider::discover::{Catalog, Outcome, discover};
 use crate::provider::gateway::fetch_gateway_usage;
 use crate::provider::images::{Drawn, Endpoint as ImageEndpoint, HttpPost as HttpImagePost, draw};
@@ -1564,7 +1570,7 @@ async fn run(
     let issue_threads = config
         .forge
         .as_ref()
-        .filter(|forge| forge.trigger.is_some())
+        .filter(|forge| forge.trigger.is_some() && config.role != Role::Node)
         .map(|forge| {
             Arc::new(IssueThreads {
                 kind: forge.kind,
@@ -1756,12 +1762,17 @@ async fn run(
                     log.clone(),
                 ))
             });
-    let threads: Arc<dyn ThreadFactory> = match &issue_router {
-        Some(router) => Arc::clone(router) as Arc<dyn ThreadFactory>,
-        None => match chat_threads {
-            Some(ref threads) => Arc::clone(threads) as Arc<dyn ThreadFactory>,
-            None => Arc::new(NoThreads) as Arc<dyn ThreadFactory>,
-        },
+    let node_threads = (config.role == Role::Node).then(|| Arc::new(NodeThreads::new()));
+    let threads: Arc<dyn ThreadFactory> = if let Some(node_threads) = &node_threads {
+        Arc::clone(node_threads) as Arc<dyn ThreadFactory>
+    } else {
+        match &issue_router {
+            Some(router) => Arc::clone(router) as Arc<dyn ThreadFactory>,
+            None => match chat_threads {
+                Some(ref threads) => Arc::clone(threads) as Arc<dyn ThreadFactory>,
+                None => Arc::new(NoThreads) as Arc<dyn ThreadFactory>,
+            },
+        }
     };
 
     let (reply_in_channel, reply_with_file) = reply_callbacks(
@@ -1891,6 +1902,50 @@ async fn run(
         };
     }
     collect_cold_sessions(Arc::clone(&daemon), live.clone(), log.clone());
+    let node_server = if let Some(node_threads) = &node_threads {
+        let ops: Arc<dyn SessionOps> = Arc::new(SessionManagerOps::new(
+            daemon.sessions(),
+            Arc::clone(node_threads),
+            log.clone(),
+        ));
+        let node_daemon = Arc::new(NodeDaemon::new(NodeDaemonOptions {
+            node: std::env::var("HOSTNAME").unwrap_or_else(|_| "node".to_owned()),
+            ops: Arc::clone(&ops),
+            limits: Limits {
+                max_concurrent_turns: config.limits.max_concurrent_turns,
+                max_live_sessions: config.limits.max_live_sessions,
+                max_queue_length: config.limits.max_queue_length,
+            },
+            provider429: provider429.clone(),
+            chat_429: crate::chat::budget::ResponseCounter::default(),
+            identifies: Arc::new(AtomicU64::new(0)),
+            poll: PollSource::default(),
+            admission: Arc::new(Admission::from_config(config)),
+            log: log.clone(),
+        }));
+        let listener = match socket::listen(&config.state_dir, log) {
+            Ok(listener) => listener,
+            Err(error) => {
+                log.error(&error, &fields([]));
+                return Exit::Refused;
+            }
+        };
+        log.info(
+            "the node listens for one head",
+            &fields([(
+                "socket",
+                LogValue::from(node_server::served_path(&config.state_dir)),
+            )]),
+        );
+        Some(tokio::spawn(node_server::serve(
+            listener,
+            node_daemon,
+            ops,
+            log.clone(),
+        )))
+    } else {
+        None
+    };
     if let Some(forge) = config.forge.as_ref() {
         if forge.kind == crate::config::schema::ForgeKind::Github && forge.app.is_none() {
             log.warn(
@@ -2098,6 +2153,9 @@ async fn run(
     }
     if let Some(web) = &web {
         web.stop();
+    }
+    if let Some(task) = node_server {
+        task.abort();
     }
     daemon.shutdown().await;
     lock.release();

@@ -506,54 +506,20 @@ async fn node_retire(args: &[String], env: &Vars, level: LogLevel) -> Result<i32
     Ok(code)
 }
 
-/// Runs the node's framed standard-input and output bridge.
+/// Runs the node's standard-input and output relay.
 ///
-/// The logger is bound to stderr before the link starts, so every line a node
-/// writes stays off the frame stream. The startup check refuses to run if a
-/// log line could land on stdout.
-fn node_stdio(level: LogLevel) -> Result<i32, ConfigError> {
-    use crate::log::stderr_sink;
-    use crate::node::protocol::{FRAME_VERSION, Frame};
-    use crate::node::stdio::{StdioLink, check_frame_stream, frame_logger};
-
-    let log = frame_logger(level, stderr_sink());
-    if let Err(error) = check_frame_stream(level, &log) {
-        eprintln!("cannot start the node frame stream: {error}");
-        return Ok(Exit::Refused.code());
-    }
-    let stdin = std::io::stdin().lock();
-    let stdout = std::io::stdout().lock();
-    let mut link = StdioLink::new(stdin, stdout);
-    if let Err(error) = link.write_frame(&Frame::Hello {
-        version: FRAME_VERSION,
-        applied_seq: BTreeMap::new(),
-    }) {
-        log.error(
-            "the node could not announce itself",
-            &fields([("detail", LogValue::from(error))]),
-        );
-        return Ok(Exit::Failed.code());
-    }
-    loop {
-        match link.read_frame() {
-            Ok(Frame::Shutdown { .. }) => return Ok(Exit::Served.code()),
-            Ok(frame) => {
-                let tag = serde_json::to_value(&frame)
-                    .ok()
-                    .and_then(|value| value["type"].as_str().map(str::to_owned))
-                    .unwrap_or_default();
-                log.info(
-                    "the node ignored a frame it cannot act on yet",
-                    &fields([("type", LogValue::from(tag))]),
-                );
-            }
-            Err(error) => {
-                log.error(
-                    "the node frame stream ended",
-                    &fields([("detail", LogValue::from(error))]),
-                );
-                return Ok(Exit::Failed.code());
-            }
+/// The forced command parses nothing: it connects to the node daemon's socket
+/// and copies bytes both ways until either side closes. A missing socket is
+/// one line naming the path, so a head sees why no session started.
+fn node_stdio(env: &Vars, level: LogLevel) -> Result<i32, ConfigError> {
+    let log = logger(level);
+    let (_path, config, warnings) = load(env)?;
+    say_warnings(&warnings, &log);
+    match crate::node::socket::relay(&config.state_dir) {
+        Ok(()) => Ok(Exit::Served.code()),
+        Err(error) => {
+            eprintln!("{error}");
+            Ok(Exit::Failed.code())
         }
     }
 }
@@ -568,7 +534,7 @@ async fn dispatch(mut args: Vec<String>, env: Vars) -> Result<i32, ConfigError> 
         "run" => Ok(run(&env, level).await),
         "fleet" if is_fleet_status(&args) => fleet_status(&env, level),
         "threads" => threads(&args[1..], &env, level).await,
-        "node" if is_node_stdio(&args) => node_stdio(level),
+        "node" if is_node_stdio(&args) => node_stdio(&env, level),
         "node" if is_node_retire(&args) => node_retire(&args, &env, level).await,
         "help" | "--help" => {
             println!("{}", usage(&env));

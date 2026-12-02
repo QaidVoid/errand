@@ -26,7 +26,7 @@ use crate::sandbox::backend::{
     CapabilityReport, Orphan, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
 };
 use crate::session::event::{EndReason, NoticeLevel, SessionEvent};
-use crate::session::event_log::{EventLog, RealFiles};
+use crate::session::event_log::{EventLog, EventRecord, RealFiles};
 use crate::session::github::transcript_link;
 use crate::session::ids::{TOKEN_LENGTH, session_token};
 use crate::session::model::{
@@ -471,6 +471,35 @@ impl SessionManager {
         self.sessions()
             .into_iter()
             .find(|session| session.id() == session_id)
+    }
+
+    /// The recorded events at or after `from_seq` for one live thread.
+    ///
+    /// The sequenced log is the durable record a node replays from. A thread
+    /// with no live session has no log in memory; it is read after the
+    /// session is resumed.
+    #[must_use]
+    pub fn records_from(&self, thread_id: &str, from_seq: u64) -> Vec<EventRecord> {
+        self.fan_out_for(thread_id)
+            .map_or_else(Vec::new, |fan_out| fan_out.records_from(from_seq))
+    }
+
+    /// The highest sequence recorded for a live thread, or zero.
+    #[must_use]
+    pub fn last_seq(&self, thread_id: &str) -> u64 {
+        self.fan_out_for(thread_id)
+            .map_or(0, |fan_out| fan_out.last_seq())
+    }
+
+    /// The fan-out a live thread reports through.
+    fn fan_out_for(&self, thread_id: &str) -> Option<Arc<ViewFanOut>> {
+        let session = self.for_thread(thread_id)?;
+        self.state
+            .views
+            .lock()
+            .expect("the views map lock")
+            .get(session.id())
+            .cloned()
     }
 
     /// Whether a turn is running for the named live session.

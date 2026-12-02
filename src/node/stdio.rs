@@ -7,7 +7,6 @@
 
 use std::io::{BufRead, Write};
 
-use crate::log::{LogFields, LogLevel, Logger, Sink, stderr_sink};
 use crate::node::protocol::Frame;
 
 /// A framed link over a line-oriented reader and writer.
@@ -68,42 +67,6 @@ where
         }
         serde_json::from_str(line.trim()).map_err(|error| error.to_string())
     }
-}
-
-/// Builds the logger a node uses while its stdout carries frames.
-///
-/// The sink is injected so a test can read the lines instead of a stream.
-pub fn frame_logger(max: LogLevel, sink: Sink) -> Logger {
-    Logger::new(LogFields::new(), sink).up_to(max)
-}
-
-/// Checks that a logger writes every level to the stderr sink.
-///
-/// The check runs before the bridge starts, so a logger that would put a line
-/// on stdout is refused before it can corrupt a frame. A test can pass a
-/// logger bound to an injected sink and check that no line reaches the frame
-/// writer.
-///
-/// # Errors
-///
-/// Returns the reason the logger cannot keep the frame stream clean.
-pub fn check_frame_stream(max: LogLevel, log: &Logger) -> Result<(), String> {
-    if !log.uses_sink(&stderr_sink()) {
-        return Err("the node logger does not write to stderr".to_owned());
-    }
-    for level in [
-        LogLevel::Error,
-        LogLevel::Warn,
-        LogLevel::Info,
-        LogLevel::Debug,
-        LogLevel::Trace,
-        LogLevel::Wire,
-    ] {
-        if level <= max && !log.enabled(level) {
-            return Err(format!("the logger refuses {level:?} lines"));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

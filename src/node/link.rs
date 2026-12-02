@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use tokio::sync::Notify;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::node::protocol::FRAME_VERSION;
 use crate::node::protocol::Frame;
@@ -180,6 +181,7 @@ impl LinkWriter {
     }
 
     /// How many sessions are registered.
+    #[cfg(test)]
     #[must_use]
     pub fn session_count(&self) -> usize {
         self.queues.len()
@@ -195,8 +197,32 @@ impl LinkWriter {
     /// # Errors
     ///
     /// Returns the reason a frame could not be written.
+    #[cfg(test)]
     pub async fn run(&mut self, sink: &mut dyn FrameSink) -> Result<(), String> {
+        self.run_with(sink, None).await
+    }
+
+    /// Drains ready queues and also accepts sessions added while it runs.
+    ///
+    /// A node link starts with the sessions already running and gains one
+    /// each time the head starts another. The receiver carries those queues
+    /// to the same writer, so no second task ever writes a frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason a frame could not be written.
+    pub async fn run_with(
+        &mut self,
+        sink: &mut dyn FrameSink,
+        commands: Option<&mut UnboundedReceiver<(String, LinkQueue)>>,
+    ) -> Result<(), String> {
+        let mut commands = commands;
         loop {
+            if let Some(receiver) = commands.as_deref_mut() {
+                while let Ok((thread_id, queue)) = receiver.try_recv() {
+                    self.add(thread_id, queue);
+                }
+            }
             let ids: Vec<String> = self.queues.keys().cloned().collect();
             let mut sent_any = false;
             for thread_id in ids {
@@ -228,6 +254,18 @@ impl LinkWriter {
             }
             if sent_any {
                 tokio::task::yield_now().await;
+            } else if let Some(receiver) = commands.as_deref_mut() {
+                let wake = {
+                    let waiting = self.wait_for_work();
+                    tokio::pin!(waiting);
+                    tokio::select! {
+                        () = &mut waiting => None,
+                        command = receiver.recv() => command,
+                    }
+                };
+                if let Some((thread_id, queue)) = wake {
+                    self.add(thread_id, queue);
+                }
             } else {
                 self.wait_for_work().await;
             }
