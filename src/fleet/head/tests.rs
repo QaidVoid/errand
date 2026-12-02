@@ -836,8 +836,13 @@ async fn closing_a_thread_ends_its_session_and_frees_its_slot() {
     let fleet = fleet(&[("build-1", 1)]);
     let harness = harness(&fleet, Nodes::with(&[]));
     harness.start("m-1").await;
+    assert!(
+        harness.head.places("thread-m-1"),
+        "the forge sees the thread answered"
+    );
 
     harness.head.thread_closed("thread-m-1").await;
+    assert!(!harness.head.places("thread-m-1"));
     harness.start("m-2").await;
 
     let frames = harness.nodes.received("build-1");

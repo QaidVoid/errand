@@ -188,6 +188,12 @@ impl Head {
         shared.ping();
     }
 
+    /// Whether a thread has a session this head placed on a node.
+    #[must_use]
+    pub fn places(&self, thread_id: &str) -> bool {
+        self.shared.lock().threads.contains_key(thread_id)
+    }
+
     /// Handles one message the gateway admitted.
     pub async fn handle(&self, raw: RawMessage, decision: InboundDecision) {
         if let InboundDecision::Ignore { .. } = decision {

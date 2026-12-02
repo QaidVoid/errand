@@ -26,6 +26,7 @@ use crate::chat::gateway::{GIVE_UP_AFTER_MS, GIVE_UP_POLL_MS, Gateway, GatewayHa
 use crate::chat::gateway_budget::{
     HttpGatewayFetch, Refusal as BudgetRefusal, check as check_gateway_budget,
 };
+use crate::chat::inbound::{InboundDecision, RawMessage};
 use crate::chat::pager::Pager;
 use crate::chat::render::{
     MESSAGE_LIMIT, models_refreshed, split_message, usage_card, when_relative, when_relative_plain,
@@ -124,17 +125,28 @@ pub const MEMORY_FILENAME: &str = "memory.db";
 /// How long the chat service has to answer a login.
 const READY_TIMEOUT_MS: u64 = 30_000;
 
+/// Whether a chat thread still has a session that answers it.
+type Answers = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Hands one message heard on the forge to whatever runs the sessions.
+type HandleHeard = Arc<
+    dyn Fn(RawMessage, InboundDecision) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
+>;
+
 /// Starts hearing what is said to the bot on the forge, for as long as the
 /// daemon runs.
 ///
 /// Whose token it is decides whose mentions count, so the login is asked for
 /// first. A token that cannot say whose it is leaves the forge unheard, and
 /// the log says so, rather than stopping a daemon that still serves the chat.
+/// A combined daemon hands what it hears to its own sessions, and a head to
+/// the nodes it places them on.
 async fn listen_on_forge(
     forge: &ForgeConfig,
     trigger: &ForgeTrigger,
     state_dir: &str,
-    daemon: Arc<Daemon>,
+    answers: Answers,
+    handle: HandleHeard,
     router: Arc<ByThread>,
     log: &Logger,
 ) {
@@ -206,12 +218,11 @@ async fn listen_on_forge(
             match poller.poll().await {
                 Ok(heard) => {
                     for heard in heard {
-                        let sessions = daemon.sessions();
-                        let answered_by = router.thread_for(&heard.thread_id).filter(|thread| {
-                            sessions.for_thread(thread).is_some() || sessions.can_resume(thread)
-                        });
+                        let answered_by = router
+                            .thread_for(&heard.thread_id)
+                            .filter(|thread| answers(thread));
                         if let Some((message, decision)) = decide(heard, answered_by) {
-                            daemon.handle(message, decision).await;
+                            handle(message, decision).await;
                         }
                     }
                 }
@@ -1445,7 +1456,30 @@ async fn run_head(
         Arc::clone(&pager),
         budget.clone(),
     );
-    let threads: Arc<dyn ThreadFactory> = Arc::new(ChatThreads(Arc::new(factory)));
+    let chat_threads: Arc<dyn ThreadFactory> = Arc::new(ChatThreads(Arc::new(factory)));
+    let forge = config
+        .forge
+        .as_ref()
+        .and_then(|forge| forge.trigger.as_ref().map(|trigger| (forge, trigger)));
+    let issue_router = forge.map(|(forge, _)| {
+        Arc::new(ByThread::new(
+            Arc::clone(&chat_threads),
+            Arc::new(IssueThreads {
+                kind: forge.kind,
+                api: crate::session::pr::api_for(forge),
+                token: forge.token.clone(),
+                log: log.clone(),
+            }),
+            forge::display(forge.kind),
+            &forge::site_base(forge),
+            std::path::Path::new(&config.state_dir).join(LINKS_FILENAME),
+            log.clone(),
+        ))
+    });
+    let threads = match &issue_router {
+        Some(router) => Arc::clone(router) as Arc<dyn ThreadFactory>,
+        None => chat_threads,
+    };
     let (reply_in_channel, _reply_with_file) = reply_callbacks(
         Some(&http),
         budget,
@@ -1487,15 +1521,28 @@ async fn run_head(
             &fields([]),
         );
     }
-    if config
-        .forge
-        .as_ref()
-        .is_some_and(|forge| forge.trigger.is_some())
-    {
-        log.warn(
-            "a head does not start the forge poller; work triggered by a forge is not placed",
-            &fields([]),
-        );
+    if let (Some((forge, trigger)), Some(router)) = (forge, issue_router) {
+        let answers: Answers = {
+            let head = Arc::clone(&head);
+            Arc::new(move |thread: &str| head.places(thread))
+        };
+        let handle: HandleHeard = {
+            let head = Arc::clone(&head);
+            Arc::new(move |message, decision| {
+                let head = Arc::clone(&head);
+                Box::pin(async move { head.handle(message, decision).await })
+            })
+        };
+        listen_on_forge(
+            forge,
+            trigger,
+            &config.state_dir,
+            answers,
+            handle,
+            router,
+            log,
+        )
+        .await;
     }
 
     log.info(
@@ -2182,11 +2229,26 @@ async fn run(
             );
         }
         if let (Some(router), Some(trigger)) = (&issue_router, &forge.trigger) {
+            let answers: Answers = {
+                let daemon = Arc::clone(&daemon);
+                Arc::new(move |thread: &str| {
+                    let sessions = daemon.sessions();
+                    sessions.for_thread(thread).is_some() || sessions.can_resume(thread)
+                })
+            };
+            let handle: HandleHeard = {
+                let daemon = Arc::clone(&daemon);
+                Arc::new(move |message, decision| {
+                    let daemon = Arc::clone(&daemon);
+                    Box::pin(async move { daemon.handle(message, decision).await })
+                })
+            };
             listen_on_forge(
                 forge,
                 trigger,
                 &config.state_dir,
-                Arc::clone(&daemon),
+                answers,
+                handle,
                 Arc::clone(router),
                 log,
             )

@@ -12,7 +12,12 @@ session runtime and, when chat is configured, the gateway, which is the shape
 every existing configuration has. It is the default, so a file that names no
 role keeps working. Setting `head` or `node` makes the split explicit.
 
-A head holds chat, the gateway, the thread index and a node registry. It
+A head holds chat, the gateway, the thread index, a node registry and, when
+`forge.trigger` is set, the forge poller. Work asked for on a forge opens a
+chat thread on the head and is placed on a node like any other start, and
+the thread answers the issue as it does on a combined daemon. A head does not
+serve the web interface. It logs a warning when `web` is set, and a
+deployment that needs the web interface runs a combined daemon. A head
 constructs no session runtime and starts no sandbox. Each session is placed on
 a node. The head keeps one link to each node and carries every thread on that
 node over it, handing each frame to the thread the frame names.
