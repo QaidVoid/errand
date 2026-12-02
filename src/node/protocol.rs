@@ -182,7 +182,7 @@ pub enum Frame {
         /// Why the start was refused.
         reason: RejectReason,
     },
-    /// Announces a node, its nonce, and what the head has applied per session.
+    /// Announces what the head has applied, when a link attaches.
     ///
     /// The map is keyed by thread id and holds the last sequence the head
     /// applied for that session. A node uses it to send only the events a new
@@ -191,8 +191,6 @@ pub enum Frame {
     Hello {
         /// The format version of this frame.
         version: u8,
-        /// The nonce that identifies this node on the link.
-        nonce: String,
         /// The last sequence applied for each thread, keyed by thread id.
         applied_seq: BTreeMap<String, u64>,
     },

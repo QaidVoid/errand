@@ -38,7 +38,7 @@ fn node_with(name: &str, limits: LimitsConfig) -> NodeConfig {
     NodeConfig {
         name: name.to_owned(),
         address: format!("ssh://{name}.example"),
-        key: format!("/state/head/{name}"),
+        identity_file: format!("/state/head/{name}"),
         limits,
     }
 }
@@ -142,7 +142,6 @@ impl Dial for FakeDial {
         let answer = if answers.is_empty() {
             Frame::Hello {
                 version: FRAME_VERSION,
-                nonce: "node".to_owned(),
                 applied_seq: BTreeMap::new(),
             }
         } else {
@@ -169,7 +168,6 @@ fn rejected(reason: RejectReason) -> Frame {
 fn the_first_node_admits_the_start() {
     let dial = FakeDial::with(vec![Frame::Hello {
         version: FRAME_VERSION,
-        nonce: "node".to_owned(),
         applied_seq: BTreeMap::new(),
     }]);
     let placer = Placer::new(fleet(&["build-1", "build-2"]).as_ref(), &dial, silent());
@@ -193,7 +191,6 @@ fn a_rejection_retries_the_next_node_and_reports_the_reason() {
         rejected(RejectReason::UnknownProvider),
         Frame::Hello {
             version: FRAME_VERSION,
-            nonce: "node".to_owned(),
             applied_seq: BTreeMap::new(),
         },
     ]);
@@ -265,7 +262,6 @@ fn a_rejection_does_not_leave_a_phantom_session() {
         rejected(RejectReason::AtCapacity),
         Frame::Hello {
             version: FRAME_VERSION,
-            nonce: "node".to_owned(),
             applied_seq: BTreeMap::new(),
         },
     ]);

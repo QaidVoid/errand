@@ -909,6 +909,54 @@ pub async fn serve(config: Config, path: String, env: Environment, log: Logger) 
     code
 }
 
+/// Checks that every configured node's identity file can be used.
+///
+/// sshd authenticates the head, and `ssh -i` needs a private key that exists
+/// and that only this user can read. Refusing at startup names the node and
+/// the path, so a missing or over-shared key is a startup error rather than a
+/// failed link when the first session is placed.
+fn check_fleet_identity_files(config: &Config, log: &Logger) -> Result<(), Exit> {
+    if config.role != Role::Head {
+        return Ok(());
+    }
+    let Some(fleet) = &config.fleet else {
+        return Ok(());
+    };
+    for node in &fleet.nodes {
+        if let Err(reason) = identity_file_problem(&node.identity_file) {
+            log.error(
+                &format!(
+                    "fleet.nodes.{}.identityFile cannot be used: {} {}",
+                    node.name, node.identity_file, reason
+                ),
+                &fields([("path", LogValue::from(node.identity_file.as_str()))]),
+            );
+            return Err(Exit::Refused);
+        }
+    }
+    Ok(())
+}
+
+/// Why an identity file cannot be used, or none when it can.
+fn identity_file_problem(path: &str) -> Result<(), String> {
+    let metadata = std::fs::metadata(path).map_err(|error| format!("cannot be read: {error}"))?;
+    if !metadata.is_file() {
+        return Err("is not a file".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode();
+        if mode & 0o044 != 0 {
+            return Err(format!(
+                "is readable by group or others (mode {:03o})",
+                mode & 0o777
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Refuses to start when house rules were named but cannot be read.
 ///
 /// Named but unreadable is a refusal, not a warning. An operator who
@@ -1233,6 +1281,10 @@ async fn run(
     }
 
     if let Err(code) = check_house_rules(config, log) {
+        return code;
+    }
+
+    if let Err(code) = check_fleet_identity_files(config, log) {
         return code;
     }
 

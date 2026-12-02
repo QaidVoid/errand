@@ -222,7 +222,7 @@ fn daemon_with_applied_seq(
 ) -> (NodeDaemon, Written) {
     let written = Arc::new(Mutex::new(Vec::new()));
     let options = NodeDaemonOptions {
-        nonce: "node-1".to_owned(),
+        node: "node-1".to_owned(),
         clock: clock(at),
         ops,
         limits: limits(),
@@ -322,7 +322,6 @@ fn attaching_a_link_announces_the_node_and_its_limits() {
         vec![
             Frame::Hello {
                 version: FRAME_VERSION,
-                nonce: "node-1".to_owned(),
                 applied_seq: BTreeMap::new(),
             },
             Frame::Heartbeat {
@@ -359,7 +358,7 @@ fn a_heartbeat_reports_each_producer_with_fake_state() {
         ..Default::default()
     };
     let options = NodeDaemonOptions {
-        nonce: "node-1".to_owned(),
+        node: "node-1".to_owned(),
         clock: clock(Arc::clone(&now)),
         ops: Arc::new(FakeOps::default()),
         limits: limits(),
@@ -596,7 +595,6 @@ fn a_crash_between_recording_and_posting_reports_a_gap_on_the_next_hello() {
     let resumed_written = Arc::new(Mutex::new(Vec::new()));
     let hello = Frame::Hello {
         version: FRAME_VERSION,
-        nonce: "node-1".to_owned(),
         applied_seq: BTreeMap::from([("thread-1".to_owned(), 1)]),
     };
     let resumed_link = CutLink::new(vec![hello], Arc::clone(&resumed_written), 10);
@@ -811,7 +809,6 @@ fn a_hello_on_a_new_link_reannounces_the_node_without_losing_sessions() {
     let second = buffered_link(
         &[Frame::Hello {
             version: FRAME_VERSION,
-            nonce: "node-1".to_owned(),
             applied_seq: BTreeMap::new(),
         }],
         Arc::clone(&second_written),
@@ -819,10 +816,10 @@ fn a_hello_on_a_new_link_reannounces_the_node_without_losing_sessions() {
     daemon.attach_link(second).expect("the new link attaches");
     assert_eq!(daemon.drive(), DriveOutcome::Lost);
     let sent = frames(&second_written);
-    assert!(sent.iter().any(|frame| matches!(
-        frame,
-        Frame::Hello { nonce, .. } if nonce == "node-1"
-    )));
+    assert!(
+        sent.iter()
+            .any(|frame| matches!(frame, Frame::Hello { .. }))
+    );
     assert!(
         sent.iter()
             .any(|frame| matches!(frame, Frame::Heartbeat { sessions: 1, .. }))

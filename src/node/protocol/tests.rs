@@ -193,7 +193,6 @@ fn frames() -> Vec<Frame> {
         },
         Frame::Hello {
             version: FRAME_VERSION,
-            nonce: "nonce".to_owned(),
             applied_seq: BTreeMap::from([("thread".to_owned(), 7)]),
         },
         Frame::Heartbeat {
@@ -256,7 +255,6 @@ fn allowed_keys() -> &'static [&'static str] {
         "provider",
         "initialPrompt",
         "reason",
-        "nonce",
         "appliedSeq",
         "thread",
         "node",
@@ -469,7 +467,6 @@ fn hello_carries_one_applied_sequence_per_session() {
     let applied_seq = BTreeMap::from([("alpha".to_owned(), 3), ("beta".to_owned(), 9)]);
     let frame = Frame::Hello {
         version: FRAME_VERSION,
-        nonce: "nonce".to_owned(),
         applied_seq: applied_seq.clone(),
     };
     let bytes = serde_json::to_string(&frame).expect("the frame serializes");

@@ -33,9 +33,9 @@
                 "type": "string",
                 "description": "Where the head reaches this node, such as `ssh://node.example`.  Must be non-empty: without an address the head cannot open the link."
               },
-              "key": {
+              "identityFile": {
                 "type": "string",
-                "description": "The key authenticating this node to the head. Must be non-empty."
+                "description": "The head's private key for this node, passed to `ssh -i`.  Must be non-empty, must exist at startup, and must not be readable by group or others."
               },
               "limits": {
                 "type": "object",
@@ -71,7 +71,7 @@
             "required": [
               "name",
               "address",
-              "key"
+              "identityFile"
             ]
           },
           "description": "The nodes a head may place sessions on, each with its own name.  Every name must be non-empty and unique: two entries with one name would leave placement unable to tell which node it had chosen."

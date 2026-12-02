@@ -152,7 +152,7 @@ const KNOWN_TIMEOUTS: [&str; 6] = [
     "drainMs",
 ];
 const KNOWN_FLEET: [&str; 2] = ["nodes", "epoch"];
-const KNOWN_NODE: [&str; 4] = ["name", "address", "key", "limits"];
+const KNOWN_NODE: [&str; 4] = ["name", "address", "identityFile", "limits"];
 
 /// Collects reasons so that a first run reports all of them at once.
 #[derive(Default)]
@@ -678,7 +678,7 @@ fn validate_fleet(raw: &Map<String, Value>, problems: &mut Problems) -> Option<F
                 nodes.push(NodeConfig {
                     name,
                     address: required_string(fields, "address", &place, problems),
-                    key: required_string(fields, "key", &place, problems),
+                    identity_file: required_string(fields, "identityFile", &place, problems),
                     limits: limits_from(
                         &section(fields, "limits"),
                         &format!("{place}.limits"),

@@ -22,17 +22,18 @@ use crate::node::protocol::{FRAME_VERSION, Frame, Limits, RejectReason, Spec};
 
 /// One configured node a head may try, with what it advertises.
 ///
-/// The address and key name the link the dial opens. The limits are the
-/// node's own account of its admission bounds, kept here so a later cap check
-/// can read them before a node answers. The key is never put in a frame.
+/// The address and identity file name the link the dial opens. The limits are
+/// the node's own account of its admission bounds, kept here so a later cap
+/// check can read them before a node answers. The identity file is never put
+/// in a frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfiguredNode {
     /// The node's configured name, reported with a refusal.
     pub name: String,
     /// Where the head reaches the node.
     pub address: String,
-    /// The key authenticating this node to the head.
-    pub key: String,
+    /// The head's private key for this node, used by `ssh -i`.
+    pub identity_file: String,
     /// The admission bounds the node advertises.
     pub limits: Limits,
 }
@@ -342,7 +343,7 @@ impl<D: Dial> Placer<D> {
             .map(|node| ConfiguredNode {
                 name: node.name.clone(),
                 address: node.address.clone(),
-                key: node.key.clone(),
+                identity_file: node.identity_file.clone(),
                 limits: Limits {
                     max_concurrent_turns: node.limits.max_concurrent_turns,
                     max_live_sessions: node.limits.max_live_sessions,

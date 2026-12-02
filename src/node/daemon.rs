@@ -203,8 +203,8 @@ impl Default for PollSource {
 
 /// What the rest of the program supplies to a node daemon.
 pub struct NodeDaemonOptions {
-    /// The nonce announced on every link the daemon attaches.
-    pub nonce: String,
+    /// The configured name this node reports itself under.
+    pub node: String,
     /// The clock that stamps session progress.
     pub clock: Clock,
     /// The session runtime behind the daemon.
@@ -348,7 +348,7 @@ impl NodeDaemon {
     pub fn attach_link(&self, link: Box<dyn Link>) -> Result<(), String> {
         let mut state = self.state.lock().expect("the daemon state lock");
         state.link = Some(link);
-        let hello = Self::hello(&self.options.nonce, &state.applied_seq);
+        let hello = Self::hello(&state.applied_seq);
         Self::write_link(&mut state, &hello)?;
         Self::report_unposted_gaps(&mut state)?;
         let heartbeat = Self::heartbeat(&state, &self.options);
@@ -480,7 +480,7 @@ impl NodeDaemon {
             }
             Frame::Hello { .. } => {
                 Self::report_unposted_gaps(&mut state)?;
-                let hello = Self::hello(&self.options.nonce, &state.applied_seq);
+                let hello = Self::hello(&state.applied_seq);
                 Self::write_link(&mut state, &hello)?;
                 let heartbeat = Self::heartbeat(&state, &self.options);
                 Self::write_link(&mut state, &heartbeat)?;
@@ -658,10 +658,9 @@ impl NodeDaemon {
         }
     }
 
-    fn hello(nonce: &str, applied_seq: &BTreeMap<String, u64>) -> Frame {
+    fn hello(applied_seq: &BTreeMap<String, u64>) -> Frame {
         Frame::Hello {
             version: FRAME_VERSION,
-            nonce: nonce.to_owned(),
             applied_seq: applied_seq.clone(),
         }
     }
@@ -677,7 +676,7 @@ impl NodeDaemon {
             .sum();
         Frame::Heartbeat {
             version: FRAME_VERSION,
-            node: options.nonce.clone(),
+            node: options.node.clone(),
             sessions: u32::try_from(state.sessions.len()).unwrap_or(u32::MAX),
             queue: 0,
             bytes_behind: behind,

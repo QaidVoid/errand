@@ -220,7 +220,7 @@ mod tests {
             nodes: vec![crate::config::schema::NodeConfig {
                 name: "node-b".to_owned(),
                 address: "ssh://node-b.example".to_owned(),
-                key: "/keys/node-b".to_owned(),
+                identity_file: "/keys/node-b".to_owned(),
                 limits: crate::config::schema::LimitsConfig {
                     max_concurrent_turns: 2,
                     max_live_sessions: 3,

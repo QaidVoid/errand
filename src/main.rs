@@ -524,10 +524,8 @@ fn node_stdio(level: LogLevel) -> Result<i32, ConfigError> {
     let stdin = std::io::stdin().lock();
     let stdout = std::io::stdout().lock();
     let mut link = StdioLink::new(stdin, stdout);
-    let nonce = format!("node-{}", std::process::id());
     if let Err(error) = link.write_frame(&Frame::Hello {
         version: FRAME_VERSION,
-        nonce,
         applied_seq: BTreeMap::new(),
     }) {
         log.error(
