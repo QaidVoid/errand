@@ -971,6 +971,38 @@ async fn a_head_shutdown_ends_no_session() {
     assert!(matches!(frames.last(), Some(Frame::Shutdown { .. })));
 }
 
+/// An event that arrives while the head is stopping is not shown, so the
+/// sequence it writes for the next head is the last one actually shown.
+#[tokio::test]
+async fn a_stopping_head_shows_nothing_it_did_not_keep() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    harness.start("m-1").await;
+    harness
+        .nodes
+        .push("build-1", event("thread-m-1", 1, "kept"));
+    let view = harness.threads.view("thread-m-1");
+    eventually("the first event is shown", || posts(&view).len() == 1).await;
+
+    harness.head.shutdown().await;
+    harness
+        .nodes
+        .push("build-1", event("thread-m-1", 2, "late"));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    assert_eq!(posts(&view), ["kept"]);
+    let applied = harness
+        .head
+        .shared
+        .options
+        .registry
+        .lock()
+        .expect("the registry lock")
+        .placements()["thread-m-1"]
+        .applied;
+    assert_eq!(applied, 1);
+}
+
 #[tokio::test]
 async fn a_fleet_with_no_nodes_refuses_a_start() {
     let fleet = fleet(&[]);

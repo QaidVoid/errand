@@ -292,8 +292,11 @@ impl Head {
     /// A node's sessions outlive the head: the next head to dial in picks
     /// them up from the applied sequences it names. Only a node's own stop
     /// ends them.
+    ///
+    /// Frames still arriving are no longer shown once this begins, and only
+    /// then are the applied sequences written, so the next head replays
+    /// exactly what this one did not show.
     pub async fn shutdown(&self) {
-        self.shared.persist();
         let links: Vec<Writer> = {
             let mut state = self.shared.lock();
             state.closing = true;
@@ -302,6 +305,7 @@ impl Head {
                 .map(|link| link.writer)
                 .collect()
         };
+        self.shared.persist();
         for writer in links {
             let _ = write(
                 writer,
@@ -783,6 +787,9 @@ impl Shared {
         frame: Frame,
         strangers: &mut BTreeSet<String>,
     ) -> Result<(), String> {
+        if self.lock().closing {
+            return Err("the head is closing its links".to_owned());
+        }
         match frame {
             Frame::Started { thread_id, .. } => {
                 self.answer(&thread_id, StartAnswer::Started);
@@ -804,6 +811,9 @@ impl Shared {
                 ..
             } => {
                 let mut state = self.lock();
+                if state.closing {
+                    return Err("the head is closing its links".to_owned());
+                }
                 match state.threads.get_mut(&thread_id) {
                     Some(placed) if placed.node == node => {
                         if seq > placed.applied {
@@ -844,31 +854,7 @@ impl Shared {
                     ),
                 );
             }
-            Frame::Heartbeat {
-                ref limits,
-                ref models,
-                ref usage,
-                ..
-            } => {
-                self.lock().reports.insert(
-                    node.to_owned(),
-                    Report {
-                        models: models.clone(),
-                        usage: usage.clone(),
-                    },
-                );
-                let mut frame = frame.clone();
-                if let Frame::Heartbeat { node: reported, .. } = &mut frame {
-                    node.clone_into(reported);
-                }
-                self.options.placer.capacity().set_limits(node, *limits);
-                {
-                    let mut registry = self.options.registry.lock().expect("the registry lock");
-                    registry.record_heartbeat(&frame);
-                    registry.save();
-                }
-                self.persist();
-            }
+            Frame::Heartbeat { .. } => self.reported(node, frame),
             Frame::Hello { .. } | Frame::Withdraw { .. } => {}
             Frame::NodeLost { reason, .. } => return Err(format!("the node reported {reason:?}")),
             Frame::Shutdown { .. } => return Err("the node is shutting down".to_owned()),
@@ -994,6 +980,34 @@ impl Shared {
             }
         }
         rows
+    }
+
+    /// Keeps what a node said in a heartbeat, under the name the head knows
+    /// it by.
+    fn reported(&self, node: &str, mut frame: Frame) {
+        let Frame::Heartbeat {
+            node: ref mut named,
+            limits,
+            ref mut models,
+            ref mut usage,
+            ..
+        } = frame
+        else {
+            return;
+        };
+        node.clone_into(named);
+        let report = Report {
+            models: std::mem::take(models),
+            usage: std::mem::take(usage),
+        };
+        self.lock().reports.insert(node.to_owned(), report);
+        self.options.placer.capacity().set_limits(node, limits);
+        {
+            let mut registry = self.options.registry.lock().expect("the registry lock");
+            registry.record_heartbeat(&frame);
+            registry.save();
+        }
+        self.persist();
     }
 
     /// Hands a start its answer, and reports whether one was waiting.
