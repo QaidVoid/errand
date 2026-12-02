@@ -210,9 +210,42 @@ async fn an_admitted_start_reports_a_session_and_hands_its_queue_to_the_writer()
         .handle(start("thread-1"))
         .await
         .expect("the frame is handled");
-    assert!(matches!(answer[0], Frame::Heartbeat { sessions: 1, .. }));
+    assert_eq!(
+        answer[0],
+        Frame::Started {
+            version: FRAME_VERSION,
+            thread_id: "thread-1".to_owned(),
+        }
+    );
+    assert!(matches!(answer[1], Frame::Heartbeat { sessions: 1, .. }));
     let (thread, _) = added.try_recv().expect("the queue was handed over");
     assert_eq!(thread, "thread-1");
+}
+
+/// A start the head sends again, as it may after a link drops mid-answer,
+/// is answered as started rather than left without a reply.
+#[tokio::test]
+async fn a_repeated_start_is_answered_as_started() {
+    let ops = Arc::new(FakeOps::default());
+    let node = daemon(Arc::clone(&ops));
+    node.attach(BTreeMap::new());
+    node.handle(start("thread-1"))
+        .await
+        .expect("the session starts");
+
+    let answer = node
+        .handle(start("thread-1"))
+        .await
+        .expect("the frame is handled");
+
+    assert_eq!(
+        answer,
+        vec![Frame::Started {
+            version: FRAME_VERSION,
+            thread_id: "thread-1".to_owned(),
+        }]
+    );
+    assert_eq!(*ops.started_count.lock().expect("the count lock"), 1);
 }
 
 #[tokio::test]

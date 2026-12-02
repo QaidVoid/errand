@@ -183,6 +183,10 @@ fn frames() -> Vec<Frame> {
             thread_id: "thread".to_owned(),
             spec: spec(),
         },
+        Frame::Started {
+            version: FRAME_VERSION,
+            thread_id: "thread".to_owned(),
+        },
         Frame::Rejected {
             version: FRAME_VERSION,
             thread_id: "thread".to_owned(),

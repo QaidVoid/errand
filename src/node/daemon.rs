@@ -332,7 +332,8 @@ impl NodeDaemon {
                     .info("the node runtime stopped", &fields([]));
                 Ok(Vec::new())
             }
-            Frame::Rejected { .. }
+            Frame::Started { .. }
+            | Frame::Rejected { .. }
             | Frame::Gap { .. }
             | Frame::Event { .. }
             | Frame::NodeLost { .. } => {
@@ -351,9 +352,9 @@ impl NodeDaemon {
             if state.stopped {
                 self.options.log.warn(
                     "a start arrived after shutdown",
-                    &fields([("thread", LogValue::from(thread_id))]),
+                    &fields([("thread", LogValue::from(thread_id.as_str()))]),
                 );
-                return Ok(Vec::new());
+                return Ok(vec![Self::rejected(thread_id, RejectReason::Refused)]);
             }
             if self
                 .options
@@ -362,7 +363,7 @@ impl NodeDaemon {
                 .iter()
                 .any(|live| live == &thread_id)
             {
-                return Ok(Vec::new());
+                return Ok(vec![Self::started(thread_id)]);
             }
         }
         if let Err(reason) = self.options.admission.allows(&spec) {
@@ -381,11 +382,11 @@ impl NodeDaemon {
                     "a session started on this node",
                     &fields([("thread", LogValue::from(thread_id.as_str()))]),
                 );
-                self.add_queue(thread_id, queue);
+                self.add_queue(thread_id.clone(), queue);
                 let state = self.state.lock().expect("the daemon state lock");
                 let heartbeat = self.heartbeat(&state);
                 drop(state);
-                Ok(vec![heartbeat])
+                Ok(vec![Self::started(thread_id), heartbeat])
             }
             Err(reason) => {
                 self.options.log.warn(
@@ -439,6 +440,13 @@ impl NodeDaemon {
         }
     }
 
+    fn started(thread_id: String) -> Frame {
+        Frame::Started {
+            version: FRAME_VERSION,
+            thread_id,
+        }
+    }
+
     fn rejected(thread_id: String, reason: RejectReason) -> Frame {
         Frame::Rejected {
             version: FRAME_VERSION,
@@ -488,6 +496,7 @@ impl NodeDaemon {
 fn frame_version(frame: &Frame) -> u8 {
     match frame {
         Frame::Start { version, .. }
+        | Frame::Started { version, .. }
         | Frame::Deliver { version, .. }
         | Frame::End { version, .. }
         | Frame::Rejected { version, .. }

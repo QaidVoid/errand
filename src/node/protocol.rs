@@ -249,7 +249,18 @@ pub enum Frame {
         /// Why it ended.
         reason: EndCause,
     },
-    /// Refuses a start, with the reason the node found.
+    /// Accepts a start: the thread's session is running on the node.
+    ///
+    /// This and [`Frame::Rejected`] are the only answers to a start, and both
+    /// name the thread, so a head with several starts in flight on one link
+    /// knows which one was answered.
+    Started {
+        /// The format version of this frame.
+        version: u8,
+        /// The thread whose session is running.
+        thread_id: String,
+    },
+    /// Refuses a start or a delivery, with the reason the node found.
     Rejected {
         /// The format version of this frame.
         version: u8,

@@ -223,10 +223,7 @@ async fn a_session_survives_the_link_that_started_it() {
                 })
                 .expect("the Start is written");
             let answer = client.link.read_frame().expect("the answer arrives");
-            assert!(
-                matches!(answer, Frame::Heartbeat { sessions: 1, .. }),
-                "{answer:?}"
-            );
+            assert!(matches!(answer, Frame::Started { .. }), "{answer:?}");
         }
     });
     one_link(&listener, &daemon, &ops).await;
