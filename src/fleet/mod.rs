@@ -9,6 +9,9 @@
     dead_code,
     reason = "the head that reads the registry arrives in later work"
 )]
+/// The head's session dispatch over the node links it places.
+pub mod head;
+
 /// The durable registry of node heartbeats, counters and deployment identity.
 pub mod registry;
 

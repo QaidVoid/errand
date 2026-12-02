@@ -18,7 +18,7 @@ use std::sync::Mutex;
 
 use crate::config::schema::FleetConfig;
 use crate::log::{LogValue, Logger, fields};
-use crate::node::protocol::{FRAME_VERSION, Frame, Limits, RejectReason, Spec};
+use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, Spec};
 
 /// One configured node a head may try, with what it advertises.
 ///
@@ -246,11 +246,11 @@ impl<D: Dial + ?Sized> Dial for &D {
 
 /// The send and receive half of one open node link.
 ///
-/// Only the first answer to a `Start` is needed here; the session stays open
-/// with the placed session so the rest of the conversation can continue on
-/// it. This keeps the head's view of a link independent of the transport.
+/// A placed session keeps its link so the head can carry on the
+/// conversation. The first answer to `Start` decides placement; after that
+/// the link carries deliveries, ends and events.
 pub trait SessionLink: Send {
-    /// Sends the head's identity and the start request on this link.
+    /// Sends the head's applied sequences and the start request on this link.
     ///
     /// # Errors
     ///
@@ -259,10 +259,53 @@ pub trait SessionLink: Send {
 
     /// Reads the node's first answer to the start request.
     ///
+    /// Skips the node's own `Hello` so placement sees the admission answer.
+    ///
     /// # Errors
     ///
     /// Returns the reason no frame could be read.
     fn reply(&mut self) -> Result<Frame, String>;
+
+    /// Delivers a message to the placed session.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the frame could not be written.
+    fn deliver(&mut self, thread: &str, message: &Message) -> Result<(), String>;
+
+    /// Ends the placed session.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the frame could not be written.
+    fn end(&mut self, thread: &str, cause: EndCause) -> Result<(), String>;
+
+    /// Takes back a message that was already delivered.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the frame could not be written.
+    fn withdraw(&mut self, thread: &str, message_id: &str) -> Result<(), String>;
+
+    /// Tells the node the link is closing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the frame could not be written.
+    fn shutdown(&mut self) -> Result<(), String>;
+
+    /// Takes the read half so a reader can wait for events while writes stay possible.
+    fn take_reader(&mut self) -> Option<Box<dyn FrameReader>>;
+}
+
+/// The read half of a node link, owned by the task that shows its events.
+pub trait FrameReader: Send {
+    /// Reads one frame from the node.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason no frame could be read.
+    fn read(&mut self) -> Result<Frame, String>;
 }
 
 /// A session handed to a node that admitted it.

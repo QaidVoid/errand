@@ -3,10 +3,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use super::{ConfiguredNode, Dial, PlacementFailure, Placer, SessionLink};
+use super::{ConfiguredNode, Dial, FrameReader, PlacementFailure, Placer, SessionLink};
 use crate::config::schema::{FleetConfig, LimitsConfig, NodeConfig};
 use crate::log::{LogFields, Logger};
-use crate::node::protocol::{FRAME_VERSION, Frame, Limits, RejectReason, Spec};
+use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, Spec};
 
 fn limits() -> LimitsConfig {
     limits_with(1, 1, 1)
@@ -89,6 +89,26 @@ impl SessionLink for FakeSession {
 
     fn reply(&mut self) -> Result<Frame, String> {
         Ok(self.answer.clone())
+    }
+
+    fn deliver(&mut self, _thread: &str, _message: &Message) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn end(&mut self, _thread: &str, _cause: EndCause) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn withdraw(&mut self, _thread: &str, _message_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn shutdown(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn take_reader(&mut self) -> Option<Box<dyn FrameReader>> {
+        None
     }
 }
 

@@ -334,6 +334,10 @@ impl NodeRegistry {
     }
 
     /// The path of the node registry inside a state directory.
+    #[allow(
+        dead_code,
+        reason = "reported by fleet status and read by this module's tests"
+    )]
     #[must_use]
     pub fn path_for(state_dir: &str) -> PathBuf {
         Path::new(state_dir).join(REGISTRY_FILENAME)
@@ -521,6 +525,7 @@ impl NodeRegistry {
 
     /// The age of a node's last heartbeat in the injected clock, if it has
     /// sent one.
+    #[allow(dead_code, reason = "read by this module's tests")]
     #[must_use]
     pub fn heartbeat_age_ms(&self, name: &str) -> Option<u64> {
         self.nodes

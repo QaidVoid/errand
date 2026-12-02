@@ -14,6 +14,7 @@
     reason = "the head that drives the link arrives in later work"
 )]
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -21,9 +22,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::config::schema::NodeConfig;
+use crate::config::schema::{LimitsConfig, NodeConfig};
+use crate::fleet::placement::{ConfiguredNode, Dial, FrameReader, SessionLink};
 use crate::log::{Logger, fields};
-use crate::node::protocol::Frame;
+use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, Message, Spec};
 use crate::node::stdio::StdioLink;
 
 /// How many times a head tries to start `ssh` before giving up.
@@ -56,6 +58,13 @@ pub trait Process: Send {
     fn stderr(&mut self) -> &mut dyn BufRead;
     /// Waits for the child and reports its exit code, when it had one.
     fn wait(&mut self) -> std::io::Result<Option<i32>>;
+    /// Takes the three pipes so a reader and a writer can own them separately.
+    ///
+    /// A byte relay must read and write at once, so one thread cannot own the
+    /// process through `&mut self`. A test that never splits keeps the default.
+    fn take_streams(self: Box<Self>) -> Option<Streams> {
+        None
+    }
 }
 
 /// Starts a process from its command line. Injected so tests start no binary.
@@ -88,6 +97,10 @@ impl Process for SystemProcess {
     fn wait(&mut self) -> std::io::Result<Option<i32>> {
         self.child.wait().map(|status| status.code())
     }
+
+    fn take_streams(self: Box<Self>) -> Option<Streams> {
+        Some(self.streams)
+    }
 }
 
 impl Process for Box<dyn Process> {
@@ -105,6 +118,10 @@ impl Process for Box<dyn Process> {
 
     fn wait(&mut self) -> std::io::Result<Option<i32>> {
         (**self).wait()
+    }
+
+    fn take_streams(self: Box<Self>) -> Option<Streams> {
+        (*self).take_streams()
     }
 }
 
@@ -454,6 +471,205 @@ impl<P: Process> SshSession<P> {
         })?;
         self.drain_stderr();
         Ok(code)
+    }
+}
+
+/// Opens real ssh links for a head's placer.
+pub struct SshDial {
+    state_dir: String,
+    log: Logger,
+}
+
+impl SshDial {
+    /// Builds a dial that reads known hosts from the state directory.
+    #[must_use]
+    pub fn new(state_dir: &str, log: Logger) -> Self {
+        Self {
+            state_dir: state_dir.to_owned(),
+            log,
+        }
+    }
+}
+
+impl Dial for SshDial {
+    fn dial(&self, node: &ConfiguredNode) -> Result<Box<dyn SessionLink>, String> {
+        let config = NodeConfig {
+            name: node.name.clone(),
+            address: node.address.clone(),
+            identity_file: node.identity_file.clone(),
+            limits: LimitsConfig {
+                max_concurrent_turns: node.limits.max_concurrent_turns,
+                max_live_sessions: node.limits.max_live_sessions,
+                max_queue_length: node.limits.max_queue_length,
+                max_queue_wait_ms: 0,
+                allowed_attachment_hosts: Vec::new(),
+            },
+        };
+        let runner = SshRunner::new(config, &self.state_dir, self.log.clone())
+            .map_err(|error| error.to_string())?;
+        let session = runner.open().map_err(|error| error.to_string())?;
+        let (reader, writer, stderr) = session
+            .split()
+            .ok_or_else(|| format!("the ssh link to {} cannot be split", node.name))?;
+        let log = self.log.clone();
+        std::thread::spawn(move || {
+            let mut stderr = stderr;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match stderr.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => log.warn(
+                        "the ssh link wrote to standard error",
+                        &fields([("line", line.trim_end().to_owned().into())]),
+                    ),
+                }
+            }
+        });
+        let mut link = SshLink {
+            writer,
+            reader: Some(reader),
+        };
+        link.writer
+            .write_frame(&Frame::Hello {
+                version: FRAME_VERSION,
+                applied_seq: BTreeMap::new(),
+            })
+            .map_err(|error| {
+                format!("the ssh link to {} could not say Hello: {error}", node.name)
+            })?;
+        Ok(Box::new(link))
+    }
+}
+
+/// One real ssh link, split so reads and writes do not wait on each other.
+struct SshLink {
+    writer: SshWriter,
+    reader: Option<SshReader>,
+}
+
+impl SessionLink for SshLink {
+    fn start(&mut self, thread: &str, spec: &Spec) -> Result<(), String> {
+        self.writer.write_frame(&Frame::Start {
+            version: FRAME_VERSION,
+            thread_id: thread.to_owned(),
+            spec: spec.clone(),
+        })
+    }
+
+    fn reply(&mut self) -> Result<Frame, String> {
+        let reader = self
+            .reader
+            .as_mut()
+            .ok_or_else(|| "the link reader was already taken".to_owned())?;
+        loop {
+            let frame = reader.read_frame()?;
+            if !matches!(frame, Frame::Hello { .. }) {
+                return Ok(frame);
+            }
+        }
+    }
+
+    fn deliver(&mut self, thread: &str, message: &Message) -> Result<(), String> {
+        self.writer.write_frame(&Frame::Deliver {
+            version: FRAME_VERSION,
+            thread_id: thread.to_owned(),
+            message: message.clone(),
+        })
+    }
+
+    fn end(&mut self, thread: &str, cause: EndCause) -> Result<(), String> {
+        self.writer.write_frame(&Frame::End {
+            version: FRAME_VERSION,
+            thread_id: thread.to_owned(),
+            reason: cause,
+        })
+    }
+
+    fn withdraw(&mut self, thread: &str, message_id: &str) -> Result<(), String> {
+        self.writer.write_frame(&Frame::Withdraw {
+            version: FRAME_VERSION,
+            thread_id: thread.to_owned(),
+            message_id: message_id.to_owned(),
+        })
+    }
+
+    fn shutdown(&mut self) -> Result<(), String> {
+        self.writer.write_frame(&Frame::Shutdown {
+            version: FRAME_VERSION,
+        })
+    }
+
+    fn take_reader(&mut self) -> Option<Box<dyn FrameReader>> {
+        self.reader
+            .take()
+            .map(|reader| Box::new(reader) as Box<dyn FrameReader>)
+    }
+}
+
+/// The read half of a split ssh channel.
+pub struct SshReader {
+    stdout: Box<dyn BufRead + Send>,
+    node: String,
+}
+
+impl SshReader {
+    /// Reads one frame from the node.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the frame could not be read.
+    pub fn read_frame(&mut self) -> Result<Frame, String> {
+        let mut link = StdioLink::new(&mut self.stdout, Vec::new());
+        link.read_frame()
+            .map_err(|error| format!("the channel to {} failed: {error}", self.node))
+    }
+}
+
+impl crate::fleet::placement::FrameReader for SshReader {
+    fn read(&mut self) -> Result<Frame, String> {
+        self.read_frame()
+    }
+}
+
+/// The write half of a split ssh channel.
+pub struct SshWriter {
+    stdin: Box<dyn Write + Send>,
+    node: String,
+}
+
+impl SshWriter {
+    /// Writes one frame to the node.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the frame could not be written.
+    pub fn write_frame(&mut self, frame: &Frame) -> Result<(), String> {
+        let mut link = StdioLink::new(std::io::empty(), &mut self.stdin);
+        link.write_frame(frame)
+            .map_err(|error| format!("the channel to {} failed: {error}", self.node))
+    }
+}
+
+impl SshSession<Box<dyn Process>> {
+    /// Splits the channel so a reader can wait while the writer stays free.
+    ///
+    /// Returns the reader, the writer and the diagnostics stream. A process
+    /// that cannot give up its pipes, as a test double may not, returns none.
+    #[must_use]
+    pub fn split(self) -> Option<(SshReader, SshWriter, Box<dyn BufRead + Send>)> {
+        let streams = self.process.take_streams()?;
+        Some((
+            SshReader {
+                stdout: streams.stdout,
+                node: self.node.clone(),
+            },
+            SshWriter {
+                stdin: streams.stdin,
+                node: self.node,
+            },
+            streams.stderr,
+        ))
     }
 }
 
