@@ -85,3 +85,29 @@ fn a_missing_socket_names_the_path_and_says_the_node_is_not_running() {
     assert!(error.to_string().contains("is not running"));
     assert!(error.to_string().contains(&path.display().to_string()));
 }
+
+/// The directory holding the socket is made owner-only, whether it is new or
+/// was left open by an earlier install.
+#[test]
+fn the_state_directory_is_made_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let fresh = root.path().join("fresh");
+    let _fresh = listen(&fresh.display().to_string(), &silent()).expect("the socket binds");
+    let mode = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .expect("the directory exists")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode(&fresh), 0o700);
+
+    let open = root.path().join("open");
+    std::fs::create_dir(&open).expect("the directory is made");
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755))
+        .expect("the mode is set");
+    let _open = listen(&open.display().to_string(), &silent()).expect("the socket binds");
+    assert_eq!(mode(&open), 0o700);
+}

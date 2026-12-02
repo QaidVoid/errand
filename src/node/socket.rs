@@ -25,6 +25,10 @@ pub fn socket_path(state_dir: &str) -> PathBuf {
 
 /// Binds the node's control socket, removing a stale one first.
 ///
+/// The state directory is made owner-only first, so no other user can reach
+/// the socket even in the moment between binding it and narrowing its own
+/// mode. That is why no umask is set around the bind: a umask is process-wide
+/// and would change the mode of files other threads create at that moment.
 /// A socket file that no process answers is left from a crash and is removed.
 /// A socket with a live listener is another node daemon: binding over it would
 /// take its place silently, so it is refused by name.
@@ -33,8 +37,7 @@ pub fn socket_path(state_dir: &str) -> PathBuf {
 ///
 /// Returns the reason the socket could not be bound.
 pub fn listen(state_dir: &str, log: &Logger) -> Result<UnixListener, String> {
-    std::fs::create_dir_all(state_dir)
-        .map_err(|error| format!("cannot create the state directory: {error}"))?;
+    owner_only_dir(state_dir, log)?;
     let path = socket_path(state_dir);
     if path.exists() {
         if UnixStream::connect(&path).is_ok() {
@@ -56,6 +59,45 @@ pub fn listen(state_dir: &str, log: &Logger) -> Result<UnixListener, String> {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
         .map_err(|error| format!("cannot restrict {}: {error}", path.display()))?;
     Ok(listener)
+}
+
+/// Creates the state directory owner-only, or narrows an existing one.
+///
+/// A directory another user owns is refused: narrowing it would not make it
+/// ours, and its owner could still reach the socket.
+fn owner_only_dir(state_dir: &str, log: &Logger) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(state_dir)
+        .map_err(|error| format!("cannot create the state directory {state_dir}: {error}"))?;
+    let metadata = std::fs::metadata(state_dir)
+        .map_err(|error| format!("cannot read the state directory {state_dir}: {error}"))?;
+    let ours = nix::unistd::getuid().as_raw();
+    if metadata.uid() != ours {
+        return Err(format!(
+            "the state directory {state_dir} belongs to uid {}, not this daemon's uid {ours}; \
+             give it to the daemon user",
+            metadata.uid()
+        ));
+    }
+    if metadata.mode() & 0o077 != 0 {
+        std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("cannot restrict the state directory {state_dir}: {error}"))?;
+        log.warn(
+            "restricted the state directory to its owner, since it holds the node socket",
+            &fields([
+                ("path", LogValue::from(state_dir)),
+                (
+                    "was",
+                    LogValue::from(format!("{:o}", metadata.mode() & 0o777)),
+                ),
+            ]),
+        );
+    }
+    Ok(())
 }
 
 /// The uid behind a connected unix socket, as the kernel reports it.
