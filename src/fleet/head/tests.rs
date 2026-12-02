@@ -262,8 +262,14 @@ impl ThreadFactory for FakeThreads {
         Box::pin(async { Err("not used".to_owned()) })
     }
 
-    fn port_for(self: Arc<Self>, _thread_id: String) -> FoundView {
-        Box::pin(async { None })
+    fn port_for(self: Arc<Self>, thread_id: String) -> FoundView {
+        let view = self
+            .views
+            .lock()
+            .expect("the views lock")
+            .get(&thread_id)
+            .map(|view| Arc::clone(view) as Arc<dyn SessionView>);
+        Box::pin(async move { view })
     }
 }
 
@@ -273,19 +279,29 @@ struct Harness {
     nodes: Arc<Nodes>,
     threads: Arc<FakeThreads>,
     replies: Arc<Mutex<Vec<String>>>,
-    _state: tempfile::TempDir,
+    state: Arc<tempfile::TempDir>,
 }
 
 fn harness(fleet: &FleetConfig, nodes: Arc<Nodes>) -> Harness {
-    let state = tempfile::tempdir().expect("a temporary directory");
-    let registry = NodeRegistry::new(
+    let state = Arc::new(tempfile::tempdir().expect("a temporary directory"));
+    harness_over(fleet, nodes, Arc::new(FakeThreads::default()), state)
+}
+
+/// A head over an existing state directory and chat, as a restarted head is.
+fn harness_over(
+    fleet: &FleetConfig,
+    nodes: Arc<Nodes>,
+    threads: Arc<FakeThreads>,
+    state: Arc<tempfile::TempDir>,
+) -> Harness {
+    let mut registry = NodeRegistry::new(
         &state.path().display().to_string(),
         Some(fleet),
         Box::new(crate::fleet::registry::disk::Disk),
         Arc::new(crate::fleet::registry::SystemClock),
         silent(),
     );
-    let threads = Arc::new(FakeThreads::default());
+    registry.load();
     let replies = Arc::new(Mutex::new(Vec::new()));
     let kept = Arc::clone(&replies);
     let head = Head::new(HeadOptions {
@@ -303,6 +319,7 @@ fn harness(fleet: &FleetConfig, nodes: Arc<Nodes>) -> Harness {
         model: "muse-lite".to_owned(),
         answer_timeout: Duration::from_millis(200),
         redial_first: Duration::from_millis(10),
+        heartbeat_every: Duration::from_millis(20),
         log: silent(),
     });
     Harness {
@@ -310,7 +327,7 @@ fn harness(fleet: &FleetConfig, nodes: Arc<Nodes>) -> Harness {
         nodes,
         threads,
         replies,
-        _state: state,
+        state,
     }
 }
 
@@ -721,6 +738,97 @@ async fn an_unreachable_node_is_retried_and_marked_lost() {
         .iter()
         .any(|status| status.name == "build-1" && status.lost);
     assert!(lost, "the node is marked lost");
+}
+
+/// A head that restarts picks up both threads it placed: messages reach
+/// their sessions, and the node is told how far each thread was shown so
+/// nothing is shown twice.
+#[tokio::test]
+async fn a_restarted_head_keeps_its_threads_working() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let first = harness(&fleet, Nodes::with(&[]));
+    first.start("m-1").await;
+    first.start("m-2").await;
+    first.nodes.push("build-1", event("thread-m-1", 4, "one"));
+    first.nodes.push("build-1", event("thread-m-2", 9, "two"));
+    let view = first.threads.view("thread-m-2");
+    eventually("both events are shown", || posts(&view).len() == 1).await;
+    eventually("the first event is shown", || {
+        posts(&first.threads.view("thread-m-1")).len() == 1
+    })
+    .await;
+    first.head.shutdown().await;
+
+    let nodes = Nodes::with(&[]);
+    let second = harness_over(
+        &fleet,
+        Arc::clone(&nodes),
+        Arc::clone(&first.threads),
+        Arc::clone(&first.state),
+    );
+    second.head.resume().await;
+    second.say("thread-m-1", "m-3", "again").await;
+    second.say("thread-m-2", "m-4", "and again").await;
+    second.nodes.push("build-1", event("thread-m-2", 9, "two"));
+    second
+        .nodes
+        .push("build-1", event("thread-m-2", 10, "three"));
+    eventually("the new event is shown", || posts(&view).len() == 2).await;
+
+    let frames = nodes.received("build-1");
+    let Some(Frame::Hello { applied_seq, .. }) = frames.first() else {
+        panic!("the link opens with a Hello: {frames:?}");
+    };
+    assert_eq!(
+        applied_seq,
+        &BTreeMap::from([("thread-m-1".to_owned(), 4), ("thread-m-2".to_owned(), 9)])
+    );
+    let delivered = frames
+        .iter()
+        .filter(|frame| matches!(frame, Frame::Deliver { .. }))
+        .count();
+    assert_eq!(delivered, 2);
+    assert!(starts(&frames).is_empty(), "nothing is started again");
+    assert_eq!(posts(&view), ["two", "three"]);
+    assert!(second.replies().is_empty(), "{:?}", second.replies());
+}
+
+/// The head asks its nodes for heartbeats on its own, and keeps how far
+/// each thread was shown on disk without waiting to stop.
+#[tokio::test]
+async fn heartbeats_are_asked_for_and_placements_are_kept() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    harness.head.resume().await;
+    harness.start("m-1").await;
+    harness
+        .nodes
+        .push("build-1", event("thread-m-1", 5, "seen"));
+
+    eventually("a heartbeat is asked for", || {
+        harness
+            .nodes
+            .received("build-1")
+            .iter()
+            .any(|frame| matches!(frame, Frame::Heartbeat { .. }))
+    })
+    .await;
+    let kept = || {
+        harness
+            .head
+            .shared
+            .options
+            .registry
+            .lock()
+            .expect("the registry lock")
+            .placements()
+            .get("thread-m-1")
+            .map(|placement| (placement.node.clone(), placement.applied))
+    };
+    eventually("the shown sequence is kept", || {
+        kept() == Some(("build-1".to_owned(), 5))
+    })
+    .await;
 }
 
 #[tokio::test]

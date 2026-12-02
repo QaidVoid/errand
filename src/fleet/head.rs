@@ -8,6 +8,10 @@
 //! configured nodes in order and waiting, for a bounded time, for the answer
 //! that names its thread. No sandbox and no session runtime is built here:
 //! the node owns both.
+//!
+//! Which node runs each thread, and the last sequence shown in it, is kept
+//! in the registry. A restarted head reads it back and dials those nodes
+//! naming what it showed, so its threads carry on without a repeat.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -21,10 +25,10 @@ use crate::daemon::{ReplyInChannel, SlashCommand};
 use crate::fleet::placement::{
     Channel, ConfiguredNode, Dial, FrameReader, FrameWriter, PlacementFailure, Placer, Reservation,
 };
-use crate::fleet::registry::NodeRegistry;
+use crate::fleet::registry::{NodeRegistry, Placement};
 use crate::log::{LogValue, Logger, fields};
 use crate::node::protocol::{
-    Attachment, EndCause, FRAME_VERSION, Frame, Message, RejectReason, Spec,
+    Attachment, EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, Spec,
 };
 use crate::session::attachments::RawAttachment;
 use crate::session::event::{Answer, NoticeLevel, SessionEvent};
@@ -47,6 +51,13 @@ pub const REDIAL_FIRST: Duration = Duration::from_secs(1);
 /// The longest a head waits between two redials of a lost node.
 pub const REDIAL_MAX: Duration = Duration::from_secs(60);
 
+/// How often a head asks each node it holds a link to for a heartbeat.
+///
+/// The answer keeps the registry current for fleet status, and each round
+/// writes how far every thread has been shown, so a head that dies without
+/// stopping repeats at most this much in each thread when it comes back.
+pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(15);
+
 /// What a head needs to place and drive sessions.
 pub struct HeadOptions {
     /// The configured nodes and their capacity.
@@ -67,6 +78,8 @@ pub struct HeadOptions {
     pub answer_timeout: Duration,
     /// How long the first redial of a lost node waits.
     pub redial_first: Duration,
+    /// How often each linked node is asked for a heartbeat.
+    pub heartbeat_every: Duration,
     /// Where the head reports what it is doing.
     pub log: Logger,
 }
@@ -133,6 +146,46 @@ impl Head {
                 dialing: tokio::sync::Mutex::new(()),
             }),
         }
+    }
+
+    /// Picks up the threads a previous head placed, then keeps them current.
+    ///
+    /// Each kept thread gets its chat view back before this returns, so a
+    /// message to it is delivered rather than refused. Its node is dialled in
+    /// the background, naming the last sequence shown, so the node sends only
+    /// what the thread has not seen. A thread whose node is no longer
+    /// configured, or whose chat thread is gone, is forgotten and logged. A
+    /// node that cannot be reached is redialled as a lost one. From then on,
+    /// every linked node is asked for a heartbeat on a fixed period.
+    pub async fn resume(&self) {
+        let shared = &self.shared;
+        let kept = shared
+            .options
+            .registry
+            .lock()
+            .expect("the registry lock")
+            .placements()
+            .clone();
+        let mut nodes = BTreeSet::new();
+        for (thread, placement) in kept {
+            if let Some(node) = shared.restore(&thread, placement).await {
+                nodes.insert(node);
+            }
+        }
+        shared.persist();
+        for node in nodes {
+            let shared = Arc::clone(shared);
+            tokio::spawn(async move {
+                if let Err(detail) = shared.link(&node).await {
+                    shared.went_away(
+                        &node,
+                        detail,
+                        "a node with kept threads could not be reached",
+                    );
+                }
+            });
+        }
+        shared.ping();
     }
 
     /// Handles one message the gateway admitted.
@@ -217,6 +270,7 @@ impl Head {
     /// them up from the applied sequences it names. Only a node's own stop
     /// ends them.
     pub async fn shutdown(&self) {
+        self.shared.persist();
         let links: Vec<Writer> = {
             let mut state = self.shared.lock();
             state.closing = true;
@@ -341,7 +395,10 @@ impl Shared {
                 continue;
             }
             match tokio::time::timeout(self.options.answer_timeout, answered).await {
-                Ok(Ok(StartAnswer::Started)) => return Ok(name),
+                Ok(Ok(StartAnswer::Started)) => {
+                    self.persist();
+                    return Ok(name);
+                }
                 Ok(Ok(StartAnswer::Rejected(reason))) => {
                     self.abandon(thread);
                     last = Some(PlacementFailure::Rejected { node: name, reason });
@@ -415,6 +472,104 @@ impl Shared {
         if let Some(reservation) = placed.and_then(|placed| placed.reservation) {
             self.options.placer.capacity().release(&reservation);
         }
+        self.persist();
+    }
+
+    /// Keeps each admitted thread's node, and how far it was shown, on disk.
+    fn persist(&self) {
+        let placements = {
+            let state = self.lock();
+            state
+                .threads
+                .iter()
+                .filter(|(thread, _)| !state.pending.contains_key(*thread))
+                .map(|(thread, placed)| {
+                    (
+                        thread.clone(),
+                        Placement {
+                            node: placed.node.clone(),
+                            applied: placed.applied,
+                        },
+                    )
+                })
+                .collect()
+        };
+        self.options
+            .registry
+            .lock()
+            .expect("the registry lock")
+            .keep_placements(placements);
+    }
+
+    /// Registers a thread a previous head placed, and names its node.
+    async fn restore(&self, thread: &str, placement: Placement) -> Option<String> {
+        let forget = |why: &str| {
+            self.options.log.warn(
+                why,
+                &fields([
+                    ("thread", LogValue::from(thread)),
+                    ("node", LogValue::from(placement.node.as_str())),
+                ]),
+            );
+        };
+        if self.options.placer.node(&placement.node).is_none() {
+            forget("a kept thread names a node that is no longer configured; it is forgotten");
+            return None;
+        }
+        let Some(view) = Arc::clone(&self.options.threads)
+            .port_for(thread.to_owned())
+            .await
+        else {
+            forget("a kept thread is no longer in chat; it is forgotten");
+            return None;
+        };
+        let reservation = self
+            .options
+            .placer
+            .capacity()
+            .try_reserve(&placement.node, thread)
+            .ok();
+        let mut placed = self.placed(&placement.node, thread, view, reservation);
+        placed.applied = placement.applied;
+        self.lock().threads.insert(thread.to_owned(), placed);
+        Some(placement.node)
+    }
+
+    /// Asks every linked node for a heartbeat, on a fixed period, and keeps
+    /// the placements on disk after each round.
+    fn ping(self: &Arc<Self>) {
+        let shared = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(shared.options.heartbeat_every);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            every.tick().await;
+            loop {
+                every.tick().await;
+                let links: Vec<(String, Writer)> = {
+                    let state = shared.lock();
+                    if state.closing {
+                        return;
+                    }
+                    state
+                        .links
+                        .iter()
+                        .map(|(node, link)| (node.clone(), Arc::clone(&link.writer)))
+                        .collect()
+                };
+                for (node, writer) in links {
+                    if let Err(detail) = write(writer, ping(&node)).await {
+                        shared.options.log.warn(
+                            "a heartbeat could not be sent; the link reader will see it end",
+                            &fields([
+                                ("node", LogValue::from(node)),
+                                ("detail", LogValue::from(detail)),
+                            ]),
+                        );
+                    }
+                }
+                shared.persist();
+            }
+        });
     }
 
     /// Registers a thread on a node, with a task that shows its events in order.
@@ -672,9 +827,12 @@ impl Shared {
                     node.clone_into(reported);
                 }
                 self.options.placer.capacity().set_limits(node, *limits);
-                let mut registry = self.options.registry.lock().expect("the registry lock");
-                registry.record_heartbeat(&frame);
-                registry.save();
+                {
+                    let mut registry = self.options.registry.lock().expect("the registry lock");
+                    registry.record_heartbeat(&frame);
+                    registry.save();
+                }
+                self.persist();
             }
             Frame::Hello { .. } | Frame::Withdraw { .. } => {}
             Frame::NodeLost { reason, .. } => return Err(format!("the node reported {reason:?}")),
@@ -736,7 +894,6 @@ impl Shared {
             if state.closing {
                 return;
             }
-            state.lost.insert(node.to_owned());
             let waiting: Vec<String> = state
                 .pending
                 .iter()
@@ -751,8 +908,16 @@ impl Shared {
         for pending in pending {
             let _ = pending.answer.send(StartAnswer::Lost(detail.clone()));
         }
+        self.went_away(node, detail, "a node link was lost; redialing");
+    }
+
+    /// Marks a node lost, tells its threads once, and starts redialing it.
+    fn went_away(self: &Arc<Self>, node: &str, detail: String, what: &str) {
+        if !self.lock().lost.insert(node.to_owned()) {
+            return;
+        }
         self.options.log.warn(
-            "a node link was lost; redialing",
+            what,
             &fields([
                 ("node", LogValue::from(node)),
                 ("detail", LogValue::from(detail)),
@@ -848,6 +1013,30 @@ async fn write(writer: Writer, frame: Frame) -> Result<(), String> {
     })
     .await
     .map_err(|error| format!("the write task failed: {error}"))?
+}
+
+/// The heartbeat a head sends to ask a node for its own.
+///
+/// Only the node's answer carries counts; this one names the node and
+/// leaves every count at zero.
+fn ping(node: &str) -> Frame {
+    Frame::Heartbeat {
+        version: FRAME_VERSION,
+        node: node.to_owned(),
+        sessions: 0,
+        queue: 0,
+        bytes_behind: 0,
+        chat_429: 0,
+        provider_429: 0,
+        identify_count: 0,
+        poll_count: 0,
+        not_modified_count: 0,
+        limits: Limits {
+            max_concurrent_turns: 0,
+            max_live_sessions: 0,
+            max_queue_length: 0,
+        },
+    }
 }
 
 /// A warning shown in a thread.

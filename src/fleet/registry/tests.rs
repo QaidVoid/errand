@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::schema::FleetConfig;
 use crate::fleet::registry::{
-    Clock, DEPLOYMENT_FILENAME, Filesystem, NodeRegistry, NodeStatus, REGISTRY_FILENAME,
+    Clock, DEPLOYMENT_FILENAME, Filesystem, NodeRegistry, NodeStatus, PLACEMENTS_FILENAME,
+    Placement, REGISTRY_FILENAME,
 };
 use crate::issues::poll::{PollCounters, PollStatus};
 use crate::log::{LogFields, LogLevel, Logger};
@@ -553,4 +554,68 @@ fn a_lost_node_keeps_its_report_until_a_heartbeat_clears_it() {
         limits: frame_limits(),
     });
     assert!(!head.nodes()[0].lost);
+}
+
+/// A head's placements survive a reload, are written owner-only, and are
+/// not written again when nothing changed.
+#[test]
+fn placements_round_trip_and_are_written_only_on_change() {
+    let (mut head, files, clock, lines) = registry(None);
+    head.load();
+    let kept = BTreeMap::from([(
+        "thread-1".to_owned(),
+        Placement {
+            node: "build-1".to_owned(),
+            applied: 7,
+        },
+    )]);
+    head.keep_placements(kept.clone());
+    let path = Path::new("/state").join(PLACEMENTS_FILENAME);
+    let renames = |files: &FakeFiles| {
+        files
+            .state
+            .lock()
+            .unwrap()
+            .renames
+            .iter()
+            .filter(|(_, to)| to == &path)
+            .count()
+    };
+    assert_eq!(renames(&files), 1);
+    assert_eq!(files.state.lock().unwrap().modes.get(&path), Some(&0o600));
+
+    head.keep_placements(kept.clone());
+    assert_eq!(renames(&files), 1, "an unchanged map is not written again");
+
+    let mut again = open(files.clone(), clock, None, &lines);
+    again.load();
+    assert_eq!(again.placements(), &kept);
+}
+
+/// An unreadable placements file is reported and kept, not replaced.
+#[test]
+fn an_unparseable_placements_file_is_reported_and_left_alone() {
+    let (mut head, files, _clock, lines) = registry(None);
+    let path = Path::new("/state").join(PLACEMENTS_FILENAME);
+    files
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .insert(path.clone(), b"not json".to_vec());
+
+    head.load();
+
+    assert!(head.placements().is_empty());
+    assert!(
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, line)| line.contains("placements could not be parsed"))
+    );
+    assert_eq!(
+        files.state.lock().unwrap().files.get(&path),
+        Some(&b"not json".to_vec())
+    );
 }

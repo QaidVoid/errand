@@ -8,7 +8,9 @@
 //!
 //! The deployment id is generated here and kept in the same state directory,
 //! so every process that reads this state knows which deployment its sandboxes
-//! belong to. Both files use the owner-only temp-and-rename write the thread
+//! belong to. The node each thread runs on is kept here too, with the last
+//! sequence the head showed for it, so a restarted head picks its threads up
+//! where it left them. Every file uses the owner-only temp-and-rename write the thread
 //! index uses, and both the filesystem and the clock are injected so the
 //! registry's tests need neither a real disk nor a real clock.
 
@@ -28,6 +30,19 @@ pub const REGISTRY_FILENAME: &str = "nodes.json";
 
 /// Filename of the durable deployment id inside the state directory.
 pub const DEPLOYMENT_FILENAME: &str = "deployment.json";
+
+/// Filename of the head's thread placements inside the state directory.
+pub const PLACEMENTS_FILENAME: &str = "placements.json";
+
+/// Where one thread's session runs, and how far the head has shown it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Placement {
+    /// The node the session runs on.
+    pub node: String,
+    /// The last event sequence the head showed in the thread.
+    pub applied: u64,
+}
 
 /// Reads and writes bytes where the fleet state is kept.
 ///
@@ -291,6 +306,7 @@ struct StoredRegistry {
 pub struct NodeRegistry {
     path: PathBuf,
     deployment_path: PathBuf,
+    placements_path: PathBuf,
     fs: Box<dyn Filesystem>,
     clock: Arc<dyn Clock>,
     log: Logger,
@@ -302,6 +318,7 @@ pub struct NodeRegistry {
     /// The id this deployment's sandboxes carry, or why it could not be
     /// read.
     deployment: Result<Deployment, String>,
+    placements: BTreeMap<String, Placement>,
 }
 
 impl NodeRegistry {
@@ -319,6 +336,7 @@ impl NodeRegistry {
         Self {
             path: Path::new(state_dir).join(REGISTRY_FILENAME),
             deployment_path: Path::new(state_dir).join(DEPLOYMENT_FILENAME),
+            placements_path: Path::new(state_dir).join(PLACEMENTS_FILENAME),
             fs,
             clock,
             log,
@@ -334,6 +352,7 @@ impl NodeRegistry {
                     .collect()
             }),
             deployment: Err("the deployment id has not been read yet".to_owned()),
+            placements: BTreeMap::new(),
         }
     }
 
@@ -396,6 +415,7 @@ impl NodeRegistry {
     /// absent or unreadable registry leaves an empty node list.
     pub fn load(&mut self) {
         self.nodes.clear();
+        self.load_placements();
         self.read_deployment(true);
 
         let text = match self.fs.read(&self.path) {
@@ -443,6 +463,54 @@ impl NodeRegistry {
         };
         if let Err(why) = &self.deployment {
             self.error("the deployment id is not usable", why);
+        }
+    }
+
+    /// The node each thread runs on, as last kept.
+    #[must_use]
+    pub fn placements(&self) -> &BTreeMap<String, Placement> {
+        &self.placements
+    }
+
+    /// Keeps the head's placements, writing them only when they changed.
+    pub fn keep_placements(&mut self, placements: BTreeMap<String, Placement>) {
+        if placements == self.placements {
+            return;
+        }
+        self.placements = placements;
+        let body = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&self.placements).unwrap_or_default()
+        );
+        self.write(&self.placements_path, body.as_bytes());
+    }
+
+    /// Reads the placements file, leaving none when it is absent.
+    ///
+    /// A file that cannot be read or parsed is reported and left in place,
+    /// and the head starts with no threads: the sessions keep running on
+    /// their nodes, but their threads are not answered until it is fixed.
+    fn load_placements(&mut self) {
+        self.placements.clear();
+        let text = match self.fs.read(&self.placements_path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                self.error(
+                    "the thread placements could not be read",
+                    &error.to_string(),
+                );
+                return;
+            }
+        };
+        match serde_json::from_str(&text) {
+            Ok(placements) => self.placements = placements,
+            Err(error) => {
+                self.error(
+                    "the thread placements could not be parsed",
+                    &error.to_string(),
+                );
+            }
         }
     }
 

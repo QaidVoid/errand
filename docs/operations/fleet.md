@@ -148,6 +148,16 @@ the head has already shown, so the node replays only the rest, and each thread
 is told when the node is back. The sessions keep their slots meanwhile,
 because they are still running on the node.
 
+A head keeps which node runs each thread, and the last event it showed
+there, in `placements.json` in its state directory, written owner-only under
+a temporary name and renamed into place. A restarted head reads it, finds
+each thread in chat again and dials its node naming what it showed, so the
+threads carry on and nothing is shown twice. The head asks every linked
+node for a heartbeat every 15 seconds, which keeps fleet status current and
+writes the file again. A head that dies without stopping may repeat up to
+that much in each thread. A thread whose node is no longer configured, or
+whose chat thread is gone, is logged and forgotten.
+
 ## Fleet status
 
 `errand fleet status` reports from the head's local registry only. It reads
