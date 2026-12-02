@@ -1,0 +1,270 @@
+//! Tests for the node link over a real unix socket.
+
+use std::collections::BTreeMap;
+use std::io::BufReader;
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
+
+use super::handle;
+use crate::chat::budget::ResponseCounter;
+use crate::config::schema::EgressMode;
+use crate::log::{LogFields, Logger};
+use crate::node::daemon::{
+    Admission, BoxFuture, NodeDaemon, NodeDaemonOptions, PollSource, SessionOps,
+};
+use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, Spec};
+use crate::node::socket::{listen, socket_path};
+use crate::node::stdio::StdioLink;
+use crate::provider::usage::Provider429Counter;
+use crate::session::event_log::EventRecord;
+use crate::session::link_view::LinkQueue;
+
+fn silent() -> Logger {
+    Logger::new(LogFields::new(), Arc::new(|_level, _line| {}))
+}
+
+#[derive(Default)]
+struct FakeOps {
+    queues: Mutex<BTreeMap<String, LinkQueue>>,
+}
+
+impl SessionOps for FakeOps {
+    fn start<'a>(
+        &'a self,
+        thread_id: &'a str,
+        _spec: &'a Spec,
+    ) -> BoxFuture<'a, Result<LinkQueue, RejectReason>> {
+        let queue = LinkQueue::with_default_limit();
+        self.queues
+            .lock()
+            .expect("the queue lock")
+            .insert(thread_id.to_owned(), queue.clone());
+        Box::pin(async move { Ok(queue) })
+    }
+
+    fn deliver<'a>(
+        &'a self,
+        _thread_id: &'a str,
+        _message: &'a Message,
+    ) -> BoxFuture<'a, Result<Option<LinkQueue>, RejectReason>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn end<'a>(&'a self, _thread_id: &'a str, _cause: EndCause) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn withdraw<'a>(&'a self, _thread_id: &'a str, _message_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn records_from(&self, _thread_id: &str, _from_seq: u64) -> Vec<EventRecord> {
+        Vec::new()
+    }
+
+    fn last_seq(&self, _thread_id: &str) -> u64 {
+        0
+    }
+
+    fn sessions(&self) -> Vec<String> {
+        self.queues
+            .lock()
+            .expect("the queue lock")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn queue(&self, thread_id: &str) -> Option<LinkQueue> {
+        self.queues
+            .lock()
+            .expect("the queue lock")
+            .get(thread_id)
+            .cloned()
+    }
+}
+
+fn spec(provider: &str) -> Spec {
+    Spec {
+        project: "project".to_owned(),
+        model: "muse-lite".to_owned(),
+        provider: provider.to_owned(),
+        initial_prompt: "hello".to_owned(),
+        author_id: "owner".to_owned(),
+        author_name: Some("OctoCat".to_owned()),
+        attachments: Vec::new(),
+    }
+}
+
+fn node(ops: Arc<FakeOps>) -> NodeDaemon {
+    NodeDaemon::new(NodeDaemonOptions {
+        node: "node-1".to_owned(),
+        ops,
+        limits: Limits {
+            max_concurrent_turns: 1,
+            max_live_sessions: 2,
+            max_queue_length: 2,
+        },
+        provider429: Provider429Counter::default(),
+        chat_429: ResponseCounter::default(),
+        identifies: Arc::new(AtomicU64::new(0)),
+        poll: PollSource::default(),
+        admission: Arc::new(Admission::new(["acme"], EgressMode::Proxy)),
+        log: silent(),
+    })
+}
+
+/// One client channel to the node, with a reader and a writer.
+struct Client {
+    link: StdioLink<BufReader<UnixStream>, UnixStream>,
+}
+
+impl Client {
+    fn open(path: &std::path::Path) -> Self {
+        let stream = UnixStream::connect(path).expect("the node accepts a link");
+        let reader = BufReader::new(stream.try_clone().expect("the client socket clones"));
+        Self {
+            link: StdioLink::new(reader, stream),
+        }
+    }
+
+    fn hello(&mut self) {
+        self.link
+            .write_frame(&Frame::Hello {
+                version: FRAME_VERSION,
+                applied_seq: BTreeMap::new(),
+            })
+            .expect("the Hello is written");
+        let answer = self.link.read_frame().expect("the node answers its Hello");
+        assert!(matches!(answer, Frame::Hello { .. }), "{answer:?}");
+    }
+}
+
+/// Accepts one connection, drives it to its end, and returns.
+async fn one_link(
+    listener: &std::os::unix::net::UnixListener,
+    daemon: &Arc<NodeDaemon>,
+    ops: &Arc<FakeOps>,
+) {
+    let listener = listener.try_clone().expect("the listener clones");
+    let stream =
+        tokio::task::spawn_blocking(move || listener.accept().expect("a client connects").0)
+            .await
+            .expect("the accept finishes");
+    handle(
+        stream,
+        Arc::clone(daemon),
+        Arc::clone(ops) as Arc<dyn SessionOps>,
+        silent(),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_provider_is_refused_over_the_socket() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let state = dir.path().display().to_string();
+    let listener = listen(&state, &silent()).expect("the node socket binds");
+    let path = socket_path(&state);
+    let ops = Arc::new(FakeOps::default());
+    let daemon = Arc::new(node(Arc::clone(&ops)));
+
+    let client = std::thread::spawn(move || {
+        let mut client = Client::open(&path);
+        client.hello();
+        client
+            .link
+            .write_frame(&Frame::Start {
+                version: FRAME_VERSION,
+                thread_id: "thread-1".to_owned(),
+                spec: spec("unknown"),
+            })
+            .expect("the Start is written");
+        client.link.read_frame().expect("the refusal arrives")
+    });
+    one_link(&listener, &daemon, &ops).await;
+    let answer = client.join().expect("the client finishes");
+
+    assert_eq!(
+        answer,
+        Frame::Rejected {
+            version: FRAME_VERSION,
+            thread_id: "thread-1".to_owned(),
+            reason: RejectReason::UnknownProvider,
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_survives_the_link_that_started_it() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let state = dir.path().display().to_string();
+    let listener = listen(&state, &silent()).expect("the node socket binds");
+    let path = socket_path(&state);
+    let ops = Arc::new(FakeOps::default());
+    let daemon = Arc::new(node(Arc::clone(&ops)));
+
+    let first = std::thread::spawn({
+        let path = path.clone();
+        move || {
+            let mut client = Client::open(&path);
+            client.hello();
+            client
+                .link
+                .write_frame(&Frame::Start {
+                    version: FRAME_VERSION,
+                    thread_id: "thread-1".to_owned(),
+                    spec: spec("acme"),
+                })
+                .expect("the Start is written");
+            let answer = client.link.read_frame().expect("the answer arrives");
+            assert!(
+                matches!(answer, Frame::Heartbeat { sessions: 1, .. }),
+                "{answer:?}"
+            );
+        }
+    });
+    one_link(&listener, &daemon, &ops).await;
+    first.join().expect("the first client finishes");
+
+    let second = std::thread::spawn({
+        let path = path.clone();
+        move || {
+            let mut client = Client::open(&path);
+            client.hello();
+            client
+                .link
+                .write_frame(&Frame::Heartbeat {
+                    version: FRAME_VERSION,
+                    node: "node-1".to_owned(),
+                    sessions: 0,
+                    queue: 0,
+                    bytes_behind: 0,
+                    chat_429: 0,
+                    provider_429: 0,
+                    identify_count: 0,
+                    poll_count: 0,
+                    not_modified_count: 0,
+                    limits: Limits {
+                        max_concurrent_turns: 1,
+                        max_live_sessions: 2,
+                        max_queue_length: 2,
+                    },
+                })
+                .expect("the Heartbeat is written");
+            client.link.read_frame().expect("the report arrives")
+        }
+    });
+    one_link(&listener, &daemon, &ops).await;
+    let answer = second.join().expect("the second client finishes");
+
+    assert!(
+        matches!(answer, Frame::Heartbeat { sessions: 1, .. }),
+        "the session did not survive the link: {answer:?}"
+    );
+}

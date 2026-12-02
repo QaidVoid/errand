@@ -276,3 +276,6 @@ fn frame_type(frame: &Frame) -> String {
 pub fn served_path(state_dir: &str) -> String {
     socket_path(state_dir).display().to_string()
 }
+
+#[cfg(test)]
+mod tests;

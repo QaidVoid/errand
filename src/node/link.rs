@@ -250,6 +250,15 @@ impl LinkWriter {
                 }
             }
             if self.queues.is_empty() {
+                if let Some(receiver) = commands.as_deref_mut() {
+                    match receiver.recv().await {
+                        Some((thread_id, queue)) => {
+                            self.add(thread_id, queue);
+                            continue;
+                        }
+                        None => return Ok(()),
+                    }
+                }
                 return Ok(());
             }
             if sent_any {
