@@ -6,7 +6,7 @@
 //! attached. The runtime behind this daemon is injected, so admission and
 //! control can be tested without a sandbox, a provider or a network.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +28,6 @@ use crate::session::link_view::LinkQueue;
 /// A future returned by an asynchronous session operation.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// One message to deliver to an existing session.
 /// What a node admits, decided from its own configuration and nothing on the link.
 ///
 /// A head can name any provider it likes in a frame. The node holds the routes
@@ -206,8 +205,6 @@ pub struct NodeDaemonOptions {
 
 struct State {
     applied_seq: BTreeMap<String, u64>,
-    /// Sessions already handed to the writer on this link.
-    added: BTreeSet<String>,
     stopped: bool,
 }
 
@@ -230,7 +227,6 @@ impl NodeDaemon {
             options,
             state: Mutex::new(State {
                 applied_seq: BTreeMap::new(),
-                added: BTreeSet::new(),
                 stopped: false,
             }),
             writer: Mutex::new(None),
@@ -251,7 +247,6 @@ impl NodeDaemon {
     ) -> (Vec<Frame>, Vec<(String, LinkQueue)>) {
         let mut state = self.state.lock().expect("the daemon state lock");
         state.applied_seq = applied_seq;
-        state.added.clear();
         state.stopped = false;
         let queues: Vec<(String, LinkQueue)> = self
             .options
@@ -260,9 +255,6 @@ impl NodeDaemon {
             .into_iter()
             .filter_map(|thread| self.options.ops.queue(&thread).map(|queue| (thread, queue)))
             .collect();
-        for (thread, _) in &queues {
-            state.added.insert(thread.clone());
-        }
         let frames = vec![Self::hello(&state.applied_seq)];
         (frames, queues)
     }
@@ -334,7 +326,6 @@ impl NodeDaemon {
                 self.options.ops.shutdown().await;
                 let mut state = self.state.lock().expect("the daemon state lock");
                 state.stopped = true;
-                state.added.clear();
                 drop(state);
                 self.options
                     .log
@@ -432,8 +423,6 @@ impl NodeDaemon {
 
     async fn finish(&self, thread_id: String, cause: EndCause) {
         self.options.ops.end(&thread_id, cause).await;
-        let mut state = self.state.lock().expect("the daemon state lock");
-        state.added.remove(&thread_id);
         self.options.log.info(
             "a session ended on this node",
             &fields([("thread", LogValue::from(thread_id))]),
@@ -441,11 +430,10 @@ impl NodeDaemon {
     }
 
     /// Hands a newly started or resumed session's queue to the link writer.
+    ///
+    /// Handing over a queue the writer already holds is harmless: the writer
+    /// skips every sequence it has sent.
     fn add_queue(&self, thread_id: String, queue: LinkQueue) {
-        let mut state = self.state.lock().expect("the daemon state lock");
-        if !state.added.insert(thread_id.clone()) {
-            return;
-        }
         if let Some(writer) = self.writer.lock().expect("the writer lock").as_ref() {
             let _ = writer.send((thread_id, queue));
         }

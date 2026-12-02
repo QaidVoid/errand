@@ -88,6 +88,13 @@ pub trait SessionView: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), ViewError>> + Send + 'a>> {
         self.observe(event)
     }
+
+    /// Sees an event as the session's log numbers it.
+    ///
+    /// Called under the fan-out's lock, in log order, before any view is
+    /// shown the event. Only a view that forwards the log's own numbering
+    /// needs it, and it must not block.
+    fn logged(&self, _seq: u64, _event: &SessionEvent) {}
 }
 
 /// The state a view needs in order to look right the moment it attaches.
@@ -453,7 +460,10 @@ impl ViewFanOut {
             let mut inner = self.inner.lock().expect("the view fan-out lock");
             if let Some(event_log) = &self.event_log {
                 let mut owner = event_log.lock().expect("the event log lock");
-                owner.append(event.clone());
+                let seq = owner.append(event.clone());
+                for view in &inner.views {
+                    view.logged(seq, &event);
+                }
             }
             self.record(&mut inner, attachment.as_ref().unwrap_or(&event));
             inner.views.clone()

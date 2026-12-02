@@ -63,12 +63,16 @@ Replay is therefore not cut short by the transcript's entry or byte caps: a
 session far past those bounds still replays in order from any sequence the
 log still holds.
 
-A head keeps an applied sequence per session and sends a replay request from
-that sequence. The node advances the applied sequence before it posts each
-frame. Replay runs at lower priority than live events, releasing one record
-for a fixed number of live events, so a long history cannot starve new
-activity. When the link is cut, replay resumes from the head's applied
-sequence and reproduces the live stream with no duplicate and no hole.
+A head keeps an applied sequence per session and names it in the `Hello` that
+opens each link. The node advances the applied sequence before it posts each
+frame. Live events travel with the sequence the log gave them, so the link and
+the log number every event the same way. A session's unsent history goes out
+before its live events, in log order, and takes turns with the other sessions
+on the link so a long history cannot hold them back. The node skips any
+sequence it has already sent, so history read from the log and the same
+events still queued for the link are sent once. When the link is cut, replay
+resumes from the head's applied sequence and reproduces the live stream with
+no duplicate and no hole.
 
 ## At-most-once posts and the crash gap
 

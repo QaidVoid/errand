@@ -200,7 +200,6 @@ async fn handle(
     for (thread, queue) in queues {
         let applied = applied.get(&thread).copied().unwrap_or(0);
         writer.set_applied_seq(&thread, applied);
-        let _ = queue.drain();
         writer.add(thread, queue);
     }
     let (additions, mut added) = mpsc::unbounded_channel();
