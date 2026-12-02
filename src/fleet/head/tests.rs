@@ -1013,3 +1013,5 @@ async fn a_fleet_with_no_nodes_refuses_a_start() {
     assert!(harness.nodes.dialed().is_empty());
     assert_eq!(harness.replies().len(), 1);
 }
+
+mod live;
