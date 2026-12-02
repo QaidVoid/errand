@@ -332,19 +332,6 @@ impl NodeDaemon {
                 drop(state);
                 Ok(vec![heartbeat])
             }
-            Frame::Replay {
-                session, from_seq, ..
-            } => {
-                let records = self.options.ops.records_from(&session, from_seq);
-                self.options.log.debug(
-                    "a replay was asked for on the link",
-                    &fields([
-                        ("thread", LogValue::from(session)),
-                        ("records", LogValue::from(records.len())),
-                    ]),
-                );
-                Ok(Vec::new())
-            }
             Frame::Shutdown { .. } => {
                 self.options.log.info(
                     "the head is closing its link; sessions keep running",
@@ -514,7 +501,6 @@ fn frame_version(frame: &Frame) -> u8 {
         | Frame::Heartbeat { version, .. }
         | Frame::Gap { version, .. }
         | Frame::Withdraw { version, .. }
-        | Frame::Replay { version, .. }
         | Frame::Event { version, .. }
         | Frame::Shutdown { version }
         | Frame::NodeLost { version, .. } => *version,

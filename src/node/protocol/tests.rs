@@ -243,11 +243,6 @@ fn frames() -> Vec<Frame> {
             thread_id: "thread".to_owned(),
             message_id: "message".to_owned(),
         },
-        Frame::Replay {
-            version: FRAME_VERSION,
-            session: "thread".to_owned(),
-            from_seq: 1,
-        },
         Frame::Event {
             version: FRAME_VERSION,
             thread_id: "thread".to_owned(),
@@ -271,7 +266,6 @@ fn allowed_keys() -> &'static [&'static str] {
         "type",
         "version",
         "threadId",
-        "session",
         "spec",
         "project",
         "model",
@@ -509,19 +503,6 @@ fn hello_carries_one_applied_sequence_per_session() {
     assert_eq!(keys.next().as_deref(), Some("alpha"));
     assert_eq!(keys.next().as_deref(), Some("beta"));
     assert!(keys.next().is_none());
-}
-
-#[test]
-fn a_replay_asks_for_one_session_by_name() {
-    let frame = Frame::Replay {
-        version: FRAME_VERSION,
-        session: "thread-7".to_owned(),
-        from_seq: 42,
-    };
-    let value = serde_json::to_value(&frame).expect("the frame serializes");
-    assert_eq!(value["session"], "thread-7");
-    assert_eq!(value["fromSeq"], 42);
-    assert!(value.get("threadId").is_none());
 }
 
 #[test]

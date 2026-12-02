@@ -680,10 +680,7 @@ impl Shared {
             Frame::Hello { .. } | Frame::Withdraw { .. } => {}
             Frame::NodeLost { reason, .. } => return Err(format!("the node reported {reason:?}")),
             Frame::Shutdown { .. } => return Err("the node is shutting down".to_owned()),
-            Frame::Start { .. }
-            | Frame::Deliver { .. }
-            | Frame::End { .. }
-            | Frame::Replay { .. } => {
+            Frame::Start { .. } | Frame::Deliver { .. } | Frame::End { .. } => {
                 self.options.log.warn(
                     "a node sent a frame meant for a node",
                     &fields([("node", LogValue::from(node))]),

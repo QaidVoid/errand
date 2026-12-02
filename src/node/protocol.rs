@@ -328,15 +328,6 @@ pub enum Frame {
         /// The id the chat service gave the message.
         message_id: String,
     },
-    /// Asks for a session's events from one sequence onwards.
-    Replay {
-        /// The format version of this frame.
-        version: u8,
-        /// The session whose events are wanted.
-        session: String,
-        /// The first sequence to send.
-        from_seq: u64,
-    },
     /// Carries one sequenced event from a session.
     Event {
         /// The format version of this frame.
