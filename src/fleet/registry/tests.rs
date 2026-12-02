@@ -179,6 +179,7 @@ fn status() -> NodeStatus {
             max_live_sessions: 13,
             max_queue_length: 14,
         },
+        lost: false,
     }
 }
 
@@ -521,4 +522,35 @@ fn only_a_startup_read_draws_a_deployment_id() {
 
     let drawn = NodeRegistry::deployment_id_for(&dir, &log).expect("an id is drawn");
     assert_eq!(NodeRegistry::existing_deployment_id(&dir, &log), Ok(drawn));
+}
+
+/// A dropped link marks the node lost without forgetting what it last
+/// reported, and the node's next heartbeat clears the mark.
+#[test]
+fn a_lost_node_keeps_its_report_until_a_heartbeat_clears_it() {
+    let (mut head, _files, _clock, _lines) = registry(None);
+    head.load();
+    head.update(status());
+    head.mark_lost("node-a");
+    head.mark_lost("node-unknown");
+
+    let nodes = head.nodes();
+    assert_eq!(nodes.len(), 1, "an unknown node is not invented");
+    assert!(nodes[0].lost);
+    assert_eq!(nodes[0].sessions, 3);
+
+    head.record_heartbeat(&Frame::Heartbeat {
+        version: FRAME_VERSION,
+        node: "node-a".to_owned(),
+        sessions: 1,
+        queue: 0,
+        bytes_behind: 0,
+        chat_429: 0,
+        provider_429: 0,
+        identify_count: 0,
+        poll_count: 0,
+        not_modified_count: 0,
+        limits: frame_limits(),
+    });
+    assert!(!head.nodes()[0].lost);
 }

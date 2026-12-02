@@ -39,6 +39,14 @@ use crate::session::views::SessionView;
 /// is told to end the session and treated as having refused.
 pub const START_ANSWER_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// How long a head waits before its first redial of a lost node.
+///
+/// Each failed redial doubles the wait, up to [`REDIAL_MAX`].
+pub const REDIAL_FIRST: Duration = Duration::from_secs(1);
+
+/// The longest a head waits between two redials of a lost node.
+pub const REDIAL_MAX: Duration = Duration::from_secs(60);
+
 /// What a head needs to place and drive sessions.
 pub struct HeadOptions {
     /// The configured nodes and their capacity.
@@ -57,6 +65,8 @@ pub struct HeadOptions {
     pub model: String,
     /// How long a start waits for its node's answer.
     pub answer_timeout: Duration,
+    /// How long the first redial of a lost node waits.
+    pub redial_first: Duration,
     /// Where the head reports what it is doing.
     pub log: Logger,
 }
@@ -77,6 +87,7 @@ struct State {
     links: BTreeMap<String, Link>,
     threads: BTreeMap<String, Placed>,
     pending: BTreeMap<String, Pending>,
+    lost: BTreeSet<String>,
     generation: u64,
     closing: bool,
 }
@@ -534,7 +545,7 @@ impl Shared {
                 .await
                 .map_err(|error| format!("the dial task failed: {error}"))??;
         let writer: Writer = Arc::new(Mutex::new(channel.writer));
-        let generation = {
+        let (generation, restored) = {
             let mut state = self.lock();
             state.generation += 1;
             let generation = state.generation;
@@ -545,12 +556,15 @@ impl Shared {
                     writer: Arc::clone(&writer),
                 },
             );
-            generation
+            (generation, state.lost.remove(node))
         };
         self.options.log.info(
             "a node link is open",
             &fields([("node", LogValue::from(node))]),
         );
+        if restored {
+            self.tell_node(node, &format!("reconnected to {node}"));
+        }
         self.read(node.to_owned(), generation, channel.reader);
         Ok(writer)
     }
@@ -698,7 +712,20 @@ impl Shared {
         }
     }
 
+    /// Shows a warning in every thread placed on a node.
+    fn tell_node(&self, node: &str, text: &str) {
+        for placed in self.lock().threads.values() {
+            if placed.node == node {
+                let _ = placed.events.send(notice(text.to_owned()));
+            }
+        }
+    }
+
     /// Handles a link that ended, unless a newer link already replaced it.
+    ///
+    /// Starts waiting on the link are answered as failed. The node's threads
+    /// are told once, the node is marked lost, and a redial begins. The
+    /// sessions are still running on the node, so their slots stay held.
     fn lost(self: &Arc<Self>, node: &str, generation: u64, detail: String) {
         let pending = {
             let mut state = self.lock();
@@ -713,6 +740,7 @@ impl Shared {
             if state.closing {
                 return;
             }
+            state.lost.insert(node.to_owned());
             let waiting: Vec<String> = state
                 .pending
                 .iter()
@@ -728,12 +756,59 @@ impl Shared {
             let _ = pending.answer.send(StartAnswer::Lost(detail.clone()));
         }
         self.options.log.warn(
-            "a node link was lost",
+            "a node link was lost; redialing",
             &fields([
                 ("node", LogValue::from(node)),
                 ("detail", LogValue::from(detail)),
             ]),
         );
+        self.options
+            .registry
+            .lock()
+            .expect("the registry lock")
+            .mark_lost(node);
+        self.tell_node(
+            node,
+            &format!(
+                "lost the link to {node}; the session keeps running there while the head reconnects"
+            ),
+        );
+        self.redial(node.to_owned());
+    }
+
+    /// Dials a lost node again until it answers, waiting longer each time.
+    ///
+    /// The loop stops once the node is back, by this loop or because a
+    /// message dialled it first, or once no thread is left on it.
+    fn redial(self: &Arc<Self>, node: String) {
+        let shared = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut delay = shared.options.redial_first;
+            loop {
+                tokio::time::sleep(delay).await;
+                {
+                    let state = shared.lock();
+                    let wanted = state.threads.values().any(|placed| placed.node == node);
+                    if state.closing || !state.lost.contains(&node) || !wanted {
+                        return;
+                    }
+                }
+                match shared.link(&node).await {
+                    Ok(_) => return,
+                    Err(detail) => {
+                        delay = (delay * 2).min(REDIAL_MAX);
+                        shared.options.log.warn(
+                            "a node could not be redialed; trying again",
+                            &fields([
+                                ("node", LogValue::from(node.as_str())),
+                                ("detail", LogValue::from(detail)),
+                                ("retry_in_s", LogValue::from(delay.as_secs())),
+                            ]),
+                        );
+                    }
+                }
+            }
+        });
     }
 
     async fn reply(&self, message: IncomingMessage, text: String) {

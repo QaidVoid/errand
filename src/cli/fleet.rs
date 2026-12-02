@@ -66,7 +66,9 @@ pub fn render_status(registry: &NodeRegistry, clock: &dyn Clock) -> String {
     ];
     for status in registry.nodes() {
         let heartbeat_age = status.heartbeat_age_ms(clock);
-        let state = if heartbeat_age.is_some() {
+        let state = if status.lost {
+            "lost"
+        } else if heartbeat_age.is_some() {
             "up"
         } else {
             "down"
@@ -180,6 +182,7 @@ mod tests {
                 max_live_sessions: 0,
                 max_queue_length: 0,
             },
+            lost: false,
         }
     }
 
@@ -308,6 +311,25 @@ mod tests {
             ]
         );
         assert!(report.contains("epoch 9  deployment 11111111-2222-3333-4444-555555555555"));
+    }
+
+    /// A node whose link dropped shows as lost, with its last age kept.
+    #[test]
+    fn a_lost_node_is_shown_as_lost() {
+        let mut gone = idle("node-a");
+        gone.heartbeat_at = Some(1_700_000_000_000);
+        gone.lost = true;
+        let head = registry(1, &[gone]);
+        let report = render_status(&head, &FixedClock(1_700_000_007_000));
+
+        let row = report
+            .lines()
+            .find(|line| line.starts_with("node-a"))
+            .expect("the node has a row");
+        assert_eq!(
+            row.split_whitespace().take(3).collect::<Vec<_>>(),
+            ["node-a", "lost", "7s"]
+        );
     }
 
     /// Chat and provider 429 counts occupy separate, distinct columns.

@@ -49,7 +49,7 @@ use crate::daemon::StartError;
 use crate::daemon::maintenance::Restarter;
 use crate::daemon::{Daemon, DaemonOptions, ReplyInChannel, ReplyWithFile};
 use crate::daemon::{create_sandbox, probe_sandbox};
-use crate::fleet::head::{Head, HeadOptions, START_ANSWER_TIMEOUT};
+use crate::fleet::head::{Head, HeadOptions, REDIAL_FIRST, START_ANSWER_TIMEOUT};
 use crate::fleet::placement::Placer;
 use crate::fleet::registry::NodeRegistry;
 use crate::forge;
@@ -1473,6 +1473,7 @@ async fn run_head(
         provider: config.agent.provider.clone(),
         model: config.agent.model.clone().unwrap_or_default(),
         answer_timeout: START_ANSWER_TIMEOUT,
+        redial_first: REDIAL_FIRST,
         log: log.clone(),
     }));
     let _ = holder.set(Arc::clone(&head));

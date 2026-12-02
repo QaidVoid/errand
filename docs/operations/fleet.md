@@ -141,12 +141,20 @@ node later advertises more. A node or fleet with no room is skipped as if it
 had refused, so no link opens for a start that cannot be admitted. An admitted
 session holds one slot on its node and on the fleet until it ends.
 
+When a node's link drops, each thread on that node is told once, the node is
+marked lost, and the head dials it again. The first redial waits one second
+and each failure doubles the wait, up to one minute. The new link names what
+the head has already shown, so the node replays only the rest, and each thread
+is told when the node is back. The sessions keep their slots meanwhile,
+because they are still running on the node.
+
 ## Fleet status
 
 `errand fleet status` reports from the head's local registry only. It reads
 `nodes.json` and the deployment id from the state directory, both written
 under a temporary name and renamed into place with owner-only permissions. No
 node is contacted, so the report still answers with every node down. A node
+whose link dropped is shown as `lost` until it reports again. A node
 that has never sent a heartbeat is shown as down with an age of `never` rather
 than left out.
 

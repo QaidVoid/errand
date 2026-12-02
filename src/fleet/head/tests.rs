@@ -302,6 +302,7 @@ fn harness(fleet: &FleetConfig, nodes: Arc<Nodes>) -> Harness {
         provider: "acme".to_owned(),
         model: "muse-lite".to_owned(),
         answer_timeout: Duration::from_millis(200),
+        redial_first: Duration::from_millis(10),
         log: silent(),
     });
     Harness {
@@ -645,6 +646,81 @@ async fn a_lost_link_is_redialled_with_what_was_applied() {
         hellos.last(),
         Some(&BTreeMap::from([("thread-m-1".to_owned(), 3)]))
     );
+}
+
+/// A dropped link is redialled without waiting for a message, and each
+/// thread on the node is told once that it was lost and once that it is back.
+#[tokio::test]
+async fn a_lost_link_is_redialled_in_the_background() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    harness.start("m-1").await;
+
+    harness.nodes.cut("build-1");
+
+    eventually("the node is dialled again", || {
+        harness.nodes.dialed().len() == 2
+    })
+    .await;
+    let view = harness.threads.view("thread-m-1");
+    eventually("the thread hears it is back", || notices(&view).len() == 2).await;
+    let said = notices(&view);
+    assert!(said[0].contains("lost the link to build-1"), "{said:?}");
+    assert!(said[1].contains("reconnected to build-1"), "{said:?}");
+}
+
+/// While a node cannot be reached the head keeps trying, and the node is
+/// marked lost in the registry for fleet status.
+#[tokio::test]
+async fn an_unreachable_node_is_retried_and_marked_lost() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let nodes = Nodes::with(&[]);
+    let harness = harness(&fleet, Arc::clone(&nodes));
+    harness.start("m-1").await;
+    harness.nodes.push(
+        "build-1",
+        Frame::Heartbeat {
+            version: FRAME_VERSION,
+            node: "build-1".to_owned(),
+            sessions: 1,
+            queue: 0,
+            bytes_behind: 0,
+            chat_429: 0,
+            provider_429: 0,
+            identify_count: 0,
+            poll_count: 0,
+            not_modified_count: 0,
+            limits: crate::node::protocol::Limits {
+                max_concurrent_turns: 2,
+                max_live_sessions: 2,
+                max_queue_length: 2,
+            },
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    nodes
+        .scripts
+        .lock()
+        .expect("the script lock")
+        .insert("build-1".to_owned(), Script::Unreachable);
+    harness.nodes.cut("build-1");
+
+    eventually("the head tries twice more", || {
+        harness.nodes.dialed().len() >= 3
+    })
+    .await;
+    let lost = harness
+        .head
+        .shared
+        .options
+        .registry
+        .lock()
+        .expect("the registry lock")
+        .nodes()
+        .iter()
+        .any(|status| status.name == "build-1" && status.lost);
+    assert!(lost, "the node is marked lost");
 }
 
 #[tokio::test]

@@ -173,6 +173,9 @@ pub struct NodeStatus {
     pub poll: PollCounters,
     /// The admission bounds the node advertises.
     pub limits: Limits,
+    /// Whether the head's link to the node dropped and has not come back.
+    #[serde(default)]
+    pub lost: bool,
 }
 
 impl NodeStatus {
@@ -195,6 +198,7 @@ impl NodeStatus {
                 max_live_sessions: limits.max_live_sessions,
                 max_queue_length: limits.max_queue_length,
             },
+            lost: false,
         }
     }
 
@@ -496,8 +500,21 @@ impl NodeRegistry {
                 not_modified_count: *not_modified_count,
             },
             limits: *limits,
+            lost: false,
         };
         self.update(status);
+    }
+
+    /// Records that the head's link to a node dropped.
+    ///
+    /// The node's last report is kept, so status still shows what it was
+    /// carrying. The next heartbeat clears the mark.
+    pub fn mark_lost(&mut self, name: &str) {
+        let Some(status) = self.nodes.get_mut(name) else {
+            return;
+        };
+        status.lost = true;
+        self.save_nodes();
     }
 
     /// Records a node's latest status and writes the registry.
