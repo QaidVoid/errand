@@ -309,5 +309,21 @@ pub fn logger(max: LogLevel) -> Logger {
     Logger::new(LogFields::new(), Arc::new(stream_sink)).up_to(max)
 }
 
+/// Writes every line to standard error, whatever its level.
+fn stderr_only_sink(_level: LogLevel, line: &str) {
+    use std::io::Write;
+
+    let line = format!("{line}\n");
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
+/// A logger that never writes to standard output.
+///
+/// For a process whose standard output is a byte stream someone else reads,
+/// such as the node relay, where a log line there would corrupt the stream.
+pub fn stderr_logger(max: LogLevel) -> Logger {
+    Logger::new(LogFields::new(), Arc::new(stderr_only_sink)).up_to(max)
+}
+
 #[cfg(test)]
 mod tests;

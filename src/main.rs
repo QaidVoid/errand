@@ -512,7 +512,7 @@ async fn node_retire(args: &[String], env: &Vars, level: LogLevel) -> Result<i32
 /// and copies bytes both ways until either side closes. A missing socket is
 /// one line naming the path, so a head sees why no session started.
 fn node_stdio(env: &Vars, level: LogLevel) -> Result<i32, ConfigError> {
-    let log = logger(level);
+    let log = crate::log::stderr_logger(level);
     let (_path, config, warnings) = load(env)?;
     say_warnings(&warnings, &log);
     match crate::node::socket::relay(&config.state_dir) {
