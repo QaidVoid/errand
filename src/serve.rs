@@ -1479,6 +1479,23 @@ async fn run_head(
     *holder.lock().await = Some(Arc::clone(&head));
     let _ = path;
 
+    if config.web.is_some() {
+        log.warn(
+            "a head does not serve the web interface; remove web or run a combined daemon",
+            &fields([]),
+        );
+    }
+    if config
+        .forge
+        .as_ref()
+        .is_some_and(|forge| forge.trigger.is_some())
+    {
+        log.warn(
+            "a head does not start the forge poller; work triggered by a forge is not placed",
+            &fields([]),
+        );
+    }
+
     log.info(
         "accepting messages",
         &fields([("channel", LogValue::from(chat.channel_id.as_str()))]),

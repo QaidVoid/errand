@@ -12,10 +12,13 @@ session runtime and, when chat is configured, the gateway, which is the shape
 every existing configuration has. It is the default, so a file that names no
 role keeps working. Setting `head` or `node` makes the split explicit.
 
-A head holds chat, the gateway, the thread index, the forge poller and the
-node registry. It constructs no session runtime and starts no sandbox. A node
-holds the provider keys and the session runtime, and runs sessions in their
-sandboxes. A node has no chat connection and never speaks to the chat service.
+A head holds chat, the gateway, the thread index and a node registry. It
+constructs no session runtime and starts no sandbox. Each session is placed on
+a node and driven over the link that admitted it.
+
+A node is the same `errand run` service with a node configuration. The node
+holds the provider keys and runs the sessions, together with the sandboxes.
+It has no chat connection and never speaks to the chat service.
 
 ## The credential boundary
 
@@ -32,44 +35,90 @@ sessions. A node keeps its own routes and egress rules, so it decides locally
 whether a start may run. No frame carries a chat token, a provider key, a base
 URL, a header or an egress setting.
 
+## The node process model
+
+A node serves one head at a time over a unix socket at
+`<stateDir>/node.sock`. The socket is created with mode `0600` in a directory
+only the daemon user can enter. On each connection the node checks the peer
+uid with `SO_PEERCRED` and refuses any uid other than its own. A new
+connection replaces the current one: the old link is closed, logged once, and
+the new link is told what the head has already applied so the node can replay
+the rest.
+
+A stale socket left by a crash is removed only after a connect to it fails. A
+socket with a live listener is another node daemon, so a second node process
+refuses to start rather than take its place.
+
+A connection from the head runs the forced command `errand node stdio`, which is a byte relay: it
+connects to `<stateDir>/node.sock` and copies bytes in both directions until
+either side closes. It parses nothing and holds no session state, so a
+session keeps running when the ssh channel, or the head, goes away. If the
+socket is missing the relay writes one line naming the path and saying the
+node daemon is not running, then exits non-zero.
+
+Restarting a node daemon ends that node's sessions, as restarting a combined
+daemon does today. Sessions survive a lost link, not a restarted process.
+
 ## The forced-command link
 
-Each node gets one `ssh` process, started as `ssh -T`. The node's authorized
-key admits only the forced command `errand node stdio`, so the channel cannot
-be turned into a shell even by another caller holding the same key. A head
-opens one channel per node and speaks the framed protocol on it.
+Each node gets one `ssh` process, started as `ssh -T`. The node's
+`~/.ssh/authorized_keys` holds the head's public key with a forced command:
 
-On that pinned channel the head sends its public key fingerprint in the first
-frame. The node pins the expected fingerprint and refuses a wrong one before
-it accepts any frame that starts a session. A process that can open the
-channel but cannot present that key gets no session.
+```text
+restrict,command="errand node stdio" ssh-ed25519 AAAA... head
+```
+
+`restrict` turns off forwarding, a pty and every other facility for that key.
+sshd refuses a key that is not listed, so a host without the head's private
+key never reaches a frame. There is no in-band identity check: sshd is the
+authentication.
+
+The head reaches the node with the private key named by
+`fleet.nodes[].identityFile`. At startup the head checks that the file exists,
+is a file, and is not readable by group or others. It refuses with the node
+name and the path otherwise. The field is the head's private key, passed to
+`ssh -i`.
+
+The head keeps host keys in an errand-owned `known_hosts` file in the state
+directory and sets `StrictHostKeyChecking=yes`. Add the node's host key there out of band, for
+example:
+
+```sh
+ssh-keyscan -p 22 node-one.example >> /var/lib/errand/known_hosts
+```
+
+Run that on the head, not on the node, and check what it prints before you
+trust it. When ssh refuses an unknown host, the head logs an error naming the
+`known_hosts` path and saying to add the node's host key there.
+
+An address is written as an ssh URI, such as `ssh://operator@node-one.example:2222`,
+and is passed to ssh intact. `host:port` is a hostname to ssh, not a port.
 
 The node's standard output carries one JSON frame per line and nothing else.
-Every node log line goes to stderr, so a diagnostic can never be read as a
-frame. The bridge checks before it starts that its logger writes to stderr,
-and a head drains the child's stderr into its own log, never into the frame
-stream.
+Every node log line goes to stderr through the service manager. The head
+drains the ssh child's stderr into its own log, never into the frame stream.
 
 ## Hardened link settings
 
 The ssh runner opens no control socket and forwards nothing. Every process is
 started with these options: `BatchMode=yes`, `ForwardAgent=no`,
-`PermitLocalCommand=no` and `ClearAllForwardings=yes`. The host keys are read
-from an errand-owned `known_hosts` file in the state directory, not the user's
-default file. `ServerAliveInterval=15` and `ServerAliveCountMax=3` detect a
-dead link without holding a session hostage to it. A head retries a failed
-start at most three times with a one-second wait, and reports the last failure
-when the attempts run out.
+`PermitLocalCommand=no`, `ClearAllForwardings=yes` and
+`StrictHostKeyChecking=yes`. Host keys are read from the errand-owned
+`known_hosts` file in the state directory, not the user's default file.
+`ServerAliveInterval=15` and `ServerAliveCountMax=3` detect a dead link
+without holding a session hostage to it. A head retries a failed start at most
+three times with a one-second wait, and reports the last failure when the
+attempts run out.
 
 ## Static placement
 
 The configured node list is the whole candidate set. A head walks it in
-order, asks each node to admit the start and reads the node's first answer.
-The node is the final admitter, so a route or capacity decision the head knows
-nothing about still decides the placement. A `Rejected` answer records that
-node's reason and moves to the next. The first other answer admits the
-session, and the link stays open on that node for the rest of the
-conversation. If every node refuses, the head reports the last node's reason.
+order, asks each node to admit the start and reads the node's answer. The node
+is the final admitter, so a route or capacity decision the head knows nothing
+about still decides the placement. A `Rejected` answer records that node's
+reason and moves to the next. The first other answer admits the session, and
+the link stays open on that node for the rest of the conversation. If every
+node refuses, the head reports the last node's reason.
 
 Before a node is dialled, the head checks the node's advertised caps for
 `maxConcurrentTurns`, `maxLiveSessions` and `maxQueueLength`, and the fleet's
@@ -92,3 +141,122 @@ log bytes behind, chat 429 count, provider 429 count, identify count and forge
 poll counters. A closing line names the authoritative epoch from the fleet
 configuration and this deployment's id. The epoch is taken from the
 configuration unchanged, never from a file a previous process wrote.
+
+## Setting one up
+
+The steps below put chat on the head and the provider key on one node. They
+assume the same errand binary on both hosts and a node user that can run it.
+
+1. On the node, write a node configuration. It has no `chat` section, one or
+   more provider credentials, and the state directory the node owns:
+
+```json
+{
+  "role": "node",
+  "agent": {
+    "provider": "acme",
+    "model": "muse-lite",
+    "providers": {
+      "acme": {
+        "baseUrl": "https://api.acme.example/v1",
+        "credential": "PUT THE PROVIDER KEY HERE",
+        "models": [{ "id": "muse-lite" }]
+      }
+    }
+  },
+  "projectRoot": "/srv/errand/projects",
+  "stateDir": "/var/lib/errand"
+}
+```
+
+   Place it at `/etc/errand/config.json`, or wherever `ERRAND_CONFIG` points
+   for the service. The forced command loads the same file, so a path only
+   the service manager knows about is not enough.
+
+2. On the node, start the daemon under its service manager. It creates
+   `/var/lib/errand/node.sock` once it is serving.
+
+3. On the head, make a key for this node and put the public half on the node:
+
+```sh
+ssh-keygen -t ed25519 -f /var/lib/errand/id_ed25519 -N ''
+```
+
+   Append to `/home/node-user/.ssh/authorized_keys` on the node:
+
+```text
+restrict,command="errand node stdio" ssh-ed25519 AAAA... head
+```
+
+   Use the public key file `/var/lib/errand/id_ed25519.pub` that the head just
+   made.
+
+4. On the head, add the node's host key to the errand `known_hosts`:
+
+```sh
+ssh-keyscan -p 22 node-one.example >> /var/lib/errand/known_hosts
+```
+
+5. On the head, write a head configuration. It has chat, no provider
+   credential, and the same provider name the node defines:
+
+```json
+{
+  "role": "head",
+  "fleet": {
+    "epoch": 1,
+    "nodes": [
+      {
+        "name": "node-one",
+        "address": "ssh://node-user@node-one.example:22",
+        "identityFile": "/var/lib/errand/id_ed25519",
+        "limits": {
+          "maxConcurrentTurns": 4,
+          "maxLiveSessions": 8,
+          "maxQueueLength": 32
+        }
+      }
+    ]
+  },
+  "chat": {
+    "token": "PUT THE BOT TOKEN HERE",
+    "channelId": "PUT THE CHANNEL ID HERE",
+    "allowedUserIds": ["PUT THE ACCOUNT ID HERE"]
+  },
+  "agent": {
+    "provider": "acme",
+    "model": "muse-lite",
+    "providers": {
+      "acme": {
+        "baseUrl": "https://api.acme.example/v1",
+        "models": [{ "id": "muse-lite" }]
+      }
+    }
+  },
+  "projectRoot": "/srv/errand/projects",
+  "stateDir": "/var/lib/errand"
+}
+```
+
+6. Start the head. A message in the served channel opens a chat thread, the
+   head places the session on `node-one`, and the node runs it. A message in
+   that thread is delivered to the same link. Archiving the thread ends the
+   session.
+
+`errand fleet status` shows the node and its heartbeat age. If the node is
+down, the head still answers, and the row says how long ago it was last
+heard from.
+
+## Troubleshooting
+
+- `the node daemon is not running: no socket at ...` means the relay reached
+  the node host but the node daemon is not serving. Start it and check
+  `stateDir` matches on both the service and the forced command.
+- `ssh does not know this node's host key` means the head's `known_hosts`
+  does not hold the node's host key. Add it with `ssh-keyscan` as above.
+- `fleet.nodes.<name>.identityFile cannot be used` means the head's private
+  key is missing, is not a file, or is readable by group or others. Create it
+  with `ssh-keygen` and `chmod 600`.
+- A message that starts no session and logs `every node refused` means the
+  node's admission refused the provider name or the node's own egress is not
+  `proxy`. Check the node's `agent.providers` names and its `sandbox.egress`.

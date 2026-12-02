@@ -98,6 +98,13 @@ warning, not a refusal. Restarting before the window resets would only repeat
 the refusal, so the systemd unit suppresses restarts for exit 5 as well. The
 OpenRC unit cannot key on exit status and respawns regardless.
 
+A restart always identifies. Serenity 0.12.5 keeps shard session state private
+and offers no public way to inject one, so the daemon opens a new gateway
+session instead of resuming the old one. The identify floor, exit code 5 and
+`RestartPreventExitStatus` keep a restart loop from exhausting the budget. The
+saving resume would offer is a few identifies per day, and a fork or a private
+patch would cost every future upgrade.
+
 Both definitions restart on 1 and not on 2, 3, 4, or 5, since restarting would
 only repeat the same refusal. Code 4 prevents two daemons on one bot token from
 both answering every message. A lock left by a process that is gone is taken
