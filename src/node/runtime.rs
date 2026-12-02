@@ -163,7 +163,10 @@ impl SessionOps for SessionManagerOps {
                 spec.initial_prompt.clone(),
                 spec.attachments.clone(),
             );
-            match self.sessions.start(message).await {
+            let model = Some(spec.model.as_str())
+                .filter(|model| !model.is_empty())
+                .map(|model| format!("{}/{model}", spec.provider));
+            match self.sessions.start_on(message, model).await {
                 StartOutcome::Started { .. } => Ok(self.threads.queue_for(thread_id)),
                 StartOutcome::Refused { reason } => Err(self.refused(thread_id, reason)),
             }

@@ -256,7 +256,6 @@ impl Shared {
             }
         };
         let spec = Spec {
-            project: created.id.clone(),
             model: self.options.model.clone(),
             provider: self.options.provider.clone(),
             initial_prompt: message.content.clone(),

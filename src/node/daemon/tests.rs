@@ -26,7 +26,6 @@ fn limits() -> Limits {
 
 fn spec(provider: &str) -> Spec {
     Spec {
-        project: "project".to_owned(),
         model: "muse-lite".to_owned(),
         provider: provider.to_owned(),
         initial_prompt: "hello".to_owned(),

@@ -15,7 +15,6 @@ const MARKERS: [&str; 4] = ["secret-token", "sk-key", "authorization", "egress"]
 
 fn spec() -> Spec {
     Spec {
-        project: "project".to_owned(),
         model: "model".to_owned(),
         provider: "provider".to_owned(),
         initial_prompt: "prompt".to_owned(),
@@ -267,7 +266,6 @@ fn allowed_keys() -> &'static [&'static str] {
         "version",
         "threadId",
         "spec",
-        "project",
         "model",
         "provider",
         "initialPrompt",

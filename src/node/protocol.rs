@@ -72,9 +72,10 @@ pub enum EndCause {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Spec {
-    /// The project the agent works in.
-    pub project: String,
-    /// The model the session asked for.
+    /// The model the session starts on, served by `provider`.
+    ///
+    /// Empty means the node's own default. A model named in the opening
+    /// message wins over this, as it does in a combined daemon.
     pub model: String,
     /// The name of the provider the node must use.
     pub provider: String,

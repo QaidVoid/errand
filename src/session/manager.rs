@@ -592,9 +592,18 @@ impl SessionManager {
     /// on every failure path, so a refused or failed start cannot consume a
     /// slot.
     pub async fn start(&self, message: IncomingMessage) -> StartOutcome {
+        self.start_on(message, None).await
+    }
+
+    /// Starts a session on `model` unless the message names a model itself.
+    ///
+    /// A node uses this for the model the head chose. A model named in the
+    /// opening message still wins, as it does in a combined daemon.
+    pub async fn start_on(&self, message: IncomingMessage, model: Option<String>) -> StartOutcome {
         self.pace_start().await;
         let token = self.next_id();
-        self.launch(token, message, ThreadKind::Created).await
+        self.launch(token, message, ThreadKind::Created, model)
+            .await
     }
 
     /// Starts a session that no message created.
@@ -617,7 +626,7 @@ impl SessionManager {
             from_interface: true,
         };
 
-        self.launch(token, message, ThreadKind::Opened).await
+        self.launch(token, message, ThreadKind::Opened, None).await
     }
 
     /// A model named as `--model` names one, with the provider that serves it.
@@ -716,13 +725,22 @@ impl SessionManager {
         clippy::too_many_lines,
         reason = "one arm per step, in the order the original refuses and reserves"
     )]
-    async fn launch(&self, id: String, message: IncomingMessage, kind: ThreadKind) -> StartOutcome {
+    async fn launch(
+        &self,
+        id: String,
+        message: IncomingMessage,
+        kind: ThreadKind,
+        model: Option<String>,
+    ) -> StartOutcome {
         // The opening message may name the model, because by the time there
         // is a thread to type `!model` in, the session has already started on
         // another. Read before the window is checked: which provider this
         // runs on decides whose window matters, and another provider's being
         // spent is not a reason to refuse work this one can do.
-        let asked = select_model(&message.content);
+        let mut asked = select_model(&message.content);
+        if asked.value.is_none() {
+            asked.value = model;
+        }
         // A name that matches nothing is refused here rather than dropped, so
         // the person is told the model was not found instead of finding out
         // from a turn that fails at the provider after a sandbox has started.
