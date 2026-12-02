@@ -208,12 +208,6 @@ impl SessionOps for SessionManagerOps {
         })
     }
 
-    fn shutdown(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            self.sessions.shutdown().await;
-        })
-    }
-
     fn records_from(&self, thread_id: &str, from_seq: u64) -> Vec<EventRecord> {
         self.sessions.records_from(thread_id, from_seq)
     }

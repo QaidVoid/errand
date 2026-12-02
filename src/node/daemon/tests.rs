@@ -104,10 +104,6 @@ impl SessionOps for FakeOps {
         Box::pin(async {})
     }
 
-    fn shutdown(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async {})
-    }
-
     fn records_from(&self, _thread_id: &str, _from_seq: u64) -> Vec<EventRecord> {
         Vec::new()
     }
@@ -351,4 +347,27 @@ fn admission_refuses_a_non_proxy_egress() {
         rules.allows(&spec("acme")),
         Err(RejectReason::NonProxyEgress)
     );
+}
+
+/// A head that closes its link, as it does when it stops, leaves the node's
+/// sessions running for the next link to drive.
+#[tokio::test]
+async fn a_head_closing_its_link_leaves_sessions_running() {
+    let ops = Arc::new(FakeOps::default());
+    let node = daemon(Arc::clone(&ops));
+    node.attach(BTreeMap::new());
+    node.handle(start("thread-1"))
+        .await
+        .expect("the session starts");
+
+    let answer = node
+        .handle(Frame::Shutdown {
+            version: FRAME_VERSION,
+        })
+        .await
+        .expect("the frame is handled");
+
+    assert!(answer.is_empty());
+    assert!(ops.ended.lock().expect("the ended lock").is_empty());
+    assert_eq!(ops.sessions(), ["thread-1"]);
 }

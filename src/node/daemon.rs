@@ -141,9 +141,6 @@ pub trait SessionOps: Send + Sync {
     /// Takes back a message from one session.
     fn withdraw<'a>(&'a self, thread_id: &'a str, message_id: &'a str) -> BoxFuture<'a, ()>;
 
-    /// Ends every session the node owns.
-    fn shutdown(&self) -> BoxFuture<'_, ()>;
-
     /// Returns the recorded events at or after `from_seq` for one session.
     fn records_from(&self, thread_id: &str, from_seq: u64) -> Vec<EventRecord>;
 
@@ -205,7 +202,6 @@ pub struct NodeDaemonOptions {
 
 struct State {
     applied_seq: BTreeMap<String, u64>,
-    stopped: bool,
 }
 
 /// The persistent control runtime of one node.
@@ -227,7 +223,6 @@ impl NodeDaemon {
             options,
             state: Mutex::new(State {
                 applied_seq: BTreeMap::new(),
-                stopped: false,
             }),
             writer: Mutex::new(None),
         }
@@ -247,7 +242,6 @@ impl NodeDaemon {
     ) -> (Vec<Frame>, Vec<(String, LinkQueue)>) {
         let mut state = self.state.lock().expect("the daemon state lock");
         state.applied_seq = applied_seq;
-        state.stopped = false;
         let queues: Vec<(String, LinkQueue)> = self
             .options
             .ops
@@ -323,13 +317,10 @@ impl NodeDaemon {
                 Ok(Vec::new())
             }
             Frame::Shutdown { .. } => {
-                self.options.ops.shutdown().await;
-                let mut state = self.state.lock().expect("the daemon state lock");
-                state.stopped = true;
-                drop(state);
-                self.options
-                    .log
-                    .info("the node runtime stopped", &fields([]));
+                self.options.log.info(
+                    "the head is closing its link; sessions keep running",
+                    &fields([]),
+                );
                 Ok(Vec::new())
             }
             Frame::Started { .. }
@@ -347,24 +338,14 @@ impl NodeDaemon {
     }
 
     async fn start(&self, thread_id: String, spec: Spec) -> Result<Vec<Frame>, String> {
+        if self
+            .options
+            .ops
+            .sessions()
+            .iter()
+            .any(|live| live == &thread_id)
         {
-            let state = self.state.lock().expect("the daemon state lock");
-            if state.stopped {
-                self.options.log.warn(
-                    "a start arrived after shutdown",
-                    &fields([("thread", LogValue::from(thread_id.as_str()))]),
-                );
-                return Ok(vec![Self::rejected(thread_id, RejectReason::Refused)]);
-            }
-            if self
-                .options
-                .ops
-                .sessions()
-                .iter()
-                .any(|live| live == &thread_id)
-            {
-                return Ok(vec![Self::started(thread_id)]);
-            }
+            return Ok(vec![Self::started(thread_id)]);
         }
         if let Err(reason) = self.options.admission.allows(&spec) {
             self.options.log.warn(

@@ -59,10 +59,6 @@ impl SessionOps for FakeOps {
         Box::pin(async {})
     }
 
-    fn shutdown(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async {})
-    }
-
     fn records_from(&self, _thread_id: &str, _from_seq: u64) -> Vec<EventRecord> {
         Vec::new()
     }
