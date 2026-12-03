@@ -1197,6 +1197,42 @@ async fn only_work_in_the_channel_starts_a_session() {
     );
 }
 
+/// A thread whose chat view falls behind drops what does not fit rather
+/// than hold up the link, and once there is room it says how many of its
+/// durable events it lost. Dropped live events are not worth a notice.
+#[test]
+fn a_thread_that_falls_behind_drops_and_then_says_so() {
+    let (events, mut received) = tokio::sync::mpsc::channel(super::THREAD_BACKLOG);
+    let mut placed = super::Placed {
+        node: "build-1".to_owned(),
+        events,
+        applied: 0,
+        reservation: None,
+        behind: None,
+    };
+    for n in 0..super::THREAD_BACKLOG {
+        placed.show(post(&n.to_string()), "thread-1", &silent());
+    }
+    placed.show(post("lost"), "thread-1", &silent());
+    placed.show(SessionEvent::Busy { busy: true }, "thread-1", &silent());
+    for _ in 0..3 {
+        received.try_recv().expect("a queued event");
+    }
+
+    placed.show(post("after"), "thread-1", &silent());
+
+    let mut tail = Vec::new();
+    while let Ok(event) = received.try_recv() {
+        tail.push(event);
+    }
+    let SessionEvent::Notice { text, .. } = &tail[tail.len() - 2] else {
+        panic!("the thread is told before the next event: {tail:?}");
+    };
+    assert!(text.starts_with("1 event was not shown"), "{text}");
+    assert!(matches!(&tail[tail.len() - 1], SessionEvent::Post { text, .. } if text == "after"));
+    assert!(placed.behind.is_none());
+}
+
 #[tokio::test]
 async fn a_fleet_with_no_nodes_refuses_a_start() {
     let fleet = fleet(&[]);

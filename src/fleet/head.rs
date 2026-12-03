@@ -33,8 +33,8 @@ use crate::fleet::placement::{
 use crate::fleet::registry::{NodeRegistry, Placement};
 use crate::log::{LogValue, Logger, fields};
 use crate::node::protocol::{
-    Attachment, EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, ServedModel, Spec,
-    UsageWindow,
+    Attachment, EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, ServedModel,
+    SessionViewClass, Spec, UsageWindow, class_of,
 };
 use crate::node::ssh::Stop;
 use crate::provider::models::AvailableModel;
@@ -150,12 +150,81 @@ struct Report {
     usage: Vec<UsageWindow>,
 }
 
+/// How many events one thread may have waiting to be shown in chat.
+///
+/// The reader of a link hands events to every thread on it, so it must never
+/// wait on one thread's chat view. A thread whose view falls this far behind
+/// drops what does not fit instead.
+const THREAD_BACKLOG: usize = 1024;
+
 /// A thread whose session runs on a node.
 struct Placed {
     node: String,
-    events: mpsc::UnboundedSender<SessionEvent>,
+    events: mpsc::Sender<SessionEvent>,
     applied: u64,
     reservation: Option<Reservation>,
+    behind: Option<Dropped>,
+}
+
+/// What a thread that fell behind has dropped so far.
+#[derive(Default)]
+struct Dropped {
+    live: u64,
+    durable: u64,
+}
+
+impl Placed {
+    /// Queues an event for the thread's chat view without waiting.
+    ///
+    /// When the backlog is full the event is dropped and counted, and the
+    /// fall is logged once. A live event only shows current state, so losing
+    /// one is harmless. Once there is room again, the thread is told how many
+    /// of its durable events it did not see, and the log says it caught up.
+    fn show(&mut self, event: SessionEvent, thread: &str, log: &Logger) {
+        if let Some(dropped) = self.behind.take() {
+            let caught_up = if dropped.durable == 0 {
+                true
+            } else {
+                self.events
+                    .try_send(notice(if dropped.durable == 1 {
+                        "1 event was not shown here because this thread fell behind".to_owned()
+                    } else {
+                        format!(
+                            "{} events were not shown here because this thread fell behind",
+                            dropped.durable
+                        )
+                    }))
+                    .is_ok()
+            };
+            if caught_up {
+                log.info(
+                    "a thread that fell behind caught up",
+                    &fields([
+                        ("thread", LogValue::from(thread)),
+                        ("dropped_live", LogValue::from(dropped.live)),
+                        ("dropped_durable", LogValue::from(dropped.durable)),
+                    ]),
+                );
+            } else {
+                self.behind = Some(dropped);
+            }
+        }
+        let Err(mpsc::error::TrySendError::Full(event)) = self.events.try_send(event) else {
+            return;
+        };
+        let dropped = self.behind.get_or_insert_with(|| {
+            log.warn(
+                "a thread's chat view fell behind, so its events are dropped until it catches up",
+                &fields([("thread", LogValue::from(thread))]),
+            );
+            Dropped::default()
+        });
+        if matches!(class_of(&event), SessionViewClass::Live) {
+            dropped.live += 1;
+        } else {
+            dropped.durable += 1;
+        }
+    }
 }
 
 /// A start waiting for its node's answer.
@@ -697,7 +766,7 @@ impl Shared {
         view: Arc<dyn SessionView>,
         reservation: Option<Reservation>,
     ) -> Placed {
-        let (events, mut received) = mpsc::unbounded_channel::<SessionEvent>();
+        let (events, mut received) = mpsc::channel::<SessionEvent>(THREAD_BACKLOG);
         let log = self.options.log.clone();
         let thread = thread.to_owned();
         tokio::spawn(async move {
@@ -718,6 +787,7 @@ impl Shared {
             events,
             applied: 0,
             reservation,
+            behind: None,
         }
     }
 
@@ -922,7 +992,7 @@ impl Shared {
                     Some(placed) if placed.node == node => {
                         if seq > placed.applied {
                             placed.applied = seq;
-                            let _ = placed.events.send(event);
+                            placed.show(event, &thread_id, &self.options.log);
                         }
                     }
                     _ => {
@@ -1139,16 +1209,16 @@ impl Shared {
 
     /// Shows a warning in a thread, in order with its events.
     fn tell(&self, thread: &str, text: String) {
-        if let Some(placed) = self.lock().threads.get(thread) {
-            let _ = placed.events.send(notice(text));
+        if let Some(placed) = self.lock().threads.get_mut(thread) {
+            placed.show(notice(text), thread, &self.options.log);
         }
     }
 
     /// Shows a warning in every thread placed on a node.
     fn tell_node(&self, node: &str, text: &str) {
-        for placed in self.lock().threads.values() {
+        for (thread, placed) in &mut self.lock().threads {
             if placed.node == node {
-                let _ = placed.events.send(notice(text.to_owned()));
+                placed.show(notice(text.to_owned()), thread, &self.options.log);
             }
         }
     }
