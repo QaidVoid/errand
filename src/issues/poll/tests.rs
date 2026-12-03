@@ -1377,7 +1377,8 @@ async fn a_restart_resumes_the_saved_window_and_validators() {
     };
     assert_eq!(
         restarted.since,
-        "2026-09-24T11:05:00Z".parse::<jiff::Timestamp>().unwrap()
+        jiff::Timestamp::from_millisecond(1_800_000_000_000 - 15 * 60 * 1000).unwrap(),
+        "the window moved up to a little before the poll that read everything"
     );
     assert_eq!(restarted.etag.as_deref(), Some("\"v4\""));
 }
@@ -1401,6 +1402,14 @@ async fn a_comment_from_the_downtime_window_is_fetched_once_and_acted_on_once() 
     ));
 
     let mut poller = poller(api);
+    // The clock sits where the window already starts, so the window does
+    // not move and the second poll reads the comment again.
+    poller.clock = Arc::new(FixedClock(
+        "2026-09-24T10:15:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond(),
+    ));
     let first = poller.poll().await.expect("first poll");
     assert_eq!(
         first
@@ -1426,6 +1435,124 @@ async fn a_comment_from_the_downtime_window_is_fetched_once_and_acted_on_once() 
             .count(),
         2
     );
+}
+
+/// A list whose reads did not all succeed keeps the old validators and the
+/// old window, so the next poll is answered the whole list again and reads
+/// what failed, rather than being told nothing changed.
+#[tokio::test]
+async fn a_failed_read_keeps_the_list_and_window_for_the_next_poll() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let api: Api = Arc::new(move |path, init| {
+        let conditional = init
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("If-None-Match"));
+        recorded.lock().unwrap().push((path.clone(), conditional));
+        let reply = if path.starts_with("/notifications?") && conditional {
+            ApiReply {
+                status: 304,
+                body: json!({}),
+                headers: Vec::new(),
+            }
+        } else if path.starts_with("/notifications?") {
+            ApiReply {
+                status: 200,
+                body: json!([notification("mention", None)]),
+                headers: vec![("etag".to_owned(), "\"v1\"".to_owned())],
+            }
+        } else {
+            ApiReply {
+                status: 500,
+                body: json!({ "message": "try later" }),
+                headers: Vec::new(),
+            }
+        };
+        Box::pin(async move { reply })
+    });
+    let mut poller = poller(api);
+    let since = poller.since;
+
+    poller.poll().await.expect("the list was read");
+    assert_eq!(poller.etag, None);
+    assert_eq!(poller.since, since);
+    poller.poll().await.expect("the list was read again");
+
+    let calls = seen.lock().unwrap();
+    let lists: Vec<bool> = calls
+        .iter()
+        .filter(|(path, _)| path.starts_with("/notifications?"))
+        .map(|(_, conditional)| *conditional)
+        .collect();
+    assert_eq!(lists, [false, false], "no list was asked for conditionally");
+    let issue_reads = calls
+        .iter()
+        .filter(|(path, _)| *path == format!("/repos/{REPO}/issues/7"))
+        .count();
+    assert_eq!(issue_reads, 2, "the failed read was tried again");
+}
+
+/// A poll that errors is not counted as one that finished.
+#[tokio::test]
+async fn a_failed_poll_is_not_counted() {
+    let (api, _calls) = api(BTreeMap::new());
+    let mut poller = poller(api);
+
+    assert!(poller.poll().await.is_err());
+
+    assert_eq!(poller.counters().poll_count, 0);
+    assert_eq!(poller.counters().last_poll_at, None);
+}
+
+/// A server's timing hint applies to the wait after the answer that carried
+/// it, and lapses when the next answer does not repeat it. A `Retry-After`
+/// may be a date as well as seconds.
+#[tokio::test]
+async fn timing_hints_lapse_and_a_retry_after_date_is_read() {
+    let call = Arc::new(Mutex::new(0));
+    let counted = Arc::clone(&call);
+    let api: Api = Arc::new(move |_path, _init| {
+        let n = {
+            let mut call = counted.lock().unwrap();
+            *call += 1;
+            *call
+        };
+        let headers = match n {
+            1 => vec![
+                ("x-poll-interval".to_owned(), "90".to_owned()),
+                ("retry-after".to_owned(), "300".to_owned()),
+            ],
+            2 => Vec::new(),
+            _ => vec![(
+                "retry-after".to_owned(),
+                "Fri, 15 Jan 2027 08:02:00 GMT".to_owned(),
+            )],
+        };
+        let reply = ApiReply {
+            status: if n == 3 { 429 } else { 200 },
+            body: json!([]),
+            headers,
+        };
+        Box::pin(async move { reply })
+    });
+    let mut poller = poller(api);
+    poller.clock = Arc::new(FixedClock(
+        "2027-01-15T08:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond(),
+    ));
+
+    poller.poll().await.expect("first poll");
+    assert_eq!(
+        (poller.poll_interval, poller.retry_after),
+        (Some(90), Some(300))
+    );
+    poller.poll().await.expect("second poll");
+    assert_eq!((poller.poll_interval, poller.retry_after), (None, None));
+    assert!(poller.poll().await.is_err());
+    assert_eq!(poller.retry_after, Some(120));
 }
 
 /// Repeated 304s say "not modified" once. The status lives on the poller,

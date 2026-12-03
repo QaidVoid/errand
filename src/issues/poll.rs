@@ -83,8 +83,11 @@ pub struct Poller {
     pub on_mention: bool,
     /// Whether assigning to the bot starts one.
     pub on_assign: bool,
-    /// When the daemon started. Nothing said before it is acted on, as a
-    /// chat message sent while the daemon was down is not either.
+    /// Where the poll's window starts. Nothing said before it is acted on,
+    /// as a chat message sent while the daemon was down is not either. It
+    /// starts at the first run's lookback and moves up after each poll that
+    /// read everything it was told of, so an issue first heard of later is
+    /// not read from the first run onward.
     pub since: jiff::Timestamp,
     /// Where each issue's reading stopped, for a forge whose notifications
     /// do not say so themselves. Forgejo floors are in memory only and are
@@ -102,9 +105,9 @@ pub struct Poller {
     /// The `Last-Modified` the last notification list answered with, sent
     /// back on the next poll alongside the `ETag`.
     pub last_modified: Option<String>,
-    /// The last X-Poll-Interval the forge asked for, in seconds.
+    /// The X-Poll-Interval the forge's last answer asked for, in seconds.
     pub poll_interval: Option<u64>,
-    /// The last Retry-After the forge asked for, in seconds.
+    /// The Retry-After the forge's last answer asked for, in seconds.
     pub retry_after: Option<u64>,
     /// Where the poll's window and validators are kept across restarts.
     pub cursor: Cursor,
@@ -115,7 +118,8 @@ pub struct Poller {
     pub last_status: Option<PollStatus>,
     /// When the last poll finished, in the injected clock's milliseconds.
     pub last_poll_at: Option<i64>,
-    /// How many polls have finished, whether or not they changed anything.
+    /// How many polls have finished without an error, whether or not they
+    /// changed anything.
     pub poll_count: u64,
     /// How many polls answered 304, so the list had not changed.
     pub not_modified_count: u64,
@@ -149,6 +153,20 @@ struct Issue {
 /// The most of an issue's own text carried into the opening of a session.
 const ISSUE_TEXT_LIMIT: usize = 4_000;
 
+/// How far behind the poll's own start its window is moved up to.
+///
+/// Activity is stamped by the forge's clock and the window by this host's.
+/// Keeping the window a little behind means a skew between the two cannot
+/// skip what was said just before a poll, and what is read twice inside the
+/// margin is dropped by the processed set.
+const SINCE_MARGIN_SECS: i64 = 15 * 60;
+
+/// The validators a notification list answered with.
+struct Validators {
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
 impl Poller {
     /// The wait before the next poll, from the forge's last timing hints.
     ///
@@ -173,10 +191,17 @@ impl Poller {
     ///
     /// Takes the poller mutably, since a forge whose notifications do not
     /// say where the last reading stopped is remembered here, between polls.
+    ///
+    /// The list's validators are kept, and the window moved up, only when
+    /// every notification on it was read. Otherwise the next poll asks for
+    /// the whole list again rather than being told it has not changed.
     pub async fn poll(&mut self) -> Result<Vec<Heard>, String> {
-        let outcome = self.poll_once().await;
-        self.poll_count += 1;
-        self.last_poll_at = Some(self.clock.now_ms());
+        let started = self.clock.now_ms();
+        let outcome = self.poll_once(started).await;
+        if outcome.is_ok() {
+            self.poll_count += 1;
+            self.last_poll_at = Some(self.clock.now_ms());
+        }
         self.persist().await;
         outcome
     }
@@ -196,12 +221,13 @@ impl Poller {
     }
 
     /// One round of notifications and the reads they call for.
-    async fn poll_once(&mut self) -> Result<Vec<Heard>, String> {
+    async fn poll_once(&mut self, started: i64) -> Result<Vec<Heard>, String> {
         let name = forge::display(self.kind);
-        let Some(answer) = self.notifications().await? else {
-            // A 304 says the list is unchanged, so nothing in it needs
-            // reading. The validators it carried have already been kept.
+        let Some((answer, validators)) = self.notifications().await? else {
+            // A 304 says the list is unchanged since a poll that read all
+            // of it, so nothing in it needs reading.
             self.not_modified_count += 1;
+            self.move_window(started);
             self.report(PollStatus::NotModified);
             return Ok(Vec::new());
         };
@@ -213,6 +239,7 @@ impl Poller {
         self.report(PollStatus::Changed);
 
         let mut heard = Vec::new();
+        let mut all_read = true;
         for notification in &notifications {
             match self.read(notification).await {
                 Ok(found) => {
@@ -225,13 +252,35 @@ impl Poller {
                     }
                     self.mark_read(notification).await;
                 }
-                Err(why) => self.log.warn(
-                    "a notification could not be read; it is tried again next time",
-                    &fields([("detail", LogValue::from(why))]),
-                ),
+                Err(why) => {
+                    all_read = false;
+                    self.log.warn(
+                        "a notification could not be read; it is tried again next time",
+                        &fields([("detail", LogValue::from(why))]),
+                    );
+                }
             }
         }
+        if all_read {
+            if validators.etag.is_some() {
+                self.etag = validators.etag;
+            }
+            if validators.last_modified.is_some() {
+                self.last_modified = validators.last_modified;
+            }
+            self.move_window(started);
+        }
         Ok(heard)
+    }
+
+    /// Moves the window up to a little before a poll that read everything
+    /// it was told of.
+    fn move_window(&mut self, started: i64) {
+        if let Ok(at) = jiff::Timestamp::from_millisecond(started)
+            && let Ok(window) = at.checked_sub(jiff::Span::new().seconds(SINCE_MARGIN_SECS))
+        {
+            self.since = self.since.max(window);
+        }
     }
 
     /// Says the poll's state once, when it differs from the last one.
@@ -629,7 +678,7 @@ impl Poller {
     ///
     /// A 304 means the list has not changed since the last answer, so there
     /// is no body to walk and no issue to read.
-    async fn notifications(&mut self) -> Result<Option<Value>, String> {
+    async fn notifications(&mut self) -> Result<Option<(Value, Validators)>, String> {
         // GitHub asks for no more than a page at a time, and takes
         // `participating` to keep the answer to threads the bot is part
         // of. Forgejo lists what the account was notified of, which is
@@ -659,14 +708,15 @@ impl Poller {
             },
         )
         .await;
+        self.remember_timing(&answer);
         match answer.status {
-            304 => {
-                self.remember(&answer);
-                Ok(None)
-            }
+            304 => Ok(None),
             200 => {
-                self.remember(&answer);
-                Ok(Some(answer.body))
+                let validators = Validators {
+                    etag: header(&answer, "etag"),
+                    last_modified: header(&answer, "last-modified"),
+                };
+                Ok(Some((answer.body, validators)))
             }
             status => Err(format!(
                 "{} answered {} for {path}: {}",
@@ -677,19 +727,20 @@ impl Poller {
         }
     }
 
-    /// Keeps the validators and timing hints the forge sent with a list.
-    fn remember(&mut self, answer: &ApiReply) {
-        for (name, value) in &answer.headers {
-            if name.eq_ignore_ascii_case("etag") {
-                self.etag = Some(value.clone());
-            } else if name.eq_ignore_ascii_case("last-modified") {
-                self.last_modified = Some(value.clone());
-            } else if name.eq_ignore_ascii_case("x-poll-interval") {
-                self.poll_interval = value.parse().ok();
-            } else if name.eq_ignore_ascii_case("retry-after") {
-                self.retry_after = value.parse().ok();
-            }
-        }
+    /// Keeps the timing hints the forge's last answer carried, whatever its
+    /// status, so a hint applies to the next wait and lapses after it.
+    ///
+    /// A `Retry-After` may name seconds or an HTTP date.
+    fn remember_timing(&mut self, answer: &ApiReply) {
+        self.poll_interval =
+            header(answer, "x-poll-interval").and_then(|value| value.trim().parse().ok());
+        self.retry_after = header(answer, "retry-after").and_then(|value| {
+            value.trim().parse().ok().or_else(|| {
+                let at = jiff::fmt::rfc2822::parse(value.trim()).ok()?.timestamp();
+                let wait = at.as_millisecond() - self.clock.now_ms();
+                u64::try_from(wait.max(0) / 1000).ok()
+            })
+        });
     }
 
     async fn get(&self, path: &str) -> Result<Value, String> {
@@ -750,6 +801,15 @@ pub fn mentions(text: &str, bot: &str, kind: ForgeKind) -> bool {
 
 /// The text as a session is told it.
 ///
+/// The value of a header the forge answered with, by name in any case.
+fn header(answer: &ApiReply, name: &str) -> Option<String> {
+    answer
+        .headers
+        .iter()
+        .find(|(header, _)| header.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.clone())
+}
+
 /// The bot's own mention is taken out, since it summoned the bot and is not
 /// part of what was asked. Anybody else named is written as the chat names an
 /// account, `<@forge:login>` with the forge's own prefix, so `!allow @login`

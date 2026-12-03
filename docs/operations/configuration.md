@@ -122,12 +122,18 @@ restricted to its owner.
 
 On the first run there is no cursor, so the window looks back 24 hours rather
 than starting at the current time. On a restart the saved window is resumed
-instead of being pushed forward, so nothing in it is skipped.
+instead of being pushed forward, so nothing in it is skipped. After a poll that
+read everything it was told of, the window moves up to 15 minutes before that
+poll began, so an issue first heard of later is read from then rather than
+from the first run. The margin covers a skew between the forge's clock and
+this host's.
 
 Each poll sends the last validators back as conditional headers. A 304 answer
-means the list has not changed: nothing is read and nothing is handed on, and
-only the validators are kept. The change of state is logged once, not on every
-poll.
+means the list has not changed: nothing is read and nothing is handed on. A
+new list's validators are kept only once every notification on it was read.
+If one read fails, the next poll asks for the whole list again and retries it,
+rather than being told nothing changed. The change of state is logged once,
+not on every poll.
 
 A comment written while the daemon was down is fetched at least once and
 acted on at most once. Each poll reads the thread again, but the ids already
@@ -136,6 +142,8 @@ to the thousand most recent ids.
 
 The wait between polls is a floor of 60 seconds. A forge that asks for more
 time through `X-Poll-Interval` or `Retry-After` is honoured, up to a cap of 300
-seconds so a server cannot stop the poll. The wait is then shifted by up to
+seconds so a server cannot stop the poll. A hint applies to the wait after the
+answer that carried it, error answers included, and lapses when the next
+answer does not repeat it. `Retry-After` may give seconds or a date. The wait is then shifted by up to
 ten percent with a fresh random draw, so daemons started in the same minute
 do not poll in the same second.

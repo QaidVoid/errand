@@ -204,10 +204,16 @@ pub fn load(fs: &dyn Filesystem, path: &Path, now: jiff::Timestamp, log: &Logger
 /// becomes visible at the next restart.
 pub fn save(fs: &dyn Filesystem, path: &Path, cursor: &Cursor, log: &Logger) {
     let temporary = PathBuf::from(format!("{}.tmp", path.to_string_lossy()));
-    let body = format!(
-        "{}\n",
-        serde_json::to_string_pretty(cursor).unwrap_or_default()
-    );
+    let body = match serde_json::to_string_pretty(cursor) {
+        Ok(text) => format!("{text}\n"),
+        Err(error) => {
+            log.error(
+                "the poll cursor could not be serialized, so it was not saved",
+                &fields([("detail", LogValue::from(error.to_string()))]),
+            );
+            return;
+        }
+    };
     let written = fs
         .create_dir(path)
         .and_then(|()| fs.write(&temporary, body.as_bytes()))
