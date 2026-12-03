@@ -40,11 +40,23 @@ pub fn listen(state_dir: &str, log: &Logger) -> Result<UnixListener, String> {
     owner_only_dir(state_dir, log)?;
     let path = socket_path(state_dir);
     if path.exists() {
-        if UnixStream::connect(&path).is_ok() {
-            return Err(format!(
-                "another node daemon is already listening on {}",
-                path.display()
-            ));
+        match UnixStream::connect(&path) {
+            Ok(_) => {
+                return Err(format!(
+                    "another node daemon is already listening on {}",
+                    path.display()
+                ));
+            }
+            // Only a refused connection proves nobody listens. A live
+            // listener with a full backlog fails with another error, and
+            // removing its socket would cut it off from every new link.
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot tell whether a node daemon is listening on {}: {error}",
+                    path.display()
+                ));
+            }
         }
         std::fs::remove_file(&path).map_err(|error| {
             format!("cannot remove the stale socket {}: {error}", path.display())

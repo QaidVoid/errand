@@ -55,3 +55,13 @@ fn a_bad_line_is_reported_instead_of_becoming_a_frame() {
     let mut link = StdioLink::new(BufReader::new(&b"not json\n"[..]), Vec::new());
     assert!(link.read_frame().is_err());
 }
+
+/// A line longer than a frame may be ends the link instead of growing the
+/// reader without bound.
+#[test]
+fn a_line_longer_than_a_frame_is_refused() {
+    let long = format!("{}\n", "x".repeat(200));
+    let mut link = StdioLink::new(BufReader::new(long.as_bytes()), Vec::new()).with_limit(100);
+    let error = link.read_frame().expect_err("the line is too long");
+    assert!(error.contains("longer than 100 bytes"), "{error}");
+}
