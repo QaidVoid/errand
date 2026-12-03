@@ -17,7 +17,7 @@ use crate::config::schema::{
     EgressConfig, EgressMode, IncusConfig, NetworkMode, SandboxBackend, SandboxConfig,
 };
 use crate::log::{LogFields, Logger};
-use crate::sandbox::backend::{Denials, SandboxLaunch, disk_tmp_dir};
+use crate::sandbox::backend::{Denials, Orphan, SandboxLaunch, disk_tmp_dir};
 use crate::sandbox::broker::{BrokerTemplate, DIAL_TIMEOUT};
 use crate::sandbox::kage_providers::INSTALLED_JSON;
 use crate::sandbox::{IncusStop, Run, RunResult};
@@ -70,6 +70,7 @@ fn launch() -> SandboxLaunch {
         session_id: "s-1".to_owned(),
         project_path: "/projects/demo".to_owned(),
         state_dir: "/state/s-1".to_owned(),
+        deployment: String::new(),
         env: BTreeMap::from([("ZAI_API_KEY".to_owned(), "provider-secret".to_owned())]),
         system_prompt_path: None,
         provider: "zai-coding-cn".to_owned(),
@@ -694,7 +695,8 @@ async fn orphans_are_the_instances_carrying_the_system_label() {
             (
                 0,
                 serde_json::json!([
-                    {"name": "errand-a", "config": {"user.errand.system": "true"}},
+                    {"name": "errand-a", "config": {"user.errand.system": "true", "user.errand.deployment": "deployment-under-test"}},
+                    {"name": "errand-nolabel", "config": {"user.errand.system": "true"}},
                     {"name": "errand-golden", "config": {}},
                 ])
                 .to_string(),
@@ -704,7 +706,19 @@ async fn orphans_are_the_instances_carrying_the_system_label() {
         }
     });
     let sandbox = probed(config(), &root, super::HostFacts::default(), run);
-    assert_eq!(sandbox.list_orphans().await.expect("listed"), ["errand-a"]);
+    assert_eq!(
+        sandbox.list_orphans().await.expect("listed"),
+        [
+            Orphan {
+                name: "errand-a".to_owned(),
+                deployment: Some("deployment-under-test".to_owned()),
+            },
+            Orphan {
+                name: "errand-nolabel".to_owned(),
+                deployment: None,
+            },
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1344,6 +1358,25 @@ fn the_command_plan_puts_every_guarantee_before_start() {
     assert!(
         devices.contains("source=/state/s-1.broker path=/mnt/errand-broker"),
         "{devices}"
+    );
+}
+
+#[test]
+fn deployment_label() {
+    let mut launched = launch();
+    launched.deployment = "11111111-2222-3333-4444-555555555555".to_owned();
+    let plan = IncusSandbox::command_plan(&config(), &launched, Owner { uid: 999, gid: 998 });
+
+    let keys: BTreeMap<&str, &str> = plan
+        .config
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    assert_eq!(keys["user.errand.system"], "true");
+    assert_eq!(keys["user.errand.session"], "s-1");
+    assert_eq!(
+        keys["user.errand.deployment"],
+        "11111111-2222-3333-4444-555555555555"
     );
 }
 

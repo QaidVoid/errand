@@ -66,6 +66,7 @@ fn launch() -> SandboxLaunch {
         session_id: "s-1".to_owned(),
         project_path: "/projects/demo".to_owned(),
         state_dir: "/state/s-1".to_owned(),
+        deployment: String::new(),
         env: BTreeMap::new(),
         system_prompt_path: None,
         subagent_model: None,
@@ -127,6 +128,16 @@ fn bailey_with(
     options: BaileyOptions,
 ) -> BaileySandbox {
     BaileySandbox::new(config.clone(), silent(), root.to_owned(), run, options)
+}
+
+/// Bailey sandboxes die with their launcher, so there is nothing to sweep and
+/// this backend reports no orphans at all.
+#[test]
+fn bailey_reports_no_orphans() {
+    let (run, _calls) = fake_run(BTreeMap::new());
+    let sandbox = bailey_with(&config(), "/tmp/bailey-test", run, BaileyOptions::default());
+    assert!(sandbox.list_orphans().is_empty());
+    assert_eq!(sandbox.remove_orphans(&["errand-old".to_owned()]), 0);
 }
 
 #[tokio::test]

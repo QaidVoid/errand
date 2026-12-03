@@ -18,7 +18,7 @@ use crate::log::{LogFields, Logger};
 use crate::provider::discover::Catalog;
 use crate::provider::usage::SpentAccounts;
 use crate::sandbox::backend::{
-    CapabilityReport, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
+    CapabilityReport, Orphan, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
 };
 use crate::sandbox::kage_providers::KageProviders;
 use crate::sandbox::paths;
@@ -208,7 +208,7 @@ impl SandboxPool for FakeSandbox {
 
     fn list_orphans(
         &self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, SandboxLaunchError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Orphan>, SandboxLaunchError>> + Send + '_>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 
@@ -401,6 +401,7 @@ async fn with_server_using(
             next: Mutex::new(1),
         }) as Arc<dyn ThreadFactory>,
         registry,
+        deployment: "deployment-under-test".to_owned(),
         log: silent(),
         make_id: Some(Arc::new(move || {
             let mut id = id.lock().unwrap();
@@ -1046,6 +1047,7 @@ async fn an_interface_asked_to_bind_publicly_refuses_to_start() {
             next: Mutex::new(1),
         }) as Arc<dyn ThreadFactory>,
         registry,
+        deployment: "deployment-under-test".to_owned(),
         log: silent(),
         make_id: None,
         unavailable: None,

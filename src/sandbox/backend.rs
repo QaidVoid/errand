@@ -41,6 +41,23 @@ pub const SYSTEM_LABEL: &str = "errand.system";
 /// Label carrying the session a sandbox belongs to.
 pub const SESSION_LABEL: &str = "errand.session";
 
+/// Label carrying the deployment a sandbox belongs to.
+pub const DEPLOYMENT_LABEL: &str = "errand.deployment";
+
+/// A sandbox a previous run left behind, with the deployment that owned it.
+///
+/// The deployment is `None` when the backend cannot report one or the sandbox
+/// carries no label. An empty label is reported as `None`, so a deployment
+/// without an id is treated as the owner of its own sandboxes rather than as
+/// a stranger to them, preserving setups created before labels existed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Orphan {
+    /// The sandbox name as the backend names it.
+    pub name: String,
+    /// The deployment named on the sandbox, when it carries one.
+    pub deployment: Option<String>,
+}
+
 /// Prefix for the name given to a session's sandbox.
 pub const SANDBOX_NAME_PREFIX: &str = "errand-";
 
@@ -92,6 +109,13 @@ pub struct SandboxLaunch {
     pub project_path: String,
     /// Absolute host path of this session's own state directory.
     pub state_dir: String,
+    /// Durable id of the deployment this sandbox belongs to, from the
+    /// deployment file in the state directory.
+    ///
+    /// Empty only for launches that carry no sandbox, such as a backend's
+    /// probe. The label is what lets a later process tell its own sandboxes
+    /// from one another deployment left behind.
+    pub deployment: String,
     /// Environment given to the agent, holding the provider credential.
     pub env: BTreeMap<String, String>,
     /// Absolute host path of a file appended to the system prompt.
@@ -141,6 +165,7 @@ impl Default for SandboxLaunch {
             session_id: String::new(),
             project_path: String::new(),
             state_dir: String::new(),
+            deployment: String::new(),
             env: BTreeMap::new(),
             system_prompt_path: None,
             provider: String::new(),

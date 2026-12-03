@@ -24,7 +24,7 @@ use crate::provider::discover::Catalog;
 use crate::provider::models::AvailableModel;
 use crate::provider::usage::SpentAccounts;
 use crate::sandbox::backend::{
-    CapabilityReport, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
+    CapabilityReport, Orphan, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
 };
 use crate::sandbox::kage_providers::KageProviders;
 use crate::sandbox::paths;
@@ -59,6 +59,7 @@ async fn settle() {
 struct QuietAgent {
     queue: Mutex<std::collections::VecDeque<u8>>,
     written: Mutex<Vec<String>>,
+    errors: Mutex<std::collections::VecDeque<u8>>,
     closed: Mutex<bool>,
     exit: watch::Receiver<Option<i32>>,
 }
@@ -75,6 +76,7 @@ impl QuietAgent {
         let fake = Arc::new(Self {
             queue: Mutex::new(std::collections::VecDeque::new()),
             written: Mutex::new(Vec::new()),
+            errors: Mutex::new(std::collections::VecDeque::new()),
             closed: Mutex::new(false),
             exit: exit_receiver.clone(),
         });
@@ -178,9 +180,18 @@ impl AgentProcess for QuietAgent {
 
     fn read_stderr<'a>(
         &'a self,
-        _buf: &'a mut [u8],
+        buf: &'a mut [u8],
     ) -> Pin<Box<dyn Future<Output = std::io::Result<usize>> + Send + 'a>> {
-        Box::pin(async { Ok(0) })
+        Box::pin(async move {
+            let mut errors = self.errors.lock().unwrap();
+            let count = errors.len().min(buf.len());
+            if count > 0 {
+                for (index, byte) in errors.drain(..count).enumerate() {
+                    buf[index] = byte;
+                }
+            }
+            Ok(count)
+        })
     }
 
     fn exited(&self) -> Pin<Box<dyn Future<Output = Option<i32>> + Send>> {
@@ -196,8 +207,9 @@ impl AgentProcess for QuietAgent {
 struct FakeSandbox {
     launched: Mutex<Vec<SandboxLaunch>>,
     agents: Mutex<Vec<(Arc<QuietAgent>, QuietControls)>>,
-    orphans: Mutex<Vec<String>>,
+    orphans: Mutex<Vec<Orphan>>,
     removed: Mutex<Vec<String>>,
+    gone: Mutex<Option<String>>,
 }
 
 impl FakeSandbox {
@@ -207,6 +219,7 @@ impl FakeSandbox {
             agents: Mutex::new(Vec::new()),
             orphans: Mutex::new(Vec::new()),
             removed: Mutex::new(Vec::new()),
+            gone: Mutex::new(None),
         })
     }
 
@@ -290,6 +303,14 @@ impl SandboxPool for FakeSandbox {
     ) -> Pin<Box<dyn Future<Output = Result<RunningBox, SandboxLaunchError>> + Send>> {
         Box::pin(async move {
             let (agent, controls) = QuietAgent::new();
+            if let Some(reason) = self.gone.lock().unwrap().clone() {
+                agent
+                    .errors
+                    .lock()
+                    .unwrap()
+                    .extend(format!("{reason}\n").into_bytes());
+                controls.end(1);
+            }
             self.agents.lock().unwrap().push((agent, controls.clone()));
             self.launched.lock().unwrap().push(launch.clone());
             let project_path = launch.project_path.clone();
@@ -308,7 +329,7 @@ impl SandboxPool for FakeSandbox {
 
     fn list_orphans(
         &self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, SandboxLaunchError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Orphan>, SandboxLaunchError>> + Send + '_>> {
         Box::pin(async { Ok(self.orphans.lock().unwrap().clone()) })
     }
 
@@ -328,6 +349,7 @@ struct FakeThreads {
     created: Mutex<Vec<String>>,
     released: Mutex<Vec<String>>,
     closed: Arc<Mutex<Vec<EndReason>>>,
+    notices: Arc<Mutex<Vec<String>>>,
     refuse: Mutex<Option<String>>,
     refusal_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     next: Mutex<u32>,
@@ -339,6 +361,7 @@ impl FakeThreads {
             created: Mutex::new(Vec::new()),
             released: Mutex::new(Vec::new()),
             closed: Arc::new(Mutex::new(Vec::new())),
+            notices: Arc::new(Mutex::new(Vec::new())),
             refuse: Mutex::new(None),
             refusal_hook: Mutex::new(None),
             next: Mutex::new(1),
@@ -359,6 +382,7 @@ impl FakeThreads {
     fn view(&self) -> Arc<QuietView> {
         Arc::new(QuietView {
             closed: Arc::clone(&self.closed),
+            notices: Arc::clone(&self.notices),
         })
     }
 
@@ -374,6 +398,7 @@ impl FakeThreads {
 /// A thread view that keeps only what a manager test needs to look at.
 struct QuietView {
     closed: Arc<Mutex<Vec<EndReason>>>,
+    notices: Arc<Mutex<Vec<String>>>,
 }
 
 impl SessionView for QuietView {
@@ -384,6 +409,9 @@ impl SessionView for QuietView {
         Box::pin(async move {
             if let SessionEvent::Close { reason } = event {
                 self.closed.lock().unwrap().push(*reason);
+            }
+            if let SessionEvent::Notice { text, .. } = event {
+                self.notices.lock().unwrap().push(text.clone());
             }
             Ok(())
         })
@@ -718,6 +746,7 @@ async fn with_models_and_plan<O, P>(
         scheduler: Arc::clone(&scheduler),
         threads: Arc::clone(&threads) as Arc<dyn ThreadFactory>,
         registry: Arc::clone(&registry),
+        deployment: "deployment-under-test".to_owned(),
         log: silent(),
         make_id: Some(Arc::new(move || {
             let mut id = id.lock().unwrap();
@@ -792,6 +821,7 @@ async fn with_paced_manager(
         scheduler: Arc::clone(&scheduler),
         threads: Arc::clone(&threads) as Arc<dyn ThreadFactory>,
         registry: Arc::clone(&registry),
+        deployment: "deployment-under-test".to_owned(),
         log: silent(),
         make_id: Some(Arc::new(move || {
             let mut id = id.lock().unwrap();
@@ -832,6 +862,30 @@ fn started(outcome: &StartOutcome) -> &SessionHandle {
 
 fn refused_reason(outcome: &StartOutcome) -> String {
     outcome.refused_reason().to_owned()
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_launch_carries_the_deployment_id() {
+    with_manager(|harness| {
+        Box::pin(async move {
+            harness.manager.start(message("go", "m1")).await;
+            harness
+                .manager
+                .end_thread("thread-1", EndReason::Idle)
+                .await;
+            settle().await;
+            harness
+                .manager
+                .resume("thread-1", message("carry on", "m2"))
+                .await;
+
+            let launched = harness.sandbox.launched.lock().unwrap();
+            assert_eq!(launched.len(), 2);
+            assert_eq!(launched[0].deployment, "deployment-under-test");
+            assert_eq!(launched[1].deployment, "deployment-under-test");
+        })
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -2173,15 +2227,178 @@ async fn the_thread_a_session_belongs_to_is_known_live_or_remembered() {
     .await;
 }
 
+/// A sandbox another deployment owns is never removed, and is named so the
+/// caller can refuse the start.
+#[tokio::test(start_paused = true)]
+async fn a_foreign_sandbox_is_left_alone_and_reported() {
+    with_manager(|harness| {
+        Box::pin(async move {
+            *harness.sandbox.orphans.lock().unwrap() = vec![
+                Orphan {
+                    name: "errand-mine".to_owned(),
+                    deployment: Some("deployment-under-test".to_owned()),
+                },
+                Orphan {
+                    name: "errand-theirs".to_owned(),
+                    deployment: Some("another-deployment".to_owned()),
+                },
+            ];
+
+            let swept = harness.manager.sweep_orphans().await;
+            assert_eq!(swept.removed, 1);
+            assert_eq!(swept.foreign, ["errand-theirs"]);
+            assert_eq!(
+                *harness.sandbox.removed.lock().unwrap(),
+                ["errand-mine".to_owned()]
+            );
+        })
+    })
+    .await;
+}
+
+/// A sandbox that carries no label predates labels and stays ours to sweep.
+#[tokio::test(start_paused = true)]
+async fn an_unlabelled_sandbox_counts_as_ours() {
+    with_manager(|harness| {
+        Box::pin(async move {
+            *harness.sandbox.orphans.lock().unwrap() = vec![Orphan {
+                name: "errand-old".to_owned(),
+                deployment: None,
+            }];
+
+            let swept = harness.manager.sweep_orphans().await;
+            assert_eq!(
+                swept,
+                super::SweepResult {
+                    removed: 1,
+                    foreign: Vec::new(),
+                }
+            );
+            assert_eq!(
+                *harness.sandbox.removed.lock().unwrap(),
+                ["errand-old".to_owned()]
+            );
+        })
+    })
+    .await;
+}
+
+/// With no deployment id of its own, only an unlabeled sandbox is ours. A
+/// labelled sandbox belongs to the deployment named on it, so it is reported
+/// as foreign rather than removed.
+#[tokio::test(start_paused = true)]
+async fn a_manager_without_a_deployment_id_sweeps_only_unlabelled_sandboxes() {
+    // The manager fixture always carries an id; rebuild one with an empty id.
+    let root = tempfile::tempdir().expect("a temp directory");
+    let settings = config_with(root.path(), &json!({}));
+    let storage = Arc::new(Plan::for_host(&settings));
+    let sandbox = FakeSandbox::new();
+    *sandbox.orphans.lock().unwrap() = vec![
+        Orphan {
+            name: "errand-old".to_owned(),
+            deployment: None,
+        },
+        Orphan {
+            name: "errand-theirs".to_owned(),
+            deployment: Some("some-deployment".to_owned()),
+        },
+    ];
+    let threads = FakeThreads::new();
+    let registry = Arc::new(Mutex::new(ThreadRegistry::new(
+        ThreadRegistry::path_for(root.path().display().to_string().as_str()),
+        silent(),
+    )));
+    let scheduler = Scheduler::start(
+        settings.limits.clone(),
+        Arc::new(crate::admission::scheduler::SystemClock::new(|_| {})),
+        5_000,
+        300_000,
+        750,
+    );
+    let catalog = Catalog::new(
+        settings.agent.providers.clone(),
+        listed(),
+        settings.agent.aliases.clone(),
+    );
+    let manager = SessionManager::new(ManagerOptions {
+        config: LiveConfig::new(settings),
+        storage,
+        sandbox: Arc::clone(&sandbox) as Arc<dyn SandboxPool>,
+        scheduler: Arc::clone(&scheduler),
+        threads: threads as Arc<dyn ThreadFactory>,
+        registry,
+        deployment: String::new(),
+        log: silent(),
+        make_id: None,
+        unavailable: None,
+        spent_accounts: SpentAccounts::default(),
+        provider429: crate::provider::usage::Provider429Counter::default(),
+        operator_ids: None,
+        memory: None,
+        describe_images: None,
+        draw_image: None,
+        speak_text: None,
+        fetch_linked: None,
+        public_url: None,
+        catalog,
+        delegate_base_url: None,
+        now: Some(Arc::new(|| 1_000)),
+        start_pacer: Arc::new(NoStartPacing),
+    });
+
+    let swept = manager.sweep_orphans().await;
+    assert_eq!(swept.foreign, ["errand-theirs"]);
+    assert_eq!(swept.removed, 1);
+    assert_eq!(*sandbox.removed.lock().unwrap(), ["errand-old".to_owned()]);
+}
+
+/// A backend that reports a gone process has its reason written as a notice
+/// naming the session. The session is not ended for a resource limit or a
+/// bare exit code, because it may be resumed once a sandbox is available.
+#[tokio::test(start_paused = true)]
+async fn a_gone_process_is_reported_with_its_reason_and_not_as_a_resource_limit() {
+    with_manager(|harness| {
+        Box::pin(async move {
+            *harness.sandbox.gone.lock().unwrap() =
+                Some("the sandbox process is gone: its host died".to_owned());
+
+            harness.manager.start(message("go", "m1")).await;
+            settle().await;
+
+            let notices = harness.threads.notices.lock().unwrap().clone();
+            let notice = notices
+                .iter()
+                .find(|text| text.contains("process is gone"))
+                .expect("a notice naming the lost process");
+            assert!(notice.contains("s1"), "{notice}");
+            assert!(notice.contains("is lost"), "{notice}");
+            assert!(notice.contains("its host died"), "{notice}");
+            let closed = harness.threads.closed.lock().unwrap().clone();
+            assert!(!closed.contains(&EndReason::ResourceLimit), "{closed:?}");
+        })
+    })
+    .await;
+}
+
 /// A crashed daemon must not leave containers running against a project.
 #[tokio::test(start_paused = true)]
 async fn sandboxes_left_by_a_previous_run_are_swept_before_anything_starts() {
     with_manager(|harness| {
         Box::pin(async move {
+            let owned = |name: &str| Orphan {
+                name: name.to_owned(),
+                deployment: None,
+            };
             *harness.sandbox.orphans.lock().unwrap() =
-                vec!["errand-old-1".to_owned(), "errand-old-2".to_owned()];
+                vec![owned("errand-old-1"), owned("errand-old-2")];
 
-            assert_eq!(harness.manager.sweep_orphans().await, 2);
+            assert_eq!(
+                harness.manager.sweep_orphans().await,
+                super::SweepResult {
+                    removed: 2,
+                    foreign: Vec::new(),
+                }
+            );
             assert_eq!(
                 *harness.sandbox.removed.lock().unwrap(),
                 ["errand-old-1".to_owned(), "errand-old-2".to_owned()]

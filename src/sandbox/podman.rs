@@ -25,9 +25,10 @@ use crate::log::fields;
 use crate::sandbox::SandboxHandle;
 use crate::sandbox::agent_config::write_agent_config;
 use crate::sandbox::backend::{
-    AGENT_HOME, AgentCommand, CapabilityReport, LaunchSettings, LiveSettings, SESSION_LABEL,
-    STATE_PATH, SYSTEM_LABEL, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
-    WORKSPACE_PATH, agent_command, agent_memory_path, disk_tmp_dir, fresh_disk_tmp, sandbox_name,
+    AGENT_HOME, AgentCommand, CapabilityReport, DEPLOYMENT_LABEL, LaunchSettings, LiveSettings,
+    Orphan, SESSION_LABEL, STATE_PATH, SYSTEM_LABEL, SandboxLaunch, SandboxLaunchError,
+    SandboxUnavailableError, WORKSPACE_PATH, agent_command, agent_memory_path, disk_tmp_dir,
+    fresh_disk_tmp, sandbox_name,
 };
 use crate::sandbox::broker::{BrokerListen, BrokerTemplate, SessionBroker};
 use crate::sandbox::egress::{
@@ -102,6 +103,8 @@ pub fn podman_args(
         &format!("{SYSTEM_LABEL}=true"),
         "--label",
         &format!("{SESSION_LABEL}={}", launch.session_id),
+        "--label",
+        &format!("{DEPLOYMENT_LABEL}={}", launch.deployment),
         "--userns=keep-id",
         // The probe checked the image is here. A pull now would go through
         // the session's own proxy settings, which podman reads too.
@@ -458,8 +461,9 @@ impl PodmanSandbox {
         })))
     }
 
-    /// Names of sandboxes this system owns that no live session claims.
-    pub async fn list_orphans(&self) -> Result<Vec<String>, SandboxLaunchError> {
+    /// Sandboxes this system owns that no live session claims, with the
+    /// deployment each carries.
+    pub async fn list_orphans(&self) -> Result<Vec<Orphan>, SandboxLaunchError> {
         let result = self
             .call(&[
                 "ps",
@@ -467,7 +471,7 @@ impl PodmanSandbox {
                 "--filter",
                 &format!("label={SYSTEM_LABEL}=true"),
                 "--format",
-                "{{.Names}}",
+                &format!(r#"{{{{.Names}}}}\t{{{{index .Labels "{DEPLOYMENT_LABEL}"}}}}"#),
             ])
             .await;
         if result.code != 0 {
@@ -478,9 +482,18 @@ impl PodmanSandbox {
         }
         Ok(result
             .stdout
-            .split('\n')
-            .map(|line| line.trim().to_owned())
-            .filter(|line| !line.is_empty())
+            .lines()
+            .filter_map(|line| {
+                let (name, label) = line.trim().split_once('\t')?;
+                if name.is_empty() {
+                    return None;
+                }
+                let label = label.trim();
+                Some(Orphan {
+                    name: name.to_owned(),
+                    deployment: (!label.is_empty()).then(|| label.to_owned()),
+                })
+            })
             .collect())
     }
 

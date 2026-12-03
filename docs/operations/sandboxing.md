@@ -199,6 +199,37 @@ host user. Treat the host root account as trusted.
 - **The web interface.** Without a login, anyone who can reach it acts as the
   operator, which is why its bind address is checked.
 
+## Restarts, ownership and adoption
+
+Every sandbox this daemon starts carries a deployment label. Podman uses
+`errand.deployment`, and Incus uses `user.errand.deployment` beside its other
+labels. Bailey reports no sandboxes left behind, so it carries no label. These
+labels tell the daemon which sandboxes it owns.
+
+The id in the label is drawn once and kept in `deployment.json` in the state
+directory. If that file is present but cannot be read or parsed, the daemon
+refuses to start and leaves the file alone, since a new id would turn every
+sandbox it owns into a foreign one. `errand node retire` reads the id and never
+draws one, so it refuses when no id is kept yet.
+
+A sweep at startup removes sandboxes this deployment owns. A sandbox carrying
+another deployment's label is left alone. If one is present, the daemon refuses
+to start and names it rather than removing a sandbox another deployment may
+still be using. An operator can also retire an owned sandbox by name with
+`errand node retire`, which asks for confirmation and refuses to remove one
+that still holds a live session.
+
+Stdio reattachment is not implemented. Bailey, podman and Incus keep the
+launch shapes they have today, and no backend reconnects to a sandbox whose
+process has gone. A daemon restart still ends every session: the shipped unit
+uses `KillMode=control-group`, which kills the daemon and the sandboxes it
+started together. Session history survives in the state directory, so a thread
+can be resumed afterwards, but the running sandbox does not.
+
+Adoption of an already running sandbox is a separate future change. Nothing
+here takes over a sandbox this daemon did not start, and none of the backends
+can attach to one whose stdio is no longer held.
+
 ## Live checks
 
 The test suite checks the flags each backend is given, not what the kernel then

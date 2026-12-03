@@ -879,8 +879,29 @@ pub async fn serve(config: Config, path: String, env: Environment, log: Logger) 
         .as_ref()
         .and_then(|chat| chat.channel_id.parse().ok())
         .map_or(ChannelId::new(0), ChannelId::new);
+    let deployment =
+        match crate::fleet::registry::NodeRegistry::deployment_id_for(&config.state_dir, &log) {
+            Ok(deployment) => deployment,
+            Err(why) => {
+                log.error(
+                    &format!("{why}; the daemon will not start without the id its sandboxes carry"),
+                    &fields([]),
+                );
+                lock.release();
+                return Exit::Refused;
+            }
+        };
     let live = LiveConfig::new(config);
-    let code = run(&live, &path, &env, &log, &mut lock, &mut served_channel).await;
+    let code = run(
+        &live,
+        &deployment,
+        &path,
+        &env,
+        &log,
+        &mut lock,
+        &mut served_channel,
+    )
+    .await;
     // Released on every path, including a startup that never got as far as
     // connecting. A lock left behind is taken over next time because its
     // holder is gone, but leaving one is still a puzzle for whoever finds it.
@@ -1180,6 +1201,7 @@ fn open_receipts(state_dir: &str, log: &Logger) -> Option<Arc<ReceiptStore>> {
 #[expect(clippy::too_many_lines)]
 async fn run(
     live: &LiveConfig,
+    deployment: &str,
     path: &str,
     env: &Environment,
     log: &Logger,
@@ -1249,7 +1271,9 @@ async fn run(
         Err(error) => {
             log.error(&error.to_string(), &fields([]));
             return match error {
-                StartError::Unavailable(_) | StartError::Refused(_) => Exit::Refused,
+                StartError::Unavailable(_)
+                | StartError::Refused(_)
+                | StartError::ForeignSandbox(_) => Exit::Refused,
                 StartError::EnforcementGap(_) => Exit::EnforcementGap,
             };
         }
@@ -1698,6 +1722,7 @@ async fn run(
     );
     let daemon = Arc::new(Daemon::new(DaemonOptions {
         config: live.clone(),
+        deployment: deployment.to_owned(),
         storage,
         sandbox,
         threads: Arc::clone(&threads),
@@ -1806,8 +1831,12 @@ async fn run(
     *sessions_holder.lock().await = Some(Arc::clone(&daemon));
 
     let kage_providers = report.kage_providers.clone();
-    if daemon.start(Some(report)).await.is_err() {
-        return Exit::Failed;
+    if let Err(error) = daemon.start(Some(report)).await {
+        log.error(&error.to_string(), &fields([]));
+        return match error {
+            StartError::ForeignSandbox(_) | StartError::Refused(_) => Exit::Refused,
+            StartError::Unavailable(_) | StartError::EnforcementGap(_) => Exit::Failed,
+        };
     }
     collect_cold_sessions(Arc::clone(&daemon), live.clone(), log.clone());
     if let Some(forge) = config.forge.as_ref() {

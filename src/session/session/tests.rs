@@ -973,6 +973,7 @@ async fn with_session(
         chosen: None,
         subagent: None,
         state_dir: state_dir.display().to_string(),
+        deployment: "deployment-under-test".to_owned(),
         views,
         launcher: sandbox.launcher(),
         scheduler: Arc::clone(&scheduler),
@@ -1162,6 +1163,51 @@ async fn a_sandbox_that_will_not_start_ends_the_session_saying_why() {
                 );
                 assert!(harness.thread.everything().contains("no room on this host"));
                 assert_eq!(*harness.ended.lock().unwrap(), [EndReason::StartupFailed]);
+            })
+        },
+    )
+    .await;
+}
+
+/// A handshake that finds the agent already gone reports the reason as a
+/// durable notice naming the session, never as a resource limit or an exit
+/// code on its own. The session may still be resumed, so nothing here says
+/// that a sandbox was removed.
+#[tokio::test(start_paused = true)]
+async fn a_gone_process_is_reported_as_lost_with_its_reason() {
+    with_session(
+        SessionTestCase {
+            start: false,
+            ..SessionTestCase::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                let starting = {
+                    let session = harness.session.clone();
+                    tokio::spawn(
+                        async move { session.start(message_from("go", OWNER, "m1")).await },
+                    )
+                };
+                settle().await;
+                harness.sandbox.latest_controls().end(1);
+                let started = starting.await.expect("the start task joins");
+                settle().await;
+
+                assert!(!started);
+                let notices = harness.thread.notices();
+                let lost = notices
+                    .iter()
+                    .find(|(text, _)| text.contains("process is gone"))
+                    .expect("a notice naming the lost process");
+                assert!(lost.0.contains("s1"), "{}", lost.0);
+                assert!(lost.0.contains("exited with code 1"), "{}", lost.0);
+                assert_eq!(lost.1, NoticeLevel::Warning);
+                assert!(harness.thread.everything().contains("is lost"));
+                assert_eq!(*harness.ended.lock().unwrap(), [EndReason::StartupFailed]);
+                assert!(
+                    !harness.thread.everything().contains("resource limit"),
+                    "a lost process was not a resource limit"
+                );
             })
         },
     )
