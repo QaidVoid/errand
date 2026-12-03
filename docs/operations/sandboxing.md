@@ -206,6 +206,12 @@ Every sandbox this daemon starts carries a deployment label. Podman uses
 labels. Bailey reports no sandboxes left behind, so it carries no label. These
 labels tell the daemon which sandboxes it owns.
 
+The id in the label is drawn once and kept in `deployment.json` in the state
+directory. If that file is present but cannot be read or parsed, the daemon
+refuses to start and leaves the file alone, since a new id would turn every
+sandbox it owns into a foreign one. `errand node retire` reads the id and never
+draws one, so it refuses when no id is kept yet.
+
 A sweep at startup removes sandboxes this deployment owns. A sandbox carrying
 another deployment's label is left alone. If one is present, the daemon refuses
 to start and names it rather than removing a sandbox another deployment may

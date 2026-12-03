@@ -124,6 +124,15 @@ impl Deployment {
     }
 }
 
+/// The deployment file's contents.
+fn deployment_body(deployment: &Deployment) -> Vec<u8> {
+    format!(
+        "{}\n",
+        serde_json::to_string_pretty(deployment).expect("a deployment id serializes")
+    )
+    .into_bytes()
+}
+
 /// What one node last reported, and when it reported it.
 ///
 /// Every field here is read by a later producer or by fleet status. Keeping
@@ -286,7 +295,9 @@ pub struct NodeRegistry {
     /// Every configured node as it stands before it has reported, so a node
     /// never heard from is still listed.
     configured: Vec<NodeStatus>,
-    deployment: Deployment,
+    /// The id this deployment's sandboxes carry, or why it could not be
+    /// read.
+    deployment: Result<Deployment, String>,
 }
 
 impl NodeRegistry {
@@ -318,7 +329,7 @@ impl NodeRegistry {
                     .map(|node| NodeStatus::unheard(&node.name, &node.limits))
                     .collect()
             }),
-            deployment: Deployment::fresh(),
+            deployment: Err("the deployment id has not been read yet".to_owned()),
         }
     }
 
@@ -328,18 +339,43 @@ impl NodeRegistry {
         Path::new(state_dir).join(REGISTRY_FILENAME)
     }
 
-    /// The durable deployment id kept in a state directory.
+    /// The durable deployment id kept in a state directory, drawn and kept
+    /// now when there is none.
     ///
     /// Used at launch so every sandbox carries the id its deployment owns.
-    /// Reads through the registry so a missing file is drawn and saved the
-    /// same way the fleet report draws it, and an unreadable one is kept
-    /// rather than replaced with a new identity.
-    #[must_use]
-    pub fn deployment_id_for(state_dir: &str, log: &Logger) -> String {
+    ///
+    /// # Errors
+    ///
+    /// Says why when the kept id cannot be read or parsed, or a new one
+    /// cannot be written. The file is left as it is: replacing it would give
+    /// this deployment's sandboxes to another identity.
+    pub fn deployment_id_for(state_dir: &str, log: &Logger) -> Result<String, String> {
+        let mut registry = Self::on_disk(state_dir, log);
+        registry.read_deployment(true);
+        registry
+            .deployment_id()
+            .map(str::to_owned)
+            .map_err(str::to_owned)
+    }
+
+    /// The deployment id already kept in a state directory, without drawing
+    /// one, for a command that must not give the state a new identity.
+    ///
+    /// # Errors
+    ///
+    /// Says why when there is no kept id, or it cannot be read or parsed.
+    pub fn existing_deployment_id(state_dir: &str, log: &Logger) -> Result<String, String> {
+        let mut registry = Self::on_disk(state_dir, log);
+        registry.read_deployment(false);
+        registry
+            .deployment_id()
+            .map(str::to_owned)
+            .map_err(str::to_owned)
+    }
+
+    fn on_disk(state_dir: &str, log: &Logger) -> Self {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let mut registry = Self::new(state_dir, None, Box::new(disk::Disk), clock, log.clone());
-        registry.load();
-        registry.deployment_id().to_owned()
+        Self::new(state_dir, None, Box::new(disk::Disk), clock, log.clone())
     }
 
     /// Reads the registry and the deployment id from their files.
@@ -347,23 +383,12 @@ impl NodeRegistry {
     /// A deployment id is drawn only when no file is present, and is written
     /// at once so a later process does not give the same state a different
     /// identity. A file that is present but cannot be read or parsed is kept
-    /// and reported: replacing it would silently relabel the sandboxes that
-    /// belong to this deployment. An absent or unreadable registry leaves an
-    /// empty node list.
+    /// and reported, and no id is used in its place: replacing it would
+    /// silently relabel the sandboxes that belong to this deployment. An
+    /// absent or unreadable registry leaves an empty node list.
     pub fn load(&mut self) {
         self.nodes.clear();
-        match self.fs.read(&self.deployment_path) {
-            Ok(text) => match serde_json::from_str::<Deployment>(&text) {
-                Ok(deployment) => self.deployment = deployment,
-                Err(error) => {
-                    self.error("the deployment id could not be parsed", &error.to_string());
-                }
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.save_deployment(),
-            Err(error) => {
-                self.error("the deployment id could not be read", &error.to_string());
-            }
-        }
+        self.read_deployment(true);
 
         let text = match self.fs.read(&self.path) {
             Ok(text) => text,
@@ -383,10 +408,45 @@ impl NodeRegistry {
         }
     }
 
+    /// Reads the deployment id, drawing and keeping one when `draw` is set
+    /// and there is no file.
+    fn read_deployment(&mut self, draw: bool) {
+        let shown = self.deployment_path.display().to_string();
+        self.deployment = match self.fs.read(&self.deployment_path) {
+            Ok(text) => serde_json::from_str::<Deployment>(&text).map_err(|error| {
+                format!("the deployment id in {shown} could not be parsed: {error}")
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && draw => {
+                let fresh = Deployment::fresh();
+                if self.write(&self.deployment_path, &deployment_body(&fresh)) {
+                    Ok(fresh)
+                } else {
+                    Err(format!(
+                        "a new deployment id could not be written to {shown}"
+                    ))
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(format!(
+                "no deployment id is kept at {shown}; start the daemon once so it draws one"
+            )),
+            Err(error) => Err(format!(
+                "the deployment id in {shown} could not be read: {error}"
+            )),
+        };
+        if let Err(why) = &self.deployment {
+            self.error("the deployment id is not usable", why);
+        }
+    }
+
     /// Writes both files under temporary names and renames them into place.
+    ///
+    /// A deployment id that could not be read is not written, so the file
+    /// that held it is left for the operator to repair.
     pub fn save(&self) {
         self.save_nodes();
-        self.save_deployment();
+        if let Ok(deployment) = &self.deployment {
+            self.write(&self.deployment_path, &deployment_body(deployment));
+        }
     }
 
     /// Records the status a node reported in a heartbeat.
@@ -475,9 +535,15 @@ impl NodeRegistry {
     }
 
     /// The id this deployment gives to its sandboxes.
-    #[must_use]
-    pub fn deployment_id(&self) -> &str {
-        &self.deployment.id
+    ///
+    /// # Errors
+    ///
+    /// Says why the kept id could not be read.
+    pub fn deployment_id(&self) -> Result<&str, &str> {
+        self.deployment
+            .as_ref()
+            .map(|deployment| deployment.id.as_str())
+            .map_err(String::as_str)
     }
 
     fn save_nodes(&self) {
@@ -492,15 +558,9 @@ impl NodeRegistry {
         self.write(&self.path, body.as_bytes());
     }
 
-    fn save_deployment(&self) {
-        let body = format!(
-            "{}\n",
-            serde_json::to_string_pretty(&self.deployment).unwrap_or_default()
-        );
-        self.write(&self.deployment_path, body.as_bytes());
-    }
-
-    fn write(&self, path: &Path, body: &[u8]) {
+    /// Writes a file under a temporary name and renames it into place, and
+    /// says whether it was written.
+    fn write(&self, path: &Path, body: &[u8]) -> bool {
         let temporary = PathBuf::from(format!("{}.tmp", path.to_string_lossy()));
         let written = self
             .fs
@@ -513,7 +573,9 @@ impl NodeRegistry {
             if self.fs.exists(&temporary) {
                 let _ = self.fs.remove(&temporary);
             }
+            return false;
         }
+        true
     }
 
     fn warn(&self, message: &str, detail: &str) {

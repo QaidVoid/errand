@@ -374,7 +374,8 @@ async fn a_foreign_sandbox_is_left_alone_and_a_retired_one_is_removed() {
         &std::env::var("ERRAND_INCUS_TEST_STATE_ROOT")
             .unwrap_or_else(|_| "/var/lib/errand".to_owned()),
         &log,
-    );
+    )
+    .expect("the deployment id is usable");
     assert!(
         !deployment.is_empty() && deployment != foreign_label,
         "this deployment is distinct from the foreign one"

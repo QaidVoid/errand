@@ -880,7 +880,17 @@ pub async fn serve(config: Config, path: String, env: Environment, log: Logger) 
         .and_then(|chat| chat.channel_id.parse().ok())
         .map_or(ChannelId::new(0), ChannelId::new);
     let deployment =
-        crate::fleet::registry::NodeRegistry::deployment_id_for(&config.state_dir, &log);
+        match crate::fleet::registry::NodeRegistry::deployment_id_for(&config.state_dir, &log) {
+            Ok(deployment) => deployment,
+            Err(why) => {
+                log.error(
+                    &format!("{why}; the daemon will not start without the id its sandboxes carry"),
+                    &fields([]),
+                );
+                lock.release();
+                return Exit::Refused;
+            }
+        };
     let live = LiveConfig::new(config);
     let code = run(
         &live,

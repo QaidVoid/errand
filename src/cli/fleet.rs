@@ -88,7 +88,7 @@ pub fn render_status(registry: &NodeRegistry, clock: &dyn Clock) -> String {
     lines.push(format!(
         "epoch {}  deployment {}",
         registry.epoch(),
-        registry.deployment_id()
+        registry.deployment_id().unwrap_or("unreadable")
     ));
     lines.join("\n")
 }

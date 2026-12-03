@@ -312,13 +312,13 @@ fn all_admission_fields_round_trip() {
 fn deployment_id_is_stable_across_a_reload() {
     let (mut head, files, clock, lines) = registry(None);
     head.load();
-    let first = head.deployment_id().to_owned();
+    let first = head.deployment_id().expect("an id was drawn").to_owned();
     assert_eq!(first.split('-').count(), 5);
     assert!(first.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
 
     let mut reopened = open(files.clone(), clock, None, &lines);
     reopened.load();
-    assert_eq!(reopened.deployment_id(), first);
+    assert_eq!(reopened.deployment_id(), Ok(first.as_str()));
 
     let stored = files
         .state
@@ -344,7 +344,7 @@ fn deployment_id_is_stable_across_a_reload() {
         Logger::new(LogFields::new(), Arc::new(|_, _| {})),
     );
     again.load();
-    assert_eq!(again.deployment_id(), first);
+    assert_eq!(again.deployment_id(), Ok(first.as_str()));
 }
 
 /// A corrupt deployment file is kept, and does not get a replacement id.
@@ -368,8 +368,16 @@ fn corrupt_deployment_file_is_refused_without_replacing_the_id() {
         b"{ this is not json".to_vec()
     );
     assert!(lines.lock().unwrap().iter().any(|(level, line)| {
-        *level == LogLevel::Error && line.contains("deployment id could not be parsed")
+        *level == LogLevel::Error && line.contains("could not be parsed")
     }));
+    assert!(reopened.deployment_id().is_err(), "no id stands in for it");
+
+    reopened.save();
+    assert_eq!(
+        files.state.lock().unwrap().files[&path],
+        b"{ this is not json".to_vec(),
+        "a save does not replace the unreadable file"
+    );
 }
 
 /// Cleanup after a failed write goes through the injected filesystem.
@@ -496,4 +504,21 @@ fn system_clock_reads_the_host() {
         before <= u128::try_from(now).expect("a positive clock")
             && u128::try_from(now).expect("a positive clock") <= after
     );
+}
+
+/// A read that must not give the state an identity draws none: with no id
+/// kept, it says so and writes nothing, while a startup read draws and keeps
+/// one that the plain read then finds.
+#[test]
+fn only_a_startup_read_draws_a_deployment_id() {
+    let state = tempfile::tempdir().expect("a temporary directory");
+    let dir = state.path().display().to_string();
+    let log = Logger::new(LogFields::new(), Arc::new(|_, _| {}));
+
+    let missing = NodeRegistry::existing_deployment_id(&dir, &log);
+    assert!(missing.is_err(), "{missing:?}");
+    assert!(!state.path().join(DEPLOYMENT_FILENAME).exists());
+
+    let drawn = NodeRegistry::deployment_id_for(&dir, &log).expect("an id is drawn");
+    assert_eq!(NodeRegistry::existing_deployment_id(&dir, &log), Ok(drawn));
 }

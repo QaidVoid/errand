@@ -433,7 +433,14 @@ async fn node_retire(args: &[String], env: &Vars, level: LogLevel) -> Result<i32
         return Ok(Exit::Refused.code());
     };
     let deployment =
-        crate::fleet::registry::NodeRegistry::deployment_id_for(&config.state_dir, &log);
+        match crate::fleet::registry::NodeRegistry::existing_deployment_id(&config.state_dir, &log)
+        {
+            Ok(deployment) => deployment,
+            Err(why) => {
+                eprintln!("{why}; nothing was retired");
+                return Ok(Exit::Refused.code());
+            }
+        };
     let storage = Arc::new(Plan::for_host(&config));
     let backend = Arc::new(crate::daemon::create_sandbox(
         &config,
