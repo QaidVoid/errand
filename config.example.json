@@ -96,7 +96,11 @@
   },
   "limits": {
     "maxConcurrentTurns": 2,
-    "maxLiveSessions": 4
+    "maxLiveSessions": 4,
+    "allowedAttachmentHosts": [
+      "cdn.discordapp.com",
+      "media.discordapp.net"
+    ]
   },
   "timeouts": {
     "idleMs": 1800000,

@@ -130,11 +130,12 @@ const KNOWN_OUTPUT: [&str; 9] = [
     "postImages",
     "postAudio",
 ];
-const KNOWN_LIMITS: [&str; 4] = [
+const KNOWN_LIMITS: [&str; 5] = [
     "maxConcurrentTurns",
     "maxLiveSessions",
     "maxQueueLength",
     "maxQueueWaitMs",
+    "allowedAttachmentHosts",
 ];
 const KNOWN_TIMEOUTS: [&str; 6] = [
     "idleMs",
@@ -2180,7 +2181,83 @@ fn validate_limits(raw: &Map<String, Value>, problems: &mut Problems) -> LimitsC
             "limits",
             problems,
         ),
+        allowed_attachment_hosts: host_list(
+            &source,
+            "allowedAttachmentHosts",
+            &schema::defaults::ALLOWED_ATTACHMENT_HOSTS,
+            "limits",
+            problems,
+        ),
     }
+}
+
+/// A list of host names compared with the host parsed from an attachment URL.
+///
+/// A scheme, a path, a port or an empty name would match nothing or, worse,
+/// match more than was meant, so each entry is a bare host name. Names are
+/// kept lower case, which is how a parsed URL host compares with them.
+fn host_list(
+    source: &Map<String, Value>,
+    key: &str,
+    fallback: &[&str],
+    place: &str,
+    problems: &mut Problems,
+) -> Vec<String> {
+    let Some(raw) = source.get(key) else {
+        return fallback.iter().map(|host| (*host).to_owned()).collect();
+    };
+    let Value::Array(entries) = raw else {
+        problems.add(format!("{place}.{key} must be a list of hostnames"));
+        return fallback.iter().map(|host| (*host).to_owned()).collect();
+    };
+    let mut hosts = Vec::new();
+    for entry in entries {
+        match entry {
+            Value::String(text) if is_host_name(text.trim()) => {
+                hosts.push(text.trim().to_lowercase());
+            }
+            other => problems.add(format!(
+                "{place}.{key} entry {} is not a hostname",
+                json_of(other)
+            )),
+        }
+    }
+    hosts
+}
+
+/// A bare host name: at least two labels, with no scheme, path, port or space.
+fn is_host_name(value: &str) -> bool {
+    if value.is_empty() || !value.is_ascii() {
+        return false;
+    }
+    let mut labels = value.split('.');
+    if !labels.next().is_some_and(host_label_ok) {
+        return false;
+    }
+    let mut count = 1;
+    for label in labels {
+        if !host_label_ok(label) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+fn host_label_ok(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    if bytes.len() == 1 {
+        return bytes[0].is_ascii_alphanumeric();
+    }
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes[1..bytes.len() - 1]
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
 }
 
 fn validate_timeouts(raw: &Map<String, Value>, problems: &mut Problems) -> TimeoutsConfig {

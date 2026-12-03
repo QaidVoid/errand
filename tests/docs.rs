@@ -260,6 +260,51 @@ fn sandboxing_threat_model_follows_the_writing_rules() {
 }
 
 #[test]
+fn configuration_names_the_no_redirect_rule_and_the_streaming_cap() {
+    let text = std::fs::read_to_string(repo_root().join("docs/operations/configuration.md"))
+        .expect("the configuration page is readable");
+    let section = text
+        .split_once("## Attachment bytes\n")
+        .map(|(_, rest)| rest)
+        .expect("the attachment section is present")
+        .split_once("\n## ")
+        .map(|(body, _)| body)
+        .expect("the attachment section ends before the next heading");
+
+    assert!(section.is_ascii(), "the attachment text must be ASCII only");
+    assert!(
+        !section.contains('\u{2014}'),
+        "the attachment text must not use em-dashes"
+    );
+
+    let lower = section.to_ascii_lowercase();
+    for word in lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        assert!(
+            !looks_like_identifier(word),
+            "the attachment text must not carry identifier {word:?}"
+        );
+    }
+
+    let prose = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    for fact in [
+        "URL comes from the chat service, not from the agent",
+        "a redirect it answers with, can point at a private address",
+        "no redirect is followed",
+        "3xx answer is refused and its target named",
+        "streamed only up to `output.maxAttachmentBytes` and read no further",
+        "byte count is checked again",
+    ] {
+        assert!(
+            prose.contains(fact),
+            "the attachment text must state {fact:?}, got: {section}"
+        );
+    }
+}
+
+#[test]
 fn service_documents_the_failed_probe_refusal() {
     let text = std::fs::read_to_string(repo_root().join("docs/operations/service.md"))
         .expect("the service page is readable");

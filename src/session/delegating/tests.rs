@@ -138,6 +138,7 @@ impl Harness {
                     max_live_sessions: 4,
                     max_queue_length: 8,
                     max_queue_wait_ms: 1_000,
+                    allowed_attachment_hosts: Vec::new(),
                 },
                 Arc::new(NoClock),
                 5_000,

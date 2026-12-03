@@ -489,3 +489,26 @@ fn web_login_credentials_are_required_when_login_is_configured() {
         );
     }
 }
+
+#[test]
+fn the_reference_explains_where_attachment_bytes_come_from() {
+    let page = super::configuration_page(&read_schema(&schema()), &required_fields());
+    let row = page
+        .lines()
+        .find(|line| line.starts_with("| `allowedAttachmentHosts` |"))
+        .expect("the attachment host row is present");
+
+    for fact in [
+        "The URL comes from the chat service, not from the agent.",
+        "No redirect is followed",
+        "a 3xx answer is refused and its target named",
+        "streamed up to `output.maxAttachmentBytes` and read no further",
+        "a compromised service or a redirect can point at a private address",
+        "The resolved address is checked before the request and pinned for it",
+    ] {
+        assert!(
+            row.contains(fact),
+            "the attachment host row must state {fact:?}, got: {row}"
+        );
+    }
+}

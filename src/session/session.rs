@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -41,6 +42,7 @@ use crate::config::size::parse_size;
 use crate::log::{LogValue, Logger, fields};
 use crate::log::{chained, now_ms};
 use crate::memory::store::MemoryStore;
+use crate::net::public_address::{LOOKUP_TIMEOUT, NoAddress, Resolve, public_addresses};
 use crate::provider::ask::{Endpoint, HttpSender};
 use crate::provider::discover::Catalog;
 use crate::provider::images::{Drawn, Endpoint as ImageEndpoint, image_mime};
@@ -433,8 +435,39 @@ pub type Unavailable =
 pub type FetchBox =
     Pin<Box<dyn Future<Output = Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>> + Send>>;
 
-/// Fetches an attachment. Injected so tests need no network.
-pub type FetchAttachment = Arc<dyn Fn(String) -> FetchBox + Send + Sync>;
+/// Fetches an attachment up to a byte cap. Injected so tests need no network.
+pub type FetchAttachment = Arc<dyn Fn(String, u64) -> FetchBox + Send + Sync>;
+
+/// One chunk of a streamed HTTP body.
+pub type FetchChunk = Result<Vec<u8>, String>;
+
+/// What a fetch learns from an HTTP answer, without depending on `reqwest`.
+pub struct FetchReply {
+    /// The status the service answered with.
+    pub status: u16,
+    /// The redirect target, when the answer named one.
+    pub location: Option<String>,
+    /// The body of a successful answer, as chunks as they arrive.
+    pub body: Pin<Box<dyn Stream<Item = FetchChunk> + Send>>,
+}
+
+impl std::fmt::Debug for FetchReply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FetchReply")
+            .field("status", &self.status)
+            .field("location", &self.location)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Sends one GET and reads the answer. Injected so tests can answer with a
+/// redirect without a network, a local server or a real HTTP client.
+pub type FetchHttp = Arc<
+    dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<FetchReply, String>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// Describes an attached image, for a session whose model cannot see one.
 pub type DescribeImages = Arc<
@@ -545,6 +578,12 @@ pub struct SessionOptions {
     pub memory: Option<Arc<MemoryStore>>,
     /// Fetches a file a message carried, or none when nothing can.
     pub fetch_attachment: Option<FetchAttachment>,
+    /// Hosts an attachment may be fetched from, compared with the host parsed
+    /// out of the URL the chat service supplied.
+    pub allowed_attachment_hosts: Arc<Vec<String>>,
+    /// Sends one attachment GET. Built from the configuration when none is
+    /// given, so tests can answer with a redirect without a network.
+    pub fetch_http: Option<FetchHttp>,
     /// Describes an image this session's model cannot see.
     pub describe_images: Option<DescribeImages>,
     /// Draws a picture with the image model, or none when the host cannot.
@@ -1739,11 +1778,17 @@ impl Running {
             return Attached::default();
         }
 
-        let fetch: FetchAttachment = self
-            .options
-            .fetch_attachment
-            .clone()
-            .unwrap_or_else(|| Arc::new(default_fetch_attached));
+        let hosts = Arc::clone(&self.options.allowed_attachment_hosts);
+        let fetch = if let Some(fetch) = &self.options.fetch_attachment {
+            Arc::clone(fetch)
+        } else {
+            let http = self
+                .options
+                .fetch_http
+                .clone()
+                .unwrap_or_else(|| default_http_fetch());
+            allowed_fetch(hosts, self.options.log.clone(), http)
+        };
         let outcome = receive(
             &message.attachments,
             &self.options.project.path,
@@ -1751,19 +1796,9 @@ impl Running {
                 max_bytes: self.options.config.output.max_attachment_bytes,
                 max_count: self.options.config.output.max_attachments_per_message,
             },
-            move |url: String| {
+            move |url: String, limit: u64| {
                 let fetch = Arc::clone(&fetch);
-                Box::pin(async move { fetch(url).await })
-                    as Pin<
-                        Box<
-                            dyn Future<
-                                    Output = Result<
-                                        Vec<u8>,
-                                        Box<dyn std::error::Error + Send + Sync>,
-                                    >,
-                                > + Send,
-                        >,
-                    >
+                Box::pin(async move { fetch(url, limit).await })
             },
         )
         .await;
@@ -3495,12 +3530,97 @@ fn end_reason_name(why: EndReason) -> &'static str {
     }
 }
 
-/// Fetches an attachment the way the chat service handed it over.
-fn default_fetch_attached(url: String) -> FetchBox {
-    Box::pin(async move {
-        let ok = default_fetch(&url).await?;
-        Ok(ok)
+/// Builds the attachment fetcher the session uses when none is injected.
+///
+/// The allowlist is checked on the host parsed from each URL, and no redirect
+/// is followed. Every refusal is written once to the session log.
+fn allowed_fetch(hosts: Arc<Vec<String>>, log: Logger, http: FetchHttp) -> FetchAttachment {
+    Arc::new(move |url: String, limit: u64| {
+        let hosts = Arc::clone(&hosts);
+        let log = log.clone();
+        let http = Arc::clone(&http);
+        Box::pin(async move {
+            let answer = match refused_host(&url, &hosts) {
+                Some(reason) => Err(reason),
+                None => http(url).await,
+            };
+            let outcome = match answer {
+                Err(reason) => Err(reason),
+                Ok(reply) if (300..400).contains(&reply.status) => Err(match reply.location {
+                    Some(target) => format!(
+                        "the chat service redirected to {}, which was not fetched",
+                        host_of(&target).unwrap_or_else(|| target.clone())
+                    ),
+                    None => format!("the chat service answered {}", reply.status),
+                }),
+                Ok(reply) if !(200..300).contains(&reply.status) => {
+                    Err(format!("the chat service answered {}", reply.status))
+                }
+                Ok(reply) => read_up_to(reply.body, limit).await,
+            };
+            match outcome {
+                Ok(bytes) => Ok(bytes),
+                Err(reason) => {
+                    log.warn(
+                        "attachment not fetched",
+                        &fields([("reason", LogValue::from(reason.as_str()))]),
+                    );
+                    Err(reason.into())
+                }
+            }
+        })
     })
+}
+
+/// Reads at most `limit` bytes from a body, stopping as soon as the cap is
+/// reached. A body still producing bytes past that point is refused, so the
+/// remainder is never read into memory.
+async fn read_up_to(
+    mut body: Pin<Box<dyn Stream<Item = FetchChunk> + Send>>,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.next().await {
+        let rest = limit.saturating_sub(bytes.len() as u64);
+        if rest == 0 {
+            return Err(format!("larger than the {limit} byte limit"));
+        }
+        let chunk =
+            chunk.map_err(|error| format!("the attachment body could not be read: {error}"))?;
+        if chunk.len() as u64 > rest {
+            return Err(format!("larger than the {limit} byte limit"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+/// The host parsed from a URL, compared with the allowlist without case or a
+/// trailing dot changing the answer. A trailing dot or a port changes where
+/// the request goes, but not which host is named, so neither is kept.
+fn host_of(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    let host = host.trim_end_matches('.');
+    if host.is_empty() || host.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+/// Why a URL may not be fetched, when its host is outside the allowlist.
+fn refused_host(url: &str, hosts: &[String]) -> Option<String> {
+    let Some(host) = host_of(url) else {
+        return Some("the attachment URL has no host to check".to_owned());
+    };
+    if hosts
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&host))
+    {
+        None
+    } else {
+        Some(format!("{host} is not an allowed attachment host"))
+    }
 }
 
 /// How long one attempt at fetching an attachment may take.
@@ -3515,48 +3635,151 @@ const FETCH_TIMEOUT_MS: u64 = 30_000;
 /// them is the difference between a blip and a lost attachment.
 const FETCH_ATTEMPTS: u32 = 3;
 
-/// Fetches an attachment the way the chat service handed it over.
+/// The addresses a fetch will connect to, fixed when the host is judged.
 ///
+/// Reqwest resolves the name again when it opens the connection. Holding the
+/// judged addresses here means that later lookup cannot answer with a
+/// different, host-internal address: every resolve this client makes returns
+/// what was judged. The host is kept so a resolve for another name is
+/// refused rather than quietly reusing an address meant for this one.
+struct PinnedAddresses {
+    host: String,
+    addresses: Vec<std::net::SocketAddr>,
+}
+
+impl reqwest::dns::Resolve for PinnedAddresses {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let asked = name.as_str().trim_end_matches('.').to_ascii_lowercase();
+        let addresses = if asked == self.host {
+            self.addresses.clone()
+        } else {
+            Vec::new()
+        };
+        Box::pin(async move {
+            if addresses.is_empty() {
+                return Err(std::io::Error::other(format!("{asked} was not judged")).into());
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Judges a host and holds the addresses that passed, for the client to use.
+async fn pinned_addresses(
+    host: &str,
+    resolve: Option<&Resolve>,
+) -> Result<PinnedAddresses, String> {
+    let lookup = public_addresses(host, false, resolve);
+    let Ok(looked_up) = tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await else {
+        return Err(format!(
+            "the attachment host {host} did not resolve within {}s",
+            LOOKUP_TIMEOUT.as_secs()
+        ));
+    };
+    let public = looked_up.map_err(|refused| match refused {
+        NoAddress::Internal => {
+            "the attachment host resolves only to host-internal addresses".to_owned()
+        }
+        NoAddress::Unresolved(why) => why,
+    })?;
+    let addresses = public
+        .iter()
+        .map(|address| {
+            address
+                .parse::<std::net::IpAddr>()
+                .map(|ip| std::net::SocketAddr::new(ip, 0))
+                .map_err(|_| format!("{address} is not an address"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(PinnedAddresses {
+        host: host.to_owned(),
+        addresses,
+    })
+}
+
+/// Sends one attachment GET with no automatic redirects.
+///
+/// The host is judged once and the judged address is pinned for the client,
+/// so the connection cannot reach a private address through a second lookup.
 /// A transport failure is retried; an HTTP status is not, because a `403` on a
 /// signed URL is an answer, not a blip, and trying again only waits to be told
 /// no twice. When every attempt fails, the last error is reported with its
 /// whole cause chain: reqwest's own `Display` says only "error sending request
 /// for url", which names the symptom and hides the reason.
-async fn default_fetch(url: &str) -> Result<Vec<u8>, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("errand/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_millis(FETCH_TIMEOUT_MS))
-        .build()
-        .map_err(|error| chained(&error))?;
+fn http_fetch(resolve: Option<Resolve>) -> FetchHttp {
+    http_fetch_with(resolve, None)
+}
 
-    let mut last = String::new();
-    for attempt in 0..FETCH_ATTEMPTS {
-        match client.get(url).send().await {
-            Ok(response) => {
-                if !response.status().is_success() {
-                    return Err(format!(
-                        "the chat service answered {}",
-                        response.status().as_u16()
-                    ));
+/// A seam that wraps the resolver the attachment client is given, so a test
+/// can see the address a judgement fixed before the connection is made.
+type PinObserver =
+    dyn Fn(Arc<dyn reqwest::dns::Resolve>) -> Arc<dyn reqwest::dns::Resolve> + Send + Sync;
+
+fn http_fetch_with(resolve: Option<Resolve>, observe: Option<Arc<PinObserver>>) -> FetchHttp {
+    Arc::new(move |url: String| {
+        let resolve = resolve.clone();
+        let observe = observe.clone();
+        Box::pin(async move {
+            let host = host_of(&url)
+                .ok_or_else(|| "the attachment URL has no host to check".to_owned())?;
+            let pinned = pinned_addresses(&host, resolve.as_ref()).await?;
+            let pinned = match observe {
+                Some(observe) => observe(Arc::new(pinned)),
+                None => Arc::new(pinned) as Arc<dyn reqwest::dns::Resolve>,
+            };
+            let client = reqwest::Client::builder()
+                .user_agent(concat!("errand/", env!("CARGO_PKG_VERSION")))
+                .timeout(std::time::Duration::from_millis(FETCH_TIMEOUT_MS))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .dns_resolver(pinned)
+                .build()
+                .map_err(|error| chained(&error))?;
+
+            let mut last = String::new();
+            for attempt in 0..FETCH_ATTEMPTS {
+                match client.get(&url).send().await {
+                    Ok(response) => {
+                        let status = response.status().as_u16();
+                        let location = response
+                            .headers()
+                            .get(reqwest::header::LOCATION)
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned);
+                        let body: Pin<Box<dyn Stream<Item = FetchChunk> + Send>> =
+                            if (200..300).contains(&status) {
+                                Box::pin(response.bytes_stream().map(|chunk| {
+                                    chunk
+                                        .map(|bytes| bytes.to_vec())
+                                        .map_err(|error| chained(&error))
+                                }))
+                            } else {
+                                Box::pin(futures_util::stream::empty())
+                            };
+                        return Ok(FetchReply {
+                            status,
+                            location,
+                            body,
+                        });
+                    }
+                    Err(error) => {
+                        last = chained(&error);
+                        if attempt + 1 < FETCH_ATTEMPTS {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                250 * u64::from(attempt + 1),
+                            ))
+                            .await;
+                        }
+                    }
                 }
-                return response
-                    .bytes()
-                    .await
-                    .map(|bytes| bytes.to_vec())
-                    .map_err(|error| chained(&error));
             }
-            Err(error) => {
-                last = chained(&error);
-                if attempt + 1 < FETCH_ATTEMPTS {
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        250 * u64::from(attempt + 1),
-                    ))
-                    .await;
-                }
-            }
-        }
-    }
-    Err(format!("{last} (after {FETCH_ATTEMPTS} attempts)"))
+            Err(format!("{last} (after {FETCH_ATTEMPTS} attempts)"))
+        })
+    })
+}
+
+fn default_http_fetch() -> FetchHttp {
+    http_fetch(None)
 }
 
 mod answering;
@@ -3566,6 +3789,9 @@ mod granting;
 mod memory;
 mod pulls;
 mod saved;
+
+#[cfg(test)]
+mod live_tests;
 
 #[cfg(test)]
 mod tests;
