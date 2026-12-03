@@ -332,9 +332,10 @@ impl Files for RealFiles {
 ///
 /// One `EventLog` owns the counter and the segment, so a caller holding one
 /// cannot hand the same sequence to two events. Appending never fails the
-/// caller: a session matters more than its history. A failure is warned about
-/// and the sequence is not advanced, so the event can be retried without a
-/// hole in the log.
+/// caller: a session matters more than its history. An event that cannot be
+/// written is warned about and abandoned, and its sequence is still used up:
+/// a gap records it, so no later event can take the same number and a
+/// reader never sees both a gap and a record for one sequence.
 ///
 /// Once the segments pass `cap_bytes`, whole oldest segments are removed,
 /// from the lowest sequence upwards, until the log is back under the cap.
@@ -487,6 +488,8 @@ impl EventLog {
                 self.enforce_cap();
             }
             Err(error) => {
+                self.meta.last_seq = seq;
+                self.save_meta();
                 self.record_gap(seq, seq, "the event could not be written to the log");
                 if let Some(log) = &self.log {
                     log.warn(

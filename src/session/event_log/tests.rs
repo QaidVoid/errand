@@ -398,7 +398,7 @@ fn reopening_the_log_continues_the_sequence() {
 #[derive(Clone)]
 struct RefusingAppend {
     inner: MemoryFiles,
-    refused: &'static str,
+    refused: String,
 }
 
 impl Files for RefusingAppend {
@@ -696,7 +696,7 @@ fn a_segment_is_not_evicted_before_its_gap_is_written() {
 
     let files = RefusingAppend {
         inner: MemoryFiles::new(),
-        refused: GAPS_FILENAME,
+        refused: GAPS_FILENAME.to_owned(),
     };
     let mut log = EventLog::with_cap(Box::new(files.clone()), None, TEST_CAP_BYTES);
     for index in 0..24 {
@@ -706,6 +706,44 @@ fn a_segment_is_not_evicted_before_its_gap_is_written() {
     }
     assert_eq!(segment_names(&files.inner), before);
     assert!(files.inner.get(GAPS_FILENAME).is_none());
+}
+
+/// An event that cannot be written uses up its sequence. The next event
+/// takes a new one, so a sequence is never both a gap and a record, and the
+/// meta on disk says the same after a reopen.
+#[test]
+fn a_failed_append_uses_up_its_sequence() {
+    let files = RefusingAppend {
+        inner: MemoryFiles::new(),
+        refused: super::segment_name(1),
+    };
+    let mut log = EventLog::new(Box::new(files.clone()), None);
+
+    let lost = log.append(SessionEvent::Thinking {
+        text: "lost".to_owned(),
+    });
+    let refusing = RefusingAppend {
+        inner: files.inner.clone(),
+        refused: String::new(),
+    };
+    let mut log = EventLog::new(Box::new(refusing), None);
+    let kept = log.append(SessionEvent::Thinking {
+        text: "kept".to_owned(),
+    });
+
+    assert_eq!((lost, kept), (1, 2));
+    let records = log.from_seq(1);
+    assert_eq!(
+        records.iter().map(|record| record.seq).collect::<Vec<_>>(),
+        [2]
+    );
+    let gaps = log.gaps_from(1);
+    assert_eq!(
+        gaps.iter()
+            .map(|gap| (gap.from_seq, gap.to_seq))
+            .collect::<Vec<_>>(),
+        [(1, 1)]
+    );
 }
 
 /// A withdrawal is an entry in the log, carrying only the message id. The
@@ -810,7 +848,8 @@ impl Files for HeldWriter {
 
 /// While a writer is held, neither a withdrawal nor a later append can get
 /// through. Once it is released both finish, and the log holds the first
-/// event, the withdrawal, and the later event in order. Nothing is silently
+/// event, then the withdrawal and the later event in whichever order they
+/// took the lock, since the waiting threads wake in no set order. Nothing is silently
 /// missing, and a view attaching afterwards is shown the withdrawal marker
 /// rather than the words that were taken back.
 #[test]
@@ -915,7 +954,10 @@ fn assert_held_writer_result(files: &MemoryFiles, fan: &Arc<ViewFanOut>) {
             Recorded::Withdraw { .. } => "withdraw",
         })
         .collect::<Vec<_>>();
-    assert_eq!(kinds, vec!["prompt", "withdraw", "post"]);
+    assert_eq!(kinds[0], "prompt");
+    let mut waited = kinds[1..].to_vec();
+    waited.sort_unstable();
+    assert_eq!(waited, ["post", "withdraw"]);
     assert!(
         EventLog::new(Box::new(files.clone()), None)
             .gaps_from(1)
