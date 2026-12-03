@@ -40,6 +40,29 @@
         "startOnMention": {
           "type": "boolean",
           "description": "Require a message to mention the bot before it starts a session."
+        },
+        "requestBudget": {
+          "type": "object",
+          "description": "How the daemon paces the chat sends it starts.",
+          "additionalProperties": false,
+          "properties": {
+            "rate": {
+              "type": "number",
+              "description": "Sustained sends per second once the budget is running."
+            },
+            "burst": {
+              "type": "number",
+              "description": "Sends the bucket may release at once from full."
+            },
+            "startRate": {
+              "type": "number",
+              "description": "Sends per second allowed while sessions start, before the sustained rate applies.  Must be at least one start a day, 1/86400."
+            },
+            "invalidRequestThreshold": {
+              "type": "number",
+              "description": "How many 401, 403 or 429 responses on one route in ten minutes are enough to stop sending there. Sending stops at 80 percent of this configured count. The default of 200 is deliberately conservative, not a claim about a limit the service publishes."
+            }
+          }
         }
       },
       "required": [
@@ -47,7 +70,8 @@
         "channelId",
         "allowedUserIds",
         "blockedUserIds",
-        "operatorUserIds"
+        "operatorUserIds",
+        "requestBudget"
       ]
     },
     "agent": {

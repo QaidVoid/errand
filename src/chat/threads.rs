@@ -12,10 +12,12 @@
 //! flag, because the flag would hide the card too; a card keeps bare URLs out
 //! of itself, so leaving previews unmade costs it nothing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serenity::builder::{
     CreateAllowedMentions, CreateAttachment, CreateEmbed, CreateEmbedFooter, CreateMessage,
@@ -26,8 +28,13 @@ use serenity::model::channel::ChannelType;
 use serenity::model::channel::MessageFlags;
 use serenity::model::channel::ReactionType;
 use serenity::model::id::{ChannelId, MessageId};
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 
+pub use crate::chat::budget::BudgetSleep;
+use crate::chat::budget::{
+    BudgetClass, Decision, Governor, Now, Pending, ResponseCounter, ResponseObserver,
+    SharedObserver,
+};
 use crate::chat::chars::reaction;
 use crate::chat::diff::FileDiff;
 use crate::chat::diff::render_diff;
@@ -36,8 +43,9 @@ use crate::chat::pager::{self, Pager};
 use crate::chat::render::{
     MESSAGE_LIMIT, delegation_line, split_message, split_tables, table_card, thought_card,
 };
+use crate::config::schema::RequestBudgetConfig;
 use crate::issues::thread::logins_plainly;
-use crate::log::{LogValue, Logger, fields};
+use crate::log::{LogLevel, LogValue, Logger, fields, logger};
 use crate::session::event::Card;
 use crate::session::event::CardColor;
 use crate::session::event::Delegated;
@@ -50,6 +58,21 @@ use crate::session::views::ViewError;
 
 /// The service expires a typing indicator after about ten seconds.
 pub const TYPING_REFRESH_MS: u64 = 8_000;
+
+/// The longest a run of tool lines waits before its block is drawn.
+///
+/// Several lines arriving in this window share one edit, so a burst of tool
+/// calls does not spend one edit a line against the service's edit limit.
+pub const ACTIVITY_COALESCE_WINDOW: Duration = Duration::from_secs(2);
+
+/// Tool lines held back for the next activity edit.
+#[derive(Default)]
+struct PendingActivity {
+    /// The lines joined by newlines, ready to be posted or edited.
+    text: String,
+    /// When the first held line arrived, or none when the buffer is empty.
+    opened_at: Option<std::time::Instant>,
+}
 
 /// The most characters a card's body may hold, as the service limits it.
 pub const CARD_DESCRIPTION_LIMIT: usize = 4_096;
@@ -67,7 +90,20 @@ pub type ServiceError = Box<dyn std::error::Error + Send + Sync>;
 /// Marks a service failure that running the task again cannot fix, which is
 /// a response [`a_service_decision`] accepts. Anything else is worth another
 /// try.
-fn classified(error: ServiceError) -> TaskError {
+///
+/// The response is reported to `observer` before this decision is made, so a
+/// 401, 403 or 429 that reached the daemon is counted even when the decision
+/// here turns the error into a permanent failure. The original error is
+/// never replaced on the way to the caller: a 429 in particular must still
+/// reach serenity's backoff.
+pub(crate) fn classified(observer: &dyn ResponseObserver, error: ServiceError) -> TaskError {
+    if let Some(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(response))) =
+        error.downcast_ref::<serenity::Error>()
+    {
+        let (route, ids) = route_and_ids_of(response);
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        observer.observe(&route, &ids, response.status_code.as_u16());
+    }
     let permanent = matches!(
         error.downcast_ref::<serenity::Error>(),
         Some(serenity::Error::Http(
@@ -78,6 +114,38 @@ fn classified(error: ServiceError) -> TaskError {
         return Box::new(PermanentFailure(error.to_string()));
     }
     error
+}
+
+/// The route and the ids it replaces, from the response serenity handed back.
+///
+/// The ids in a path identify one channel or message, not one kind of
+/// request, so every numeric segment is replaced with `{}`. The method is
+/// kept because the same path can carry more than one kind of request. The
+/// replaced ids are returned with the route so the response is also counted
+/// under the channel and thread keys the refusal guard is queried with.
+fn route_and_ids_of(response: &serenity::http::ErrorResponse) -> (String, Vec<String>) {
+    let mut ids = Vec::new();
+    let path = reqwest::Url::parse(&response.url)
+        .map(|url| {
+            url.path_segments()
+                .map(|segments| {
+                    segments
+                        .map(|segment| {
+                            if segment.parse::<u64>().is_ok() {
+                                ids.push(segment.to_owned());
+                                "{}"
+                            } else {
+                                segment
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let route = format!("{} /{}", response.method, path.trim_start_matches('/'));
+    (route, ids)
 }
 
 /// Whether that status is the service deciding about the request itself,
@@ -127,6 +195,379 @@ pub trait ThreadTransport: Send + Sync + 'static {
     fn send_typing(&self) -> ServiceCall<()>;
 }
 
+/// The budget state shared by every outbound call of one daemon.
+///
+/// Every call submits to the governor before it takes the gate, so the
+/// governor can choose between classes while sends are waiting. The gate is
+/// held only across the call itself and its completion, which keeps one send
+/// in flight at a time without deciding which send goes next. The chat
+/// library still owns the retries inside one call, and those cost no token
+/// here.
+#[derive(Clone)]
+pub struct ChatBudget {
+    governor: Arc<Governor>,
+    gate: Arc<AsyncMutex<()>>,
+    sleep: Arc<BudgetSleep>,
+    pressure: watch::Receiver<bool>,
+    shed: Arc<AtomicUsize>,
+    observer: Arc<ResponseCounter>,
+    threshold: usize,
+    refused_routes: Arc<Mutex<HashSet<String>>>,
+}
+
+impl ChatBudget {
+    /// A budget over the configured rates, using the host clock and timer.
+    pub fn new(config: &RequestBudgetConfig) -> Self {
+        let governor = Arc::new(Governor::with_system_clock(config));
+        Self::build(governor, config.invalid_request_threshold)
+    }
+
+    /// A budget over the configured rates with an injected clock and timer.
+    #[allow(
+        dead_code,
+        reason = "used by tests to inject a clock and timer instead of sleeping"
+    )]
+    pub fn with_clock(
+        config: &RequestBudgetConfig,
+        now: Box<Now>,
+        sleep: Arc<BudgetSleep>,
+    ) -> Self {
+        let governor = Arc::new(Governor::with_clock(config, now, sleep));
+        Self::build(governor, config.invalid_request_threshold)
+    }
+
+    fn build(governor: Arc<Governor>, threshold: usize) -> Self {
+        let pressure = governor.pressure();
+        let sleep = governor.sleep();
+        let observer = Arc::new(ResponseCounter::with_clock(Box::new({
+            let clock = governor.clock();
+            move || clock()
+        })));
+        Self {
+            governor,
+            gate: Arc::new(AsyncMutex::new(())),
+            sleep,
+            pressure,
+            shed: Arc::new(AtomicUsize::new(0)),
+            observer,
+            threshold,
+            refused_routes: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    /// How many typing tasks were shed while the bucket was under pressure.
+    ///
+    /// A task is shed either when a busy signal arrives under pressure or
+    /// when pressure begins while its typing loop is running. Posts and
+    /// thread creation are never shed.
+    #[allow(
+        dead_code,
+        reason = "read by tests that assert on shedding; the daemon does not need to report it yet"
+    )]
+    pub fn shed_typing(&self) -> usize {
+        self.shed.load(Ordering::SeqCst)
+    }
+
+    /// The shared observer every classifier of this budget uses.
+    fn observer(&self) -> SharedObserver {
+        Arc::clone(&self.observer) as SharedObserver
+    }
+
+    /// The response counts this budget has observed, by route.
+    ///
+    /// See [`ResponseCounter`] for what is and is not counted. The snapshot
+    /// is a copy, so a caller can report it without holding the counter.
+    #[allow(
+        dead_code,
+        reason = "read by tests that assert on observed responses; the daemon reports these later"
+    )]
+    pub fn responses(&self) -> Arc<ResponseCounter> {
+        Arc::clone(&self.observer)
+    }
+
+    /// The refusal for one route, when its invalid-request window is full.
+    ///
+    /// Callers that submit work through the governor directly, rather than
+    /// through a wrapped transport, use this before sending so the same guard
+    /// applies to every outbound call.
+    pub fn refusal(&self, route: &str) -> Option<ServiceError> {
+        refusal(&self.observer, self.threshold, &self.refused_routes, route)
+    }
+
+    /// A signal that changes while the bucket is under pressure.
+    fn pressure_receiver(&self) -> watch::Receiver<bool> {
+        self.pressure.clone()
+    }
+
+    /// True while a queued send cannot get a token.
+    fn under_pressure(&self) -> bool {
+        *self.pressure.borrow()
+    }
+
+    /// The governor that orders this budget's sends.
+    pub fn governor(&self) -> Arc<Governor> {
+        Arc::clone(&self.governor)
+    }
+
+    /// Wraps a transport so each of its calls spends one token.
+    ///
+    /// `thread` is the key the governor uses to keep one thread's sends in
+    /// the order they were submitted.
+    pub fn wrap<T: ThreadTransport>(
+        &self,
+        inner: Arc<T>,
+        thread: String,
+    ) -> Arc<GovernedTransport<T>> {
+        Arc::new(GovernedTransport {
+            inner,
+            governor: Arc::clone(&self.governor),
+            gate: Arc::clone(&self.gate),
+            sleep: Arc::clone(&self.sleep),
+            observer: Arc::clone(&self.observer),
+            threshold: self.threshold,
+            refused_routes: Arc::clone(&self.refused_routes),
+            thread,
+        })
+    }
+
+    /// Runs one outbound call once a token is reserved for it.
+    ///
+    /// The call submits before taking the gate, so a more urgent send from
+    /// another thread can take the next token ahead of it. The gate is held
+    /// only across the call and its completion. A call cancelled while
+    /// waiting drops its queued entry; one cancelled after a token was
+    /// reserved completes that entry so the thread can send again. Callers
+    /// check [`ChatBudget::refusal`] before submitting so a full route spends
+    /// no token.
+    pub async fn call<Fut, R>(&self, thread: &str, class: BudgetClass, call: Fut) -> R
+    where
+        Fut: Future<Output = R> + Send,
+        R: Send,
+    {
+        governed_call(
+            Arc::clone(&self.governor),
+            Arc::clone(&self.gate),
+            Arc::clone(&self.sleep),
+            thread.to_owned(),
+            class,
+            call,
+        )
+        .await
+    }
+}
+
+struct CallGuard {
+    governor: Arc<Governor>,
+    sequence: u64,
+    reserved: bool,
+}
+
+/// Cancels a queued send, or completes a reserved one, when the caller goes
+/// away. A cancelled send that already holds a token must complete it so the
+/// next send of its thread can become eligible.
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        if self.reserved {
+            self.governor.complete_sequence(self.sequence);
+        } else {
+            self.governor.cancel(self.sequence);
+        }
+    }
+}
+
+/// Checks the invalid-request window for one route and returns the refusal
+/// to hand back instead of sending, logging once while the guard stays on.
+fn refusal(
+    observer: &ResponseCounter,
+    threshold: usize,
+    refused_routes: &Mutex<HashSet<String>>,
+    route: &str,
+) -> Option<ServiceError> {
+    refusal_logged(
+        observer,
+        threshold,
+        refused_routes,
+        route,
+        &logger(LogLevel::Warn),
+    )
+}
+
+/// The refusal check with an injected logger, so a test can count the lines.
+pub(crate) fn refusal_logged(
+    observer: &ResponseCounter,
+    threshold: usize,
+    refused_routes: &Mutex<HashSet<String>>,
+    route: &str,
+    log: &Logger,
+) -> Option<ServiceError> {
+    if !observer.should_refuse(route, threshold) {
+        let mut routes = refused_routes.lock().expect("the refusal flag lock");
+        routes.remove(route);
+        return None;
+    }
+    let first = {
+        let mut routes = refused_routes.lock().expect("the refusal flag lock");
+        routes.insert(route.to_owned())
+    };
+    if first {
+        let counts = observer.counts_for(route);
+        log.warn(
+            &format!(
+                "chat sends refused on route {route}: {} unauthorized, {} forbidden, \
+                 {} rate limited in ten minutes",
+                counts.unauthorized, counts.forbidden, counts.rate_limited
+            ),
+            &fields([]),
+        );
+    }
+    Some(Box::new(PermanentFailure(format!(
+        "chat sends refused on route {route}: too many invalid responses in ten minutes"
+    ))))
+}
+
+async fn governed_call<Fut, R>(
+    governor: Arc<Governor>,
+    gate: Arc<AsyncMutex<()>>,
+    sleep: Arc<BudgetSleep>,
+    thread: String,
+    class: BudgetClass,
+    call: Fut,
+) -> R
+where
+    Fut: Future<Output = R> + Send,
+    R: Send,
+{
+    let (sequence, _decision) = governor.submit(Pending { thread, class });
+    let mut guard = CallGuard {
+        governor: Arc::clone(&governor),
+        sequence,
+        reserved: false,
+    };
+    while let Decision::Wait(delay) = governor.decision_for(sequence) {
+        sleep(delay).await;
+        governor.release();
+    }
+    guard.reserved = true;
+    let gate_guard = gate.lock().await;
+    let result = call.await;
+    governor.complete_sequence(sequence);
+    guard.reserved = false;
+    drop(gate_guard);
+    result
+}
+
+/// A transport whose calls are paced by one shared governor.
+///
+/// Each method reserves one token before it calls the wrapped transport and
+/// releases it when the call ends. Retries the chat library makes inside a
+/// call are invisible here, so they are not counted as new sends.
+#[derive(Clone)]
+pub struct GovernedTransport<T: ThreadTransport> {
+    inner: Arc<T>,
+    governor: Arc<Governor>,
+    gate: Arc<AsyncMutex<()>>,
+    sleep: Arc<BudgetSleep>,
+    observer: Arc<ResponseCounter>,
+    threshold: usize,
+    refused_routes: Arc<Mutex<HashSet<String>>>,
+    thread: String,
+}
+
+impl<T: ThreadTransport> GovernedTransport<T> {
+    fn governed<Fut, R>(&self, call: Fut, class: BudgetClass) -> ServiceCall<R>
+    where
+        Fut: Future<Output = Result<R, ServiceError>> + Send + 'static,
+        R: Send + 'static,
+    {
+        if let Some(refusal) = refusal(
+            &self.observer,
+            self.threshold,
+            &self.refused_routes,
+            &self.thread,
+        ) {
+            return Box::pin(async move { Err(refusal) });
+        }
+        Box::pin(governed_call(
+            Arc::clone(&self.governor),
+            Arc::clone(&self.gate),
+            Arc::clone(&self.sleep),
+            self.thread.clone(),
+            class,
+            call,
+        ))
+    }
+}
+
+impl<T: ThreadTransport> ThreadTransport for GovernedTransport<T> {
+    fn send(&self, message: Outgoing) -> ServiceCall<MessageHandle> {
+        let inner = Arc::clone(&self.inner);
+        self.governed(async move { inner.send(message).await }, BudgetClass::Post)
+    }
+
+    fn edit(&self, message_id: String, content: String) -> ServiceCall<()> {
+        let inner = Arc::clone(&self.inner);
+        self.governed(
+            async move { inner.edit(message_id, content).await },
+            BudgetClass::ActivityEdit,
+        )
+    }
+
+    fn edit_card(&self, message_id: String, card: Card, page: usize) -> ServiceCall<()> {
+        let inner = Arc::clone(&self.inner);
+        self.governed(
+            async move { inner.edit_card(message_id, card, page).await },
+            BudgetClass::ActivityEdit,
+        )
+    }
+
+    fn delete(&self, message_id: String) -> ServiceCall<()> {
+        let inner = Arc::clone(&self.inner);
+        self.governed(
+            async move { inner.delete(message_id).await },
+            BudgetClass::ActivityEdit,
+        )
+    }
+
+    fn fetch(&self, message_id: String) -> ServiceCall<Option<MessageHandle>> {
+        let inner = Arc::clone(&self.inner);
+        self.governed(
+            async move { inner.fetch(message_id).await },
+            BudgetClass::ActivityEdit,
+        )
+    }
+
+    fn react(&self, message_id: String, glyph: String) -> ServiceCall<()> {
+        let inner = Arc::clone(&self.inner);
+        self.governed(
+            async move { inner.react(message_id, glyph).await },
+            BudgetClass::Reaction,
+        )
+    }
+
+    fn remove_reaction(&self, message_id: String, glyph: String) -> ServiceCall<()> {
+        let inner = Arc::clone(&self.inner);
+        self.governed(
+            async move { inner.remove_reaction(message_id, glyph).await },
+            BudgetClass::Reaction,
+        )
+    }
+
+    fn set_archived(&self, archived: bool) -> ServiceCall<()> {
+        let inner = Arc::clone(&self.inner);
+        self.governed(
+            async move { inner.set_archived(archived).await },
+            BudgetClass::ActivityEdit,
+        )
+    }
+
+    fn send_typing(&self) -> ServiceCall<()> {
+        let inner = Arc::clone(&self.inner);
+        self.governed(
+            async move { inner.send_typing().await },
+            BudgetClass::Typing,
+        )
+    }
+}
 /// One message on its way out: words, maybe a file, maybe a card.
 ///
 /// Words always ride along, so a transport that cannot draw a card still
@@ -161,14 +602,6 @@ impl Outgoing {
         }
     }
 }
-///
-/// The daemon addresses a person on purpose, to say a turn they asked for has
-/// settled, so user mentions are parsed. Nothing it posts ever means to reach
-/// everyone or a role, and most of what it posts is the agent's words or a
-/// person's own: without this, text that merely happens to contain the
-/// everyone or a role syntax would notify them.
-/// Who a message the daemon posts may notify.
-///
 /// The daemon addresses a person on purpose, to say a turn they asked for has
 /// settled, so user mentions are parsed. Nothing it posts ever means to reach
 /// everyone or a role, and most of what it posts is the agent's words or a
@@ -489,6 +922,10 @@ struct ThreadState {
     reactions: HashMap<String, String>,
     activity_message_id: Option<String>,
     activity_text: String,
+    /// Lines waiting for the end of the coalescing window or the turn.
+    pending_activity: PendingActivity,
+    /// Incremented whenever pending activity is drawn early by a flush.
+    flush_generation: u64,
     typing: Option<tokio::task::JoinHandle<()>>,
     /// The run of reasoning being shown, until the agent acts.
     thought: Option<Live>,
@@ -533,27 +970,45 @@ const LIVE_REDRAW: std::time::Duration = std::time::Duration::from_secs(3);
 /// Reactions are replaced rather than accumulated: a scrolled-back thread
 /// should read as final state, not as a history of transitions.
 pub struct ChatThread<T: ThreadTransport> {
-    transport: Arc<T>,
+    transport: Arc<GovernedTransport<T>>,
+    budget: ChatBudget,
     log: Logger,
     forward_tool_output: bool,
     /// Whether the agent's reasoning is shown as it happens.
     forward_thinking: bool,
     outbox: Outbox,
     state: Arc<Mutex<ThreadState>>,
+    /// The coalesced-line counter, shared with the timer task.
+    coalesced: Arc<AtomicUsize>,
 }
 
 impl<T: ThreadTransport> ChatThread<T> {
-    /// A thread over `transport`, announcing dropped work to itself.
+    /// The shared observer this thread's calls report their responses to.
+    fn observer(&self) -> SharedObserver {
+        self.budget.observer()
+    }
+
+    /// A thread over `transport`, with every call paced by `budget`.
+    ///
+    /// The transport is wrapped before any task can hold it, so a send from
+    /// the outbox, a reaction, or a typing hint all spend a token. `thread`
+    /// is the key that keeps one thread's sends in the order they were made.
     pub fn new(
         transport: Arc<T>,
+        budget: &ChatBudget,
+        thread: String,
         log: Logger,
         forward_tool_output: bool,
         forward_thinking: bool,
     ) -> Self {
+        let transport = budget.wrap(transport, thread);
+        let observer = budget.observer();
         let announcer: Arc<Announce> = {
             let transport = transport.clone();
+            let observer = Arc::clone(&observer);
             Arc::new(move |count| {
                 let transport = transport.clone();
+                let observer = Arc::clone(&observer);
                 Box::pin(async move {
                     transport
                         .send(Outgoing::plain(format!(
@@ -561,7 +1016,7 @@ impl<T: ThreadTransport> ChatThread<T> {
                         )))
                         .await
                         .map(|_| ())
-                        .map_err(classified)
+                        .map_err(|error| classified(&*observer, error))
                 })
             })
         };
@@ -581,6 +1036,7 @@ impl<T: ThreadTransport> ChatThread<T> {
         };
         Self {
             transport,
+            budget: budget.clone(),
             outbox: Outbox::new(
                 log.clone(),
                 announcer,
@@ -597,8 +1053,11 @@ impl<T: ThreadTransport> ChatThread<T> {
                 thought: None,
                 speech: None,
                 activity_text: String::new(),
+                pending_activity: PendingActivity::default(),
+                flush_generation: 0,
                 typing: None,
             })),
+            coalesced: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -624,15 +1083,36 @@ impl<T: ThreadTransport> ChatThread<T> {
         self.outbox.flush().await;
     }
 
+    /// How many tool lines were folded into a later activity edit.
+    ///
+    /// The first line of a window opens a block and is not counted. Every
+    /// line that joins it before the edit goes out is one coalesced task.
+    #[allow(
+        dead_code,
+        reason = "read by tests that assert on coalescing; the daemon does not report it yet"
+    )]
+    pub fn coalesced_activity(&self) -> usize {
+        self.coalesced.load(Ordering::SeqCst)
+    }
+
     /// Shows a typing indicator while the agent is working.
     ///
     /// The service expires the indicator after about ten seconds, so holding
     /// it means repeating it. This is the only signal during a long tool loop
-    /// that the session is alive rather than stuck.
+    /// that the session is alive rather than stuck. A typing loop is shed
+    /// rather than started, or stopped once running, while the bucket is
+    /// under pressure; each shed is counted.
     pub fn set_busy(&self, busy: bool) {
         let mut state = self.state.lock().expect("the thread state lock");
         if busy {
-            if state.typing.is_some() {
+            if let Some(running) = state.typing.take()
+                && !running.is_finished()
+            {
+                state.typing = Some(running);
+                return;
+            }
+            if self.budget.under_pressure() {
+                self.budget.shed.fetch_add(1, Ordering::SeqCst);
                 return;
             }
             let transport = Arc::clone(&self.transport);
@@ -645,34 +1125,46 @@ impl<T: ThreadTransport> ChatThread<T> {
                     );
                 }
             });
-            state.typing = Some(tokio::spawn(typing_loop(self.transport.clone())));
+            let shed = Arc::clone(&self.budget.shed);
+            let pressure = self.budget.pressure_receiver();
+            state.typing = Some(tokio::spawn(typing_loop(
+                Arc::clone(&self.transport),
+                pressure,
+                shed,
+            )));
             return;
         }
 
         if let Some(running) = state.typing.take() {
             running.abort();
         }
+        drop(state);
+        self.flush_activity();
     }
 
     /// Posts the message, split into pieces the service will take.
     pub fn post(&self, text: &str) {
         // The agent speaking ends the current run of tool calls, so the next
         // one starts a fresh block rather than being appended below prose.
+        self.flush_activity();
         self.reset_activity();
         // A session asked for on a forge names its owner as a forge account,
         // which the chat cannot mention, so the login is written bare.
+        let observer = self.observer();
         for chunk in split_message(&logins_plainly(text), MESSAGE_LIMIT) {
             let transport = Arc::clone(&self.transport);
+            let observer = Arc::clone(&observer);
             let chunk = chunk.clone();
             self.outbox.enqueue(Box::new(move || {
                 let transport = Arc::clone(&transport);
+                let observer = Arc::clone(&observer);
                 let chunk = chunk.clone();
                 Box::pin(async move {
                     transport
                         .send(Outgoing::plain(chunk))
                         .await
                         .map(|_| ())
-                        .map_err(classified)
+                        .map_err(|error| classified(&*observer, error))
                 }) as Pin<Box<dyn Future<Output = Result<(), TaskError>> + Send>>
             }));
         }
@@ -722,11 +1214,14 @@ impl<T: ThreadTransport> ChatThread<T> {
         }
         // The agent speaking ends the current run of tool calls, so the next
         // one starts a fresh block rather than being appended below prose.
+        self.flush_activity();
         self.reset_activity();
         let transport = Arc::clone(&self.transport);
+        let observer = self.observer();
         let card = card.clone();
         self.outbox.enqueue(Box::new(move || {
             let transport = Arc::clone(&transport);
+            let observer = Arc::clone(&observer);
             let card = card.clone();
             let said = said.clone();
             Box::pin(async move {
@@ -734,7 +1229,7 @@ impl<T: ThreadTransport> ChatThread<T> {
                     .send(Outgoing::with_card(said, card))
                     .await
                     .map(|_| ())
-                    .map_err(classified)
+                    .map_err(|error| classified(&*observer, error))
             }) as Pin<Box<dyn Future<Output = Result<(), TaskError>> + Send>>
         }));
     }
@@ -789,67 +1284,96 @@ impl<T: ThreadTransport> ChatThread<T> {
         self.post(&format!("```\n{body}\n```"));
     }
 
-    /// Adds a line of tool activity, extending the current block when there
-    /// is one.
+    /// Adds a line of tool activity, drawing a run of them as one block.
     ///
-    /// A run of tool calls is one thing the agent is doing, not ten. Editing
-    /// one message keeps it as one block, and keeps a busy turn from pushing
-    /// the agent's own words off the screen.
+    /// Lines arriving inside [`ACTIVITY_COALESCE_WINDOW`] are held together
+    /// and sent in one edit when the window ends or the turn settles. The
+    /// window starts with the first line, so a slow stream keeps appearing
+    /// rather than waiting for a turn that may not end soon. The last line
+    /// of a turn flushes immediately, and every line after the first in a
+    /// window is counted as coalesced.
     pub fn append_activity(&self, line: &str) {
-        let line = line.to_owned();
-        let transport = Arc::clone(&self.transport);
+        let at = self.budget.governor.now();
+        let first = {
+            let mut state = self.state.lock().expect("the thread state lock");
+            let pending = &mut state.pending_activity;
+            let first = pending.opened_at.is_none();
+            if first {
+                pending.opened_at = Some(at);
+                line.clone_into(&mut pending.text);
+            } else {
+                pending.text.push('\n');
+                pending.text.push_str(line);
+                self.coalesced.fetch_add(1, Ordering::SeqCst);
+            }
+            first
+        };
+        if first {
+            self.enqueue_activity_flush(at);
+        }
+    }
+
+    /// Waits out a coalescing window in the outbox, then draws the block.
+    ///
+    /// The window is measured from the first line, so lines arriving during
+    /// it join the same block. A turn ending takes the block through
+    /// [`ChatThread::flush_activity`] and advances the generation, which
+    /// tells this task that its block is already on its way.
+    fn enqueue_activity_flush(&self, opened_at: std::time::Instant) {
         let state = Arc::clone(&self.state);
+        let transport = Arc::clone(&self.transport);
+        let observer = self.observer();
+        let sleep = Arc::clone(&self.budget.sleep);
         self.outbox.enqueue(Box::new(move || {
-            let transport = Arc::clone(&transport);
             let state = Arc::clone(&state);
-            let line = line.clone();
+            let transport = Arc::clone(&transport);
+            let observer = Arc::clone(&observer);
+            let sleep = Arc::clone(&sleep);
             Box::pin(async move {
-                let run = async {
-                    let (editable, extended) = {
-                        let state = state.lock().expect("the thread state lock");
-                        let extended = if state.activity_text.is_empty() {
-                            line.clone()
-                        } else {
-                            format!("{}\n{line}", state.activity_text)
-                        };
-                        let editable = state
-                            .activity_message_id
-                            .clone()
-                            .filter(|_| extended.encode_utf16().count() <= MESSAGE_LIMIT);
-                        (editable, extended)
-                    };
-
-                    if let Some(id) = editable {
-                        if let Err(error) = transport.edit(id, extended.clone()).await {
-                            // The block is left behind, so a retry or the next
-                            // line starts a fresh one rather than repeating
-                            // this line or failing on the same message again.
-                            let mut state = state.lock().expect("the thread state lock");
-                            state.activity_message_id = None;
-                            state.activity_text.clear();
-                            return Err(error);
-                        }
-                        state.lock().expect("the thread state lock").activity_text = extended;
-                        return Ok(());
-                    }
-
-                    // One entry can exceed a whole message on its own. Nothing is
-                    // dropped: it is split, and the block continues from the
-                    // final piece.
-                    let pieces = split_message(&line, MESSAGE_LIMIT);
-                    let mut last: Option<MessageHandle> = None;
-                    for piece in &pieces {
-                        let sent = transport.send(Outgoing::plain(piece.clone())).await?;
-                        last = Some(sent);
-                    }
+                let generation = state
+                    .lock()
+                    .expect("the thread state lock")
+                    .flush_generation;
+                let wait = ACTIVITY_COALESCE_WINDOW.saturating_sub(opened_at.elapsed());
+                sleep(wait).await;
+                let (flushed, text) = {
                     let mut state = state.lock().expect("the thread state lock");
-                    state.activity_message_id = last.map(|sent| sent.id);
-                    state.activity_text = pieces.last().cloned().unwrap_or_default();
-                    Ok(())
+                    let flushed = state.flush_generation != generation
+                        || state.pending_activity.opened_at != Some(opened_at);
+                    if flushed {
+                        (true, String::new())
+                    } else {
+                        state.pending_activity.opened_at = None;
+                        (false, std::mem::take(&mut state.pending_activity.text))
+                    }
                 };
-                run.await.map_err(classified)
+                if !flushed && !text.is_empty() {
+                    return draw_activity(&*transport, &*observer, &state, text).await;
+                }
+                Ok(())
             })
         }));
+    }
+
+    /// Draws the lines held for this turn immediately, without waiting out
+    /// the rest of the window. The next piece of output needs the thread.
+    fn flush_activity(&self) {
+        let text = {
+            let mut state = self.state.lock().expect("the thread state lock");
+            if state.pending_activity.text.is_empty() {
+                return;
+            }
+            state.flush_generation += 1;
+            state.pending_activity.opened_at = None;
+            std::mem::take(&mut state.pending_activity.text)
+        };
+        enqueue_activity_draw(
+            &self.transport,
+            self.observer(),
+            &self.outbox,
+            &self.state,
+            text,
+        );
     }
 
     /// Buffers while the gateway is down and drains when it comes back.
@@ -973,12 +1497,15 @@ impl<T: ThreadTransport> ChatThread<T> {
     /// The bytes are taken by value and cloned into the queued task, so the
     /// caller keeps what it passed.
     pub fn upload(&self, name: &str, bytes: Vec<u8>, caption: &str) {
+        self.flush_activity();
         self.reset_activity();
         let transport = Arc::clone(&self.transport);
+        let observer = self.observer();
         let name = name.to_owned();
         let caption = caption.to_owned();
         self.outbox.enqueue(Box::new(move || {
             let transport = Arc::clone(&transport);
+            let observer = Arc::clone(&observer);
             let name = name.clone();
             let bytes = bytes.clone();
             let caption = caption.clone();
@@ -991,7 +1518,7 @@ impl<T: ThreadTransport> ChatThread<T> {
                     })
                     .await
                     .map(|_| ())
-                    .map_err(classified)
+                    .map_err(|error| classified(&*observer, error))
             })
         }));
     }
@@ -1032,9 +1559,11 @@ impl<T: ThreadTransport> ChatThread<T> {
     fn append_thought(&self, text: &str) {
         let text = text.to_owned();
         let transport = Arc::clone(&self.transport);
+        let observer = self.observer();
         let state = Arc::clone(&self.state);
         self.outbox.enqueue(Box::new(move || {
             let transport = Arc::clone(&transport);
+            let observer = Arc::clone(&observer);
             let state = Arc::clone(&state);
             let text = text.clone();
             Box::pin(async move {
@@ -1054,7 +1583,7 @@ impl<T: ThreadTransport> ChatThread<T> {
                         let sent = transport
                             .send(Outgoing::with_card(String::new(), card))
                             .await
-                            .map_err(classified)?;
+                            .map_err(|error| classified(&*observer, error))?;
                         let mut state = state.lock().expect("the thread state lock");
                         state.activity_message_id = None;
                         state.activity_text.clear();
@@ -1068,7 +1597,7 @@ impl<T: ThreadTransport> ChatThread<T> {
                         transport
                             .edit_card(id, card, last)
                             .await
-                            .map_err(classified)?;
+                            .map_err(|error| classified(&*observer, error))?;
                         true
                     }
                     Some(_) => false,
@@ -1092,9 +1621,11 @@ impl<T: ThreadTransport> ChatThread<T> {
     /// that it is going on.
     fn close_thought(&self) {
         let transport = Arc::clone(&self.transport);
+        let observer = self.observer();
         let state = Arc::clone(&self.state);
         self.outbox.enqueue(Box::new(move || {
             let transport = Arc::clone(&transport);
+            let observer = Arc::clone(&observer);
             let state = Arc::clone(&state);
             Box::pin(async move {
                 let thought = state.lock().expect("the thread state lock").thought.take();
@@ -1111,7 +1642,7 @@ impl<T: ThreadTransport> ChatThread<T> {
                 transport
                     .edit_card(id, card, last)
                     .await
-                    .map_err(classified)
+                    .map_err(|error| classified(&*observer, error))
             })
         }));
     }
@@ -1128,9 +1659,11 @@ impl<T: ThreadTransport> ChatThread<T> {
         }
         let paragraph = paragraph.to_owned();
         let transport = Arc::clone(&self.transport);
+        let observer = self.observer();
         let state = Arc::clone(&self.state);
         self.outbox.enqueue(Box::new(move || {
             let transport = Arc::clone(&transport);
+            let observer = Arc::clone(&observer);
             let state = Arc::clone(&state);
             let paragraph = paragraph.clone();
             Box::pin(async move {
@@ -1204,7 +1737,7 @@ impl<T: ThreadTransport> ChatThread<T> {
                     }
                     Ok(())
                 };
-                run.await.map_err(classified)
+                run.await.map_err(|error| classified(&*observer, error))
             })
         }));
     }
@@ -1213,14 +1746,18 @@ impl<T: ThreadTransport> ChatThread<T> {
     /// it grew since it was last drawn.
     fn close_speech(&self) {
         let transport = Arc::clone(&self.transport);
+        let observer = self.observer();
         let state = Arc::clone(&self.state);
         self.outbox.enqueue(Box::new(move || {
             let transport = Arc::clone(&transport);
+            let observer = Arc::clone(&observer);
             let state = Arc::clone(&state);
             Box::pin(async move {
                 let speech = state.lock().expect("the thread state lock").speech.take();
                 match speech {
-                    Some(speech) => finish_speech(&*transport, speech).await.map_err(classified),
+                    Some(speech) => finish_speech(&*transport, speech)
+                        .await
+                        .map_err(|error| classified(&*observer, error)),
                     None => Ok(()),
                 }
             })
@@ -1235,6 +1772,7 @@ impl<T: ThreadTransport> ChatThread<T> {
                 let mut state = state.lock().expect("the thread state lock");
                 state.activity_message_id = None;
                 state.activity_text = String::new();
+                state.pending_activity = PendingActivity::default();
                 Ok(())
             })
         }));
@@ -1433,20 +1971,99 @@ fn ends_thought(event: &SessionEvent) -> bool {
     }
 }
 
-/// Repeats the typing indicator for as long as the task lives.
-async fn typing_loop<T: ThreadTransport>(transport: Arc<T>) {
+/// Repeats the typing indicator until pressure arrives or the task is
+/// stopped. One shed is counted when pressure ends the loop.
+async fn typing_loop<T: ThreadTransport>(
+    transport: Arc<T>,
+    mut pressure: watch::Receiver<bool>,
+    shed: Arc<AtomicUsize>,
+) {
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(TYPING_REFRESH_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // The interval's first tick is immediate, and the ping already went out
     // when the turn started.
     tick.tick().await;
+    if *pressure.borrow_and_update() {
+        shed.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
     loop {
-        tick.tick().await;
-        // A missed refresh is cosmetic; the next tick is seconds away.
-        if transport.send_typing().await.is_err() {
-            return;
+        tokio::select! {
+            change = pressure.changed() => {
+                if change.is_err() || *pressure.borrow() {
+                    shed.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+            }
+            _ = tick.tick() => {
+                if transport.send_typing().await.is_err() {
+                    return;
+                }
+            }
         }
     }
+}
+
+/// Queues a block of activity lines for the outbox to draw in order.
+fn enqueue_activity_draw<T: ThreadTransport>(
+    transport: &Arc<GovernedTransport<T>>,
+    observer: SharedObserver,
+    outbox: &Outbox,
+    state: &Arc<Mutex<ThreadState>>,
+    text: String,
+) {
+    let transport = Arc::clone(transport);
+    let state = Arc::clone(state);
+    outbox.enqueue(Box::new(move || {
+        let transport = Arc::clone(&transport);
+        let observer = Arc::clone(&observer);
+        let state = Arc::clone(&state);
+        let text = text.clone();
+        Box::pin(async move { draw_activity(&*transport, &*observer, &state, text).await })
+    }));
+}
+
+/// Draws a block of activity text, extending the current message when it fits
+/// and posting a new one when it does not. Nothing in the block is dropped.
+async fn draw_activity<T: ThreadTransport + ?Sized>(
+    transport: &T,
+    observer: &dyn ResponseObserver,
+    state: &Mutex<ThreadState>,
+    text: String,
+) -> Result<(), TaskError> {
+    let run = async {
+        let editable = {
+            let state = state.lock().expect("the thread state lock");
+            state
+                .activity_message_id
+                .clone()
+                .filter(|_| text.encode_utf16().count() <= MESSAGE_LIMIT)
+        };
+
+        if let Some(id) = editable {
+            if let Err(error) = transport.edit(id, text.clone()).await {
+                // The block is left behind, so the next one starts a fresh
+                // message rather than failing on a message that is gone.
+                let mut state = state.lock().expect("the thread state lock");
+                state.activity_message_id = None;
+                state.activity_text.clear();
+                return Err(error);
+            }
+            state.lock().expect("the thread state lock").activity_text = text;
+            return Ok(());
+        }
+
+        let pieces = split_message(&text, MESSAGE_LIMIT);
+        let mut last: Option<MessageHandle> = None;
+        for piece in &pieces {
+            last = Some(transport.send(Outgoing::plain(piece.clone())).await?);
+        }
+        let mut state = state.lock().expect("the thread state lock");
+        state.activity_message_id = last.map(|sent| sent.id);
+        state.activity_text = pieces.last().cloned().unwrap_or_default();
+        Ok(())
+    };
+    run.await.map_err(|error| classified(observer, error))
 }
 
 #[cfg(test)]
@@ -1465,10 +2082,16 @@ pub struct ChatThreadFactory {
     connection: watch::Receiver<bool>,
     /// Where the paged cards its threads post are remembered.
     pager: Arc<Pager>,
+    /// The one budget every port and creation call spends from.
+    budget: ChatBudget,
 }
 
 impl ChatThreadFactory {
-    /// A factory for the served channel.
+    /// A factory for the served channel, paced by `budget`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one budget joined the existing settings the factory is built from"
+    )]
     pub fn new(
         channel_id: ChannelId,
         http: Arc<serenity::http::Http>,
@@ -1477,6 +2100,7 @@ impl ChatThreadFactory {
         forward_thinking: bool,
         connection: watch::Receiver<bool>,
         pager: Arc<Pager>,
+        budget: ChatBudget,
     ) -> Self {
         Self {
             channel_id,
@@ -1486,6 +2110,7 @@ impl ChatThreadFactory {
             forward_thinking,
             connection,
             pager,
+            budget,
         }
     }
 
@@ -1496,6 +2121,8 @@ impl ChatThreadFactory {
                 Arc::clone(&self.http),
                 Arc::clone(&self.pager),
             )),
+            &self.budget,
+            thread_id.get().to_string(),
             self.log.clone(),
             self.forward_tool_output,
             self.forward_thinking,
@@ -1505,21 +2132,33 @@ impl ChatThreadFactory {
     }
 
     /// Starts a thread from the message that asked for the session.
+    ///
+    /// Creating a thread is a post: it spends a token before the call and
+    /// completes it after, just like a message in one.
     pub async fn create(
         &self,
         starter: MessageId,
         name: &str,
     ) -> Result<(String, ChatThread<SerenityThread>), String> {
-        let thread = self
-            .channel_id
-            .create_thread_from_message(
-                &self.http,
-                starter,
-                serenity::builder::CreateThread::new(name)
-                    .auto_archive_duration(serenity::model::channel::AutoArchiveDuration::OneDay),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
+        let channel_id = self.channel_id;
+        let http = Arc::clone(&self.http);
+        let name = name.to_owned();
+        let key = self.channel_id.get().to_string();
+        if let Some(refusal) = self.budget.refusal(&key) {
+            return Err(refusal.to_string());
+        }
+        let call = self.budget.call(&key, BudgetClass::Post, async move {
+            channel_id
+                .create_thread_from_message(
+                    &http,
+                    starter,
+                    serenity::builder::CreateThread::new(&name).auto_archive_duration(
+                        serenity::model::channel::AutoArchiveDuration::OneDay,
+                    ),
+                )
+                .await
+        });
+        let thread = call.await.map_err(|error| error.to_string())?;
         Ok((thread.id.get().to_string(), self.adopt(thread.id)))
     }
 
@@ -1527,16 +2166,23 @@ impl ChatThreadFactory {
     ///
     /// A thread hangs off a message, so one is posted first. That message is
     /// also what tells the channel that work has started somewhere else.
+    /// Both sends spend a token, since neither can start before the other.
     pub async fn open(
         &self,
         name: &str,
         opener: &str,
     ) -> Result<(String, ChatThread<SerenityThread>), String> {
-        let starter = self
-            .channel_id
-            .send_message(&self.http, plain(opener))
-            .await
-            .map_err(|error| error.to_string())?;
+        let channel_id = self.channel_id;
+        let http = Arc::clone(&self.http);
+        let opener = plain(opener);
+        let key = self.channel_id.get().to_string();
+        if let Some(refusal) = self.budget.refusal(&key) {
+            return Err(refusal.to_string());
+        }
+        let call = self.budget.call(&key, BudgetClass::Post, async move {
+            channel_id.send_message(&http, opener).await
+        });
+        let starter = call.await.map_err(|error| error.to_string())?;
         self.create(starter.id, name).await
     }
 
@@ -1546,8 +2192,21 @@ impl ChatThreadFactory {
     /// fetched rather than read from the cache, which is cold after a
     /// restart. A thread archived by the service's own inactivity is
     /// reopened, since somebody writing in it is asking for exactly that.
+    /// Both calls spend a token; neither is a post, so both use the class
+    /// for edits.
     pub async fn port_for(&self, thread_id: ChannelId) -> Option<ChatThread<SerenityThread>> {
-        let channel = thread_id.to_channel(&self.http).await.ok()?;
+        let http = Arc::clone(&self.http);
+        let key = thread_id.get().to_string();
+        if self.budget.refusal(&key).is_some() {
+            return None;
+        }
+        let channel = self
+            .budget
+            .call(&key, BudgetClass::ActivityEdit, async move {
+                thread_id.to_channel(&http).await
+            })
+            .await
+            .ok()?;
         let Channel::Guild(thread) = channel else {
             return None;
         };
@@ -1561,14 +2220,30 @@ impl ChatThreadFactory {
             .thread_metadata
             .as_ref()
             .is_some_and(|metadata| metadata.archived)
-            && let Err(error) = thread_id
-                .edit_thread(&self.http, EditThread::new().archived(false))
-                .await
         {
-            self.log.warn(
-                "could not reopen a thread",
-                &fields([("detail", LogValue::from(error.to_string()))]),
-            );
+            let http = Arc::clone(&self.http);
+            let key = thread_id.get().to_string();
+            if let Some(refusal) = self.budget.refusal(&key) {
+                self.log.warn(
+                    "could not reopen a thread",
+                    &fields([("detail", LogValue::from(refusal.to_string()))]),
+                );
+                return Some(self.adopt(thread_id));
+            }
+            let result = self
+                .budget
+                .call(&key, BudgetClass::ActivityEdit, async move {
+                    thread_id
+                        .edit_thread(&http, EditThread::new().archived(false))
+                        .await
+                })
+                .await;
+            if let Err(error) = result {
+                self.log.warn(
+                    "could not reopen a thread",
+                    &fields([("detail", LogValue::from(error.to_string()))]),
+                );
+            }
         }
         Some(self.adopt(thread_id))
     }

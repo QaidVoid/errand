@@ -17,8 +17,9 @@ use crate::config::route::{Placement, RoutePolicy};
 use crate::config::schema::{
     self, AgentConfig, ChatConfig, Config, ConfigError, DelegateConfig, EgressConfig, EgressMode,
     ForgeAppConfig, ForgeConfig, ForgeKind, ForgeTrigger, IncusConfig, LimitsConfig, NetworkMode,
-    OutputConfig, PluginConfig, PolicyExtraConfig, RetentionConfig, SandboxBackend, SandboxConfig,
-    ShutdownConfig, StorageConfig, StorageRoot, TimeoutsConfig, WebConfig, WebLoginConfig,
+    OutputConfig, PluginConfig, PolicyExtraConfig, RequestBudgetConfig, RetentionConfig,
+    SandboxBackend, SandboxConfig, ShutdownConfig, StorageConfig, StorageRoot, TimeoutsConfig,
+    WebConfig, WebLoginConfig,
 };
 use crate::config::size::parse_size;
 use crate::config::usage::UsageShape;
@@ -48,14 +49,16 @@ const KNOWN_ROOT: [&str; 15] = [
 const KNOWN_STORAGE: [&str; 2] = ["primaryDraining", "roots"];
 const KNOWN_STORAGE_ROOT: [&str; 3] = ["projectRoot", "stateDir", "draining"];
 const KNOWN_RETENTION: [&str; 3] = ["enabled", "olderThan", "every"];
-const KNOWN_CHAT: [&str; 6] = [
+const KNOWN_CHAT: [&str; 7] = [
     "token",
     "channelId",
     "allowedUserIds",
     "blockedUserIds",
     "operatorUserIds",
     "startOnMention",
+    "requestBudget",
 ];
+const KNOWN_REQUEST_BUDGET: [&str; 4] = ["rate", "burst", "startRate", "invalidRequestThreshold"];
 const KNOWN_AGENT: [&str; 17] = [
     "provider",
     "model",
@@ -624,6 +627,102 @@ fn validate_chat(raw: &Map<String, Value>, problems: &mut Problems) -> ChatConfi
             "chat",
             problems,
         ),
+        request_budget: validate_request_budget(&source, problems),
+    }
+}
+
+/// Reads the daemon's chat pacing limits from the `requestBudget` object.
+fn validate_request_budget(
+    source: &Map<String, Value>,
+    problems: &mut Problems,
+) -> RequestBudgetConfig {
+    let Some(raw) = source.get("requestBudget") else {
+        return RequestBudgetConfig::default();
+    };
+    let Some(section) = raw.as_object() else {
+        problems.add(
+            "chat.requestBudget must be an object with rate, burst, startRate and \
+             invalidRequestThreshold",
+        );
+        return RequestBudgetConfig::default();
+    };
+    reject_unknown(
+        section,
+        &KNOWN_REQUEST_BUDGET,
+        "chat.requestBudget",
+        problems,
+    );
+
+    RequestBudgetConfig {
+        rate: positive_finite(
+            section,
+            "rate",
+            schema::defaults::CHAT_REQUEST_BUDGET_RATE,
+            "chat.requestBudget",
+            problems,
+        ),
+        burst: positive_finite(
+            section,
+            "burst",
+            schema::defaults::CHAT_REQUEST_BUDGET_BURST,
+            "chat.requestBudget",
+            problems,
+        ),
+        start_rate: start_rate(section, problems),
+        invalid_request_threshold: positive_as(
+            section,
+            "invalidRequestThreshold",
+            schema::defaults::INVALID_REQUEST_THRESHOLD,
+            "chat.requestBudget",
+            problems,
+        ),
+    }
+}
+
+/// The session start rate, at least one start a day.
+///
+/// The gate waits the inverse of the rate between starts, and a rate small
+/// enough makes that wait longer than any instant can hold, which would
+/// stop pacing rather than slow it.
+fn start_rate(section: &Map<String, Value>, problems: &mut Problems) -> f64 {
+    let fallback = schema::defaults::CHAT_REQUEST_BUDGET_START_RATE;
+    let rate = positive_finite(
+        section,
+        "startRate",
+        fallback,
+        "chat.requestBudget",
+        problems,
+    );
+    if rate < 1.0 / 86_400.0 {
+        problems.add(
+            "chat.requestBudget.startRate must be at least one start a day, 1/86400".to_owned(),
+        );
+        return fallback;
+    }
+    rate
+}
+
+/// A positive, finite number. JSON has no spelling for infinity or NaN, but a
+/// number too large for `f64` still parses as infinity, which no bucket can
+/// pace against.
+fn positive_finite(
+    source: &Map<String, Value>,
+    key: &str,
+    fallback: f64,
+    place: &str,
+    problems: &mut Problems,
+) -> f64 {
+    match source.get(key) {
+        None => fallback,
+        Some(value) => match value.as_f64() {
+            Some(amount) if amount.is_finite() && amount > 0.0 => amount,
+            _ => {
+                problems.add(format!(
+                    "{place}.{key} must be a finite number greater than zero"
+                ));
+                fallback
+            }
+        },
     }
 }
 

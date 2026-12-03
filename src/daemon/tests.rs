@@ -15,6 +15,7 @@ use super::{
 };
 use crate::agent::client::AgentProcess;
 use crate::chat::inbound::{InboundDecision, RawMessage};
+use crate::chat::threads::ChatBudget;
 use crate::config::live::LiveConfig;
 use crate::config::schema::Config;
 use crate::config::schema::SandboxBackend;
@@ -637,6 +638,7 @@ async fn with_daemon(
         unavailable: None,
         spent_accounts: SpentAccounts::default(),
         restart: case.restart.clone(),
+        chat_budget: Arc::new(ChatBudget::new(&config.get().chat.request_budget)),
     });
 
     let harness = Harness {
@@ -1894,6 +1896,54 @@ fn an_open_allowlist_is_reported_as_the_decision_it_is() {
 
     assert!(lines.contains("open to everyone who can post"));
     assert!(lines.contains("1 blocked"));
+}
+
+#[test]
+fn startup_report_names_budget() {
+    let config = config_with(&json!({
+        "chat": {
+            "token": "chat-token",
+            "channelId": "c",
+            "allowedUserIds": ["1"],
+            "requestBudget": {
+                "rate": 40,
+                "burst": 80,
+                "startRate": 5,
+            },
+        },
+    }));
+    let lines = render_startup_report(
+        &CapabilityReport {
+            backend: SandboxBackend::Bailey,
+            gaps: Vec::new(),
+            notes: Vec::new(),
+            kage_providers: KageProviders::default(),
+        },
+        &[],
+        Some(&config.chat),
+    )
+    .join("\n");
+
+    assert!(lines.contains("CHAT BUDGET: rate 40/s, burst 80, starts 5/s"));
+    assert!(lines.contains("classes in release order: Post, Reaction, ActivityEdit, Typing"));
+}
+
+#[test]
+fn startup_report_omits_budget_without_chat() {
+    let lines = render_startup_report(
+        &CapabilityReport {
+            backend: SandboxBackend::Bailey,
+            gaps: Vec::new(),
+            notes: Vec::new(),
+            kage_providers: KageProviders::default(),
+        },
+        &[],
+        None,
+    )
+    .join("\n");
+
+    assert!(!lines.contains("CHAT BUDGET"));
+    assert!(!lines.contains("classes in release order"));
 }
 
 #[test]

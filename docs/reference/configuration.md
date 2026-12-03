@@ -42,6 +42,17 @@ Chat connection and who may drive the bot.
 | `operatorUserIds` | `string[]` | none | Accounts that may control any session, not only their own. |
 | `startOnMention` | `boolean` | `false` | Require a message to mention the bot before it starts a session. |
 
+## chat.requestBudget
+
+The daemon's own pacing limits for the chat sends it starts.  The three amounts are configured defaults, chosen below the chat service's published request rate rather than taken from that external claim. The refusal threshold is likewise a configured default, set low enough to leave room before any limit the service may impose.
+
+| field | type | default | what it does |
+| --- | --- | --- | --- |
+| `rate` | `number` | `40` | Sustained sends per second once the budget is running. |
+| `burst` | `number` | `80` | Sends the bucket may release at once from full. |
+| `startRate` | `number` | `5` | Sends per second allowed while sessions start, before the sustained rate applies.  Must be at least one start a day, 1/86400. |
+| `invalidRequestThreshold` | `number` | `200` | How many 401, 403 or 429 responses on one route in ten minutes are enough to stop sending there. Sending stops at 80 percent of this configured count. The default of 200 is deliberately conservative, not a claim about a limit the service publishes. |
+
 ## agent
 
 Which model the agent talks to, and the credential it reaches it with.

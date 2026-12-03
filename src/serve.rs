@@ -18,6 +18,7 @@ use serenity::model::channel::Channel;
 use serenity::model::id::ChannelId;
 
 use crate::agent::protocol::AgentImage;
+use crate::chat::budget::BudgetClass;
 use crate::chat::commands::TranslatedCommand;
 use crate::chat::commands::register_commands;
 use crate::chat::gateway::{GIVE_UP_AFTER_MS, GIVE_UP_POLL_MS, Gateway, GatewayHandlers};
@@ -25,9 +26,9 @@ use crate::chat::pager::Pager;
 use crate::chat::render::{
     MESSAGE_LIMIT, models_refreshed, split_message, usage_card, when_relative, when_relative_plain,
 };
-use crate::chat::threads::ChatThreadFactory;
 use crate::chat::threads::card as card_message;
 use crate::chat::threads::plain;
+use crate::chat::threads::{ChatBudget, ChatThreadFactory};
 use crate::config::discover::Discovery;
 use crate::config::live::LiveConfig;
 use crate::config::load::Environment;
@@ -1278,6 +1279,7 @@ async fn run(
         return Exit::Refused;
     }
 
+    let chat_budget = ChatBudget::new(&config.chat.request_budget);
     let thread_factory = Arc::new(ChatThreadFactory::new(
         ChannelId::new(config.chat.channel_id.parse().unwrap_or(0)),
         Arc::clone(&http),
@@ -1286,6 +1288,7 @@ async fn run(
         config.output.forward_thinking,
         watching,
         Arc::clone(&pager),
+        chat_budget.clone(),
     ));
 
     // Only when somebody may ask for work there: otherwise the forge stays
@@ -1491,11 +1494,13 @@ async fn run(
             let log = log.clone();
             let served = *served_channel;
             let pager = Arc::clone(&pager);
+            let budget = chat_budget.clone();
             Arc::new(move |message: IncomingMessage, answer: Answer| {
                 let http = Arc::clone(&http);
                 let live = live.clone();
                 let log = log.clone();
                 let pager = Arc::clone(&pager);
+                let budget = budget.clone();
                 Box::pin(async move {
                     // Asked on an issue, but answered in the channel: the
                     // issue hears a session's turns, not the daemon turning
@@ -1529,6 +1534,7 @@ async fn run(
                         log: &log,
                         secrets: &secrets,
                         pager: &pager,
+                        budget: &budget,
                         served,
                     };
                     reply_in_channel(&reply, &message, answer).await;
@@ -1540,17 +1546,20 @@ async fn run(
             let live = live.clone();
             let log = log.clone();
             let served = *served_channel;
+            let budget = chat_budget.clone();
             Arc::new(
                 move |message: IncomingMessage, name: String, bytes: Vec<u8>, caption: String| {
                     let http = Arc::clone(&http);
                     let live = live.clone();
                     let log = log.clone();
+                    let budget = budget.clone();
                     Box::pin(async move {
                         let secrets = secret_values(&live.get());
                         send_file_in_channel(
                             &http,
                             &log,
                             &secrets,
+                            &budget,
                             served,
                             &message,
                             PostedFile {
@@ -1660,6 +1669,7 @@ async fn run(
                 }),
             )
         }),
+        chat_budget: Arc::new(chat_budget.clone()),
     }));
     *sessions_holder.lock().await = Some(Arc::clone(&daemon));
 
@@ -1990,6 +2000,7 @@ struct Reply<'a> {
     log: &'a Logger,
     secrets: &'a [String],
     pager: &'a Pager,
+    budget: &'a ChatBudget,
     served: ChannelId,
 }
 
@@ -2006,15 +2017,19 @@ struct Reply<'a> {
 /// already worked out simply never arrived and nothing said why. A reply
 /// that cannot be delivered is worth a line: it is the difference between a
 /// command that did nothing and one that was never heard.
+///
+/// Every write here, including the thread a long answer is moved into, goes
+/// through `budget`. The one read of the starter message is a fetch, not a
+/// send, so it spends no token.
 async fn reply_in_channel(reply_with: &Reply<'_>, message: &IncomingMessage, answer: Answer) {
     let Reply {
         http,
-        log,
         secrets,
-        pager,
         served,
+        ..
     } = *reply_with;
     let channel_id = answer_in(&message.channel_id, served);
+    let key = channel_id.get().to_string();
     // A thread cannot hang a thread off itself, so a long answer is only
     // moved out of the way when the answer is going to the channel.
     let may_open_thread = channel_id == served;
@@ -2025,89 +2040,172 @@ async fn reply_in_channel(reply_with: &Reply<'_>, message: &IncomingMessage, ans
         None => None,
     };
 
-    let said = |error: serenity::Error| {
-        log.warn(
-            "the reply could not be sent",
-            &fields([("detail", LogValue::from(error.to_string()))]),
-        );
-    };
-
     match answer {
         // A card is one message, never split and never moved into a thread of
         // its own: it is written to be read at a glance, and its body is
         // checked against the service's limit before it is drawn.
         Answer::Card(card) => {
-            let description = redact_text(&card.description, secrets);
-            let pages = card
-                .pages
-                .iter()
-                .map(|page| CardPage {
-                    description: redact_text(&page.description, secrets),
-                    ..page.clone()
-                })
-                .collect();
-            let shown = Card {
-                description,
-                pages,
-                ..card
-            };
-            let mut reply = card_message(&shown);
-            if let Some(starter) = starter {
-                reply = reply.reference_message(&starter);
-            }
-            if let Ok(sent) = channel_id.send_message(http, reply).await.map_err(said) {
-                pager.hold(sent.id.get(), &shown);
-            }
+            send_card_reply(reply_with, channel_id, &key, secrets, starter, card).await;
         }
         Answer::Text(text) => {
             let chunks = split_message(&redact_text(&text, secrets), MESSAGE_LIMIT);
             if chunks.is_empty() {
                 return;
             }
+            send_text_reply(
+                reply_with,
+                channel_id,
+                &key,
+                chunks,
+                starter,
+                may_open_thread,
+            )
+            .await;
+        }
+    }
+}
 
-            let Some(starter) = starter else {
-                // Nothing to hang it off, so it is said in the channel: the
-                // answer matters more than what it is attached to.
-                for chunk in chunks {
-                    let _ = channel_id
-                        .send_message(http, plain(&chunk))
-                        .await
-                        .map_err(said);
-                }
-                return;
-            };
+/// Whether the chat budget still admits sends on `key`, saying why when it
+/// does not. Every reply path checks this before it spends a token, so a full
+/// route stops a card, a file and a text reply alike.
+fn reply_allowed(budget: &ChatBudget, key: &str, log: &Logger) -> bool {
+    let Some(refusal) = budget.refusal(key) else {
+        return true;
+    };
+    log.warn(
+        "a reply was refused by the chat request budget",
+        &fields([("detail", LogValue::from(refusal.to_string()))]),
+    );
+    false
+}
 
-            if chunks.len() == 1 {
-                let reply = plain(&chunks[0]).reference_message(&starter);
-                let _ = channel_id.send_message(http, reply).await.map_err(said);
-                return;
-            }
+/// Posts a card reply through the budget, with paged cards remembered so
+/// their buttons turn it.
+async fn send_card_reply(
+    reply_with: &Reply<'_>,
+    channel_id: ChannelId,
+    key: &str,
+    secrets: &[String],
+    starter: Option<serenity::model::channel::Message>,
+    card: Card,
+) {
+    let Reply {
+        http,
+        budget,
+        log,
+        pager,
+        ..
+    } = *reply_with;
+    if !reply_allowed(budget, key, log) {
+        return;
+    }
+    let description = redact_text(&card.description, secrets);
+    let redacted_pages = card
+        .pages
+        .iter()
+        .map(|page| CardPage {
+            description: redact_text(&page.description, secrets),
+            ..page.clone()
+        })
+        .collect();
+    let shown = Card {
+        description,
+        pages: redacted_pages,
+        ..card
+    };
+    let mut reply = card_message(&shown);
+    if let Some(starter) = starter {
+        reply = reply.reference_message(&starter);
+    }
+    let sent = budget
+        .call(key, BudgetClass::Post, async {
+            channel_id.send_message(http, reply).await
+        })
+        .await;
+    if let Ok(sent) = sent {
+        pager.hold(sent.id.get(), &shown);
+    }
+}
 
-            if !may_open_thread {
-                for chunk in chunks {
-                    let _ = channel_id
-                        .send_message(http, plain(&chunk))
-                        .await
-                        .map_err(said);
-                }
-                return;
-            }
+/// Posts the pieces of a text reply through the budget, in the channel or in
+/// a new thread when the answer is too long for the channel.
+async fn send_text_reply(
+    reply_with: &Reply<'_>,
+    channel_id: ChannelId,
+    key: &str,
+    chunks: Vec<String>,
+    starter: Option<serenity::model::channel::Message>,
+    may_open_thread: bool,
+) {
+    let Reply {
+        http, budget, log, ..
+    } = *reply_with;
+    if !reply_allowed(budget, key, log) {
+        return;
+    }
+    let said = |error: serenity::Error| {
+        log.warn(
+            "the reply could not be sent",
+            &fields([("detail", LogValue::from(error.to_string()))]),
+        );
+    };
+    let Some(starter) = starter else {
+        for chunk in chunks {
+            let _ = budget
+                .call(key, BudgetClass::Post, async {
+                    channel_id.send_message(http, plain(&chunk)).await
+                })
+                .await
+                .map_err(said);
+        }
+        return;
+    };
 
-            // A long answer goes in a thread of its own rather than filling
-            // the channel with it.
-            let thread = channel_id
+    if chunks.len() == 1 {
+        let reply = plain(&chunks[0]).reference_message(&starter);
+        let _ = budget
+            .call(key, BudgetClass::Post, async {
+                channel_id.send_message(http, reply).await
+            })
+            .await
+            .map_err(said);
+        return;
+    }
+
+    if !may_open_thread {
+        for chunk in chunks {
+            let _ = budget
+                .call(key, BudgetClass::Post, async {
+                    channel_id.send_message(http, plain(&chunk)).await
+                })
+                .await
+                .map_err(said);
+        }
+        return;
+    }
+
+    let thread = budget
+        .call(key, BudgetClass::Post, async {
+            channel_id
                 .create_thread_from_message(
                     http,
                     starter.id,
                     serenity::builder::CreateThread::new("answer"),
                 )
                 .await
-                .map_err(said);
-            let Ok(thread) = thread else { return };
-            for chunk in chunks {
-                let _ = thread.send_message(http, plain(&chunk)).await.map_err(said);
-            }
-        }
+        })
+        .await;
+    let Ok(thread) = thread.map_err(said) else {
+        return;
+    };
+    let thread_key = thread.id.get().to_string();
+    for chunk in chunks {
+        let _ = budget
+            .call(&thread_key, BudgetClass::Post, async {
+                thread.send_message(http, plain(&chunk)).await
+            })
+            .await
+            .map_err(said);
     }
 }
 
@@ -2168,10 +2266,14 @@ fn reply_to(message: &IncomingMessage) -> Option<serenity::model::id::MessageId>
 /// can see what it answers. A message with no id to hang off, as a slash
 /// command typed at the channel has, is still addressed to them and simply
 /// not a reply.
+///
+/// The upload goes through `budget`; the fetch of its starter message is a
+/// read and spends no token.
 async fn send_file_in_channel(
     http: &serenity::http::Http,
     log: &Logger,
     secrets: &[String],
+    budget: &ChatBudget,
     served: ChannelId,
     message: &IncomingMessage,
     file: PostedFile<'_>,
@@ -2210,7 +2312,15 @@ async fn send_file_in_channel(
     if let Some(starter) = starter {
         posted = posted.reference_message(&starter);
     }
-    let sent = channel_id.send_message(http, posted).await;
+    let key = channel_id.get().to_string();
+    if !reply_allowed(budget, &key, log) {
+        return false;
+    }
+    let sent = budget
+        .call(&key, BudgetClass::Post, async {
+            channel_id.send_message(http, posted).await
+        })
+        .await;
     if let Err(error) = &sent {
         log.warn(
             "the file could not be sent",
