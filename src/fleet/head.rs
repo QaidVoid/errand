@@ -1427,7 +1427,7 @@ fn ping(node: &str) -> Frame {
         node: node.to_owned(),
         sessions: 0,
         queue: 0,
-        bytes_behind: 0,
+        events_behind: 0,
         provider_429: 0,
         limits: Limits {
             max_concurrent_turns: 0,

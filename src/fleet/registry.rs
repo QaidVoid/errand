@@ -171,9 +171,9 @@ pub struct NodeStatus {
     /// Prompts waiting on the node.
     #[serde(default)]
     pub queue: u32,
-    /// Event log bytes the head has not yet applied.
+    /// Logged events the node has not yet sent the head.
     #[serde(default)]
-    pub bytes_behind: u64,
+    pub events_behind: u64,
     /// Provider rate-limit responses counted on the node.
     #[serde(default)]
     pub provider429: u64,
@@ -211,7 +211,7 @@ impl NodeStatus {
             heartbeat_at: None,
             sessions: 0,
             queue: 0,
-            bytes_behind: 0,
+            events_behind: 0,
             provider429: 0,
             limits: Limits {
                 max_concurrent_turns: limits.max_concurrent_turns,
@@ -565,7 +565,7 @@ impl NodeRegistry {
             node,
             sessions,
             queue,
-            bytes_behind,
+            events_behind,
             provider_429,
             limits,
             ..
@@ -579,7 +579,7 @@ impl NodeRegistry {
             heartbeat_at: Some(self.clock.now_ms()),
             sessions: *sessions,
             queue: *queue,
-            bytes_behind: *bytes_behind,
+            events_behind: *events_behind,
             provider429: *provider_429,
             limits: *limits,
             lost: false,

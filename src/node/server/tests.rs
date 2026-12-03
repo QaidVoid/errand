@@ -242,7 +242,7 @@ async fn a_session_survives_the_link_that_started_it() {
                     node: "node-1".to_owned(),
                     sessions: 0,
                     queue: 0,
-                    bytes_behind: 0,
+                    events_behind: 0,
                     provider_429: 0,
                     limits: Limits {
                         max_concurrent_turns: 1,

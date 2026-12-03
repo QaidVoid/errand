@@ -104,8 +104,12 @@ impl SessionOps for FakeOps {
         Vec::new()
     }
 
-    fn last_seq(&self, _thread_id: &str) -> u64 {
-        0
+    fn last_seq(&self, thread_id: &str) -> u64 {
+        if self.queues.lock().unwrap().contains_key(thread_id) {
+            10
+        } else {
+            0
+        }
     }
 
     fn sessions(&self) -> Vec<String> {
@@ -413,6 +417,39 @@ async fn a_replaced_link_cannot_clear_the_new_links_writer() {
         .try_recv()
         .expect("the new link's writer got the queue");
     assert_eq!(thread, "thread-1");
+}
+
+/// The events behind that a node's heartbeat reports.
+async fn behind(node: &NodeDaemon) -> u64 {
+    let answer = node
+        .handle(Frame::Hello {
+            version: FRAME_VERSION,
+            applied_seq: BTreeMap::new(),
+        })
+        .await
+        .expect("the frame is handled");
+    let [Frame::Heartbeat { events_behind, .. }] = answer.as_slice() else {
+        panic!("a heartbeat answers a heartbeat: {answer:?}");
+    };
+    *events_behind
+}
+
+/// The backlog a heartbeat reports shrinks as the link sends, rather than
+/// staying measured from what the head named when the link opened.
+#[tokio::test]
+async fn the_backlog_counts_from_what_was_sent() {
+    let ops = Arc::new(FakeOps::default());
+    let node = daemon(Arc::clone(&ops));
+    node.attach(BTreeMap::new());
+    node.handle(start("thread-1"))
+        .await
+        .expect("the session starts");
+    node.attach(BTreeMap::from([("thread-1".to_owned(), 2)]));
+    assert_eq!(behind(&node).await, 8);
+
+    node.sent("thread-1", 7);
+
+    assert_eq!(behind(&node).await, 3);
 }
 
 /// A heartbeat carries the models the node serves and the usage windows it

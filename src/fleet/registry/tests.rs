@@ -165,7 +165,7 @@ fn status() -> NodeStatus {
         heartbeat_at: None,
         sessions: 3,
         queue: 4,
-        bytes_behind: 5,
+        events_behind: 5,
         provider429: 7,
         limits: Limits {
             max_concurrent_turns: 12,
@@ -188,7 +188,7 @@ fn a_heartbeat_writes_every_field_from_its_producer() {
         node: "node-b".to_owned(),
         sessions: 21,
         queue: 22,
-        bytes_behind: crate::node::protocol::bytes_behind(100, 3),
+        events_behind: crate::node::protocol::events_behind(100, 3),
         provider_429: 24,
         limits: frame_limits(),
         models: Vec::new(),
@@ -204,7 +204,7 @@ fn a_heartbeat_writes_every_field_from_its_producer() {
     assert_eq!(written.heartbeat_at, Some(now));
     assert_eq!(written.sessions, 21);
     assert_eq!(written.queue, 22);
-    assert_eq!(written.bytes_behind, 97);
+    assert_eq!(written.events_behind, 97);
     assert_eq!(written.provider429, 24);
     assert_eq!(written.limits, frame_limits());
 }
@@ -217,13 +217,13 @@ fn frame_limits() -> Limits {
     }
 }
 
-/// The log's last sequence minus the applied sequence is the bytes behind,
+/// The log's last sequence minus the applied sequence is the events behind,
 /// and a head that has applied everything reports zero.
 #[test]
-fn bytes_behind_come_from_the_log_sequence() {
-    assert_eq!(crate::node::protocol::bytes_behind(120, 20), 100);
-    assert_eq!(crate::node::protocol::bytes_behind(20, 120), 0);
-    assert_eq!(crate::node::protocol::bytes_behind(0, 0), 0);
+fn events_behind_come_from_the_log_sequence() {
+    assert_eq!(crate::node::protocol::events_behind(120, 20), 100);
+    assert_eq!(crate::node::protocol::events_behind(20, 120), 0);
+    assert_eq!(crate::node::protocol::events_behind(0, 0), 0);
 }
 
 /// Both files are written under a temporary name, restricted, then renamed.
@@ -559,7 +559,7 @@ fn a_lost_node_keeps_its_report_until_a_heartbeat_clears_it() {
         node: "node-a".to_owned(),
         sessions: 1,
         queue: 0,
-        bytes_behind: 0,
+        events_behind: 0,
         provider_429: 0,
         limits: frame_limits(),
         models: Vec::new(),

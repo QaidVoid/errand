@@ -51,9 +51,27 @@ impl SocketSink {
     }
 }
 
-impl FrameSink for SocketSink {
+/// The link writer's sink, which tells the daemon how far each thread has
+/// been sent.
+struct Tracked {
+    sink: SocketSink,
+    daemon: Arc<NodeDaemon>,
+}
+
+impl FrameSink for Tracked {
     fn send(&mut self, frame: Frame) -> Result<(), String> {
-        self.write(&frame)
+        let sent = match &frame {
+            Frame::Event { thread_id, seq, .. } => Some((thread_id.clone(), *seq)),
+            Frame::Gap {
+                thread_id, to_seq, ..
+            } => Some((thread_id.clone(), *to_seq)),
+            _ => None,
+        };
+        self.sink.write(&frame)?;
+        if let Some((thread_id, seq)) = sent {
+            self.daemon.sent(&thread_id, seq);
+        }
+        Ok(())
     }
 }
 
@@ -131,6 +149,22 @@ pub async fn serve(
 /// takes a minute to build its sandbox holds up only its own thread and not
 /// every other session on the node. Each worker handles its thread's frames
 /// in the order they arrived.
+/// Reads the link's frames on a thread of their own, until it ends.
+fn read_frames(reading: UnixStream) -> mpsc::UnboundedReceiver<Result<Frame, String>> {
+    let (frames, received) = mpsc::unbounded_channel::<Result<Frame, String>>();
+    std::thread::spawn(move || {
+        let mut link = StdioLink::new(BufReader::new(reading), Vec::new());
+        loop {
+            let frame = link.read_frame();
+            let ended = frame.is_err();
+            if frames.send(frame).is_err() || ended {
+                break;
+            }
+        }
+    });
+    received
+}
+
 async fn handle(
     stream: UnixStream,
     daemon: Arc<NodeDaemon>,
@@ -147,18 +181,7 @@ async fn handle(
             return;
         }
     };
-    let (frames, mut received) = mpsc::unbounded_channel::<Result<Frame, String>>();
-    std::thread::spawn(move || {
-        let mut link = StdioLink::new(BufReader::new(reading), Vec::new());
-        loop {
-            let frame = link.read_frame();
-            let ended = frame.is_err();
-            if frames.send(frame).is_err() || ended {
-                break;
-            }
-        }
-    });
-
+    let mut received = read_frames(reading);
     let sink = SocketSink::new(writing, log.clone());
     let Some(applied) = greet(received.recv().await, &sink, &log) else {
         return;
@@ -185,10 +208,12 @@ async fn handle(
     }
     let (additions, mut added) = mpsc::unbounded_channel();
     daemon.set_writer(generation, additions);
-    let writer_sink = sink.clone();
+    let mut writer_sink = Tracked {
+        sink: sink.clone(),
+        daemon: Arc::clone(&daemon),
+    };
     let mut writer_task = tokio::spawn(async move {
         let mut writer = writer;
-        let mut writer_sink = writer_sink;
         writer.run_with(&mut writer_sink, Some(&mut added)).await
     });
 

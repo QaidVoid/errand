@@ -867,7 +867,7 @@ async fn an_unreachable_node_is_retried_and_marked_lost() {
             node: "build-1".to_owned(),
             sessions: 1,
             queue: 0,
-            bytes_behind: 0,
+            events_behind: 0,
             provider_429: 0,
             limits: crate::node::protocol::Limits {
                 max_concurrent_turns: 2,
@@ -1026,7 +1026,7 @@ async fn channel_commands_are_answered_from_node_reports() {
             node: "anything".to_owned(),
             sessions: 1,
             queue: 3,
-            bytes_behind: 0,
+            events_behind: 0,
             provider_429: 0,
             limits: crate::node::protocol::Limits {
                 max_concurrent_turns: 2,

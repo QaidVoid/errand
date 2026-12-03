@@ -84,7 +84,7 @@ pub fn render_status(registry: &NodeRegistry, clock: &dyn Clock) -> String {
             age(heartbeat_age),
             status.sessions,
             status.queue,
-            status.bytes_behind,
+            status.events_behind,
             status.provider429,
         ));
     }
@@ -175,7 +175,7 @@ mod tests {
             heartbeat_at: None,
             sessions: 0,
             queue: 0,
-            bytes_behind: 0,
+            events_behind: 0,
             provider429: 0,
             limits: Limits {
                 max_concurrent_turns: 0,
@@ -293,7 +293,7 @@ mod tests {
         active.heartbeat_at = Some(1_700_000_000_000);
         active.sessions = 3;
         active.queue = 4;
-        active.bytes_behind = 512;
+        active.events_behind = 512;
         active.provider429 = 7;
         let head = registry(9, &[active]);
         let report = render_status(&head, &FixedClock(1_700_000_007_000));

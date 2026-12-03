@@ -17,7 +17,7 @@ use crate::config::schema::{Config, EgressMode, NetworkMode};
 use crate::log::{LogValue, Logger, fields};
 use crate::node::protocol::{
     EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, ServedModel, Spec, UsageWindow,
-    bytes_behind,
+    events_behind,
 };
 use crate::provider::discover::Catalog;
 use crate::provider::usage::Provider429Counter;
@@ -174,6 +174,8 @@ pub struct NodeDaemonOptions {
 }
 
 struct State {
+    /// The last sequence the head has for each thread: what it named in its
+    /// `Hello`, then what the link has sent it since.
     applied_seq: BTreeMap<String, u64>,
     /// Counts links, so a link that was replaced can tell it is stale.
     generation: u64,
@@ -245,6 +247,14 @@ impl NodeDaemon {
         let queues = queues.into_iter().collect();
         let frames = vec![Self::hello(&state.applied_seq)];
         (frames, queues, state.generation)
+    }
+
+    /// Notes that the link sent the head a thread's events up to `seq`, so
+    /// the heartbeat's backlog counts only what is still unsent.
+    pub fn sent(&self, thread_id: &str, seq: u64) {
+        let mut state = self.state.lock().expect("the daemon state lock");
+        let applied = state.applied_seq.entry(thread_id.to_owned()).or_insert(0);
+        *applied = (*applied).max(seq);
     }
 
     /// Registers the writer link `generation`'s live events go to.
@@ -449,7 +459,7 @@ impl NodeDaemon {
             .iter()
             .map(|thread| {
                 let applied = state.applied_seq.get(thread).copied().unwrap_or(0);
-                bytes_behind(self.options.ops.last_seq(thread), applied)
+                events_behind(self.options.ops.last_seq(thread), applied)
             })
             .sum();
         let queue = live
@@ -462,7 +472,7 @@ impl NodeDaemon {
             node: self.options.node.clone(),
             sessions: u32::try_from(live.len()).unwrap_or(u32::MAX),
             queue: u32::try_from(queue).unwrap_or(u32::MAX),
-            bytes_behind: behind,
+            events_behind: behind,
             provider_429: self.options.provider429.get(),
             limits: self.options.limits,
             models: self

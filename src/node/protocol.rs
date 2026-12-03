@@ -111,13 +111,13 @@ pub struct Limits {
     pub max_queue_length: u32,
 }
 
-/// How much of a session's log the head has not applied yet.
+/// How many of a session's logged events the head has not been sent yet.
 ///
 /// The log numbers its records from one, so a head that has applied one
 /// sequence is behind by every record after it. A head that is ahead of the
 /// node, which a resumed session can make, is never behind.
 #[must_use]
-pub fn bytes_behind(last_seq: u64, applied_seq: u64) -> u64 {
+pub fn events_behind(last_seq: u64, applied_seq: u64) -> u64 {
     last_seq.saturating_sub(applied_seq)
 }
 
@@ -308,8 +308,8 @@ pub enum Frame {
         sessions: u32,
         /// Prompts waiting for a turn.
         queue: u32,
-        /// Sequences the node has that the head has not applied.
-        bytes_behind: u64,
+        /// Logged events the node has not yet sent the head.
+        events_behind: u64,
         /// Provider rate-limit responses counted on the node.
         provider_429: u64,
         /// The node's own admission bounds.
