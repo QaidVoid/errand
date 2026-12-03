@@ -88,6 +88,13 @@ pub trait SessionView: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), ViewError>> + Send + 'a>> {
         self.observe(event)
     }
+
+    /// Sees an event as the session's log numbers it.
+    ///
+    /// Called under the fan-out's lock, in log order, before any view is
+    /// shown the event. Only a view that forwards the log's own numbering
+    /// needs it, and it must not block.
+    fn logged(&self, _seq: u64, _event: &SessionEvent) {}
 }
 
 /// The state a view needs in order to look right the moment it attaches.
@@ -360,6 +367,29 @@ impl ViewFanOut {
         self.inner.lock().expect("the view fan-out lock").state()
     }
 
+    /// The recorded events at or after `from_seq`, read from the sequenced log.
+    ///
+    /// A node replays a session's history from this, so a link that was away
+    /// receives every event it missed without depending on memory.
+    #[must_use]
+    pub fn records_from(&self, from_seq: u64) -> Vec<EventRecord> {
+        let Some(event_log) = &self.event_log else {
+            return Vec::new();
+        };
+        let owner = event_log.lock().expect("the event log lock");
+        owner.from_seq(from_seq)
+    }
+
+    /// The highest sequence the sequenced log holds, or zero when it is empty.
+    #[must_use]
+    pub fn last_seq(&self) -> u64 {
+        let Some(event_log) = &self.event_log else {
+            return 0;
+        };
+        let owner = event_log.lock().expect("the event log lock");
+        owner.last_seq()
+    }
+
     /// Everything kept for replay, oldest first.
     #[allow(
         dead_code,
@@ -430,7 +460,10 @@ impl ViewFanOut {
             let mut inner = self.inner.lock().expect("the view fan-out lock");
             if let Some(event_log) = &self.event_log {
                 let mut owner = event_log.lock().expect("the event log lock");
-                owner.append(event.clone());
+                let seq = owner.append(event.clone());
+                for view in &inner.views {
+                    view.logged(seq, &event);
+                }
             }
             self.record(&mut inner, attachment.as_ref().unwrap_or(&event));
             inner.views.clone()

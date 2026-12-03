@@ -1,19 +1,19 @@
 //! Tests for the pinned `ssh` link, driven by a fake process runner.
 
-use std::collections::BTreeMap;
 use std::io::{BufReader, Cursor};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::{
-    Clock, HeadIdentity, IdentityError, MAX_ATTEMPTS, Process, RETRY_DELAY, Sleep, Spawn, SshError,
-    SshRunner, SshSession, Streams, ssh_argv,
+    Clock, MAX_ATTEMPTS, Process, RETRY_DELAY, Reap, Sleep, Spawn, SshError, SshRunner, SshSession,
+    Streams, ssh_argv,
 };
 use crate::config::schema::{LimitsConfig, NodeConfig};
 use crate::log::{LogFields, Logger};
-use crate::node::protocol::{FRAME_VERSION, Frame, Limits, Spec};
+use crate::node::protocol::{FRAME_VERSION, Frame};
 
 /// The limits a fixture node advertises. Placement reads them, not the link.
 fn limits() -> LimitsConfig {
@@ -30,7 +30,7 @@ fn node() -> NodeConfig {
     NodeConfig {
         name: "build-1".to_owned(),
         address: "ssh://node.example".to_owned(),
-        key: "/state/head/id_ed25519".to_owned(),
+        identity_file: "/state/head/id_ed25519".to_owned(),
         limits: limits(),
     }
 }
@@ -63,24 +63,12 @@ impl std::io::Write for RecordingStdin {
 struct FakeProcess {
     streams: Streams,
     code: Option<i32>,
-    written: Written,
 }
 
 impl Process for FakeProcess {
-    fn stdin(&mut self) -> &mut dyn std::io::Write {
-        &mut *self.streams.stdin
-    }
-
-    fn stdout(&mut self) -> &mut dyn std::io::BufRead {
-        &mut *self.streams.stdout
-    }
-
-    fn stderr(&mut self) -> &mut dyn std::io::BufRead {
-        &mut *self.streams.stderr
-    }
-
-    fn wait(&mut self) -> std::io::Result<Option<i32>> {
-        Ok(self.code)
+    fn take_streams(self: Box<Self>) -> (Streams, Reap) {
+        let code = self.code;
+        (self.streams, Box::new(move || Ok(code)))
     }
 }
 
@@ -106,7 +94,6 @@ impl FakeProcess {
                 stderr: Box::new(BufReader::new(Cursor::new(stderr.to_owned()))),
             },
             code: Some(0),
-            written: Arc::clone(&written),
         };
         (process, written)
     }
@@ -134,17 +121,17 @@ fn advancing_clock(millis: Arc<AtomicU64>) -> Clock {
     Arc::new(move || millis.fetch_add(1_000, Ordering::SeqCst).cast_signed())
 }
 
+fn session(process: FakeProcess, log: Logger) -> SshSession {
+    SshSession::new(Box::new(process), "build-1".to_owned(), known_hosts(), log)
+}
+
 fn runner(spawn: Spawn, sleep: Sleep, clock: Clock) -> SshRunner {
-    SshRunner::with_seams(
-        node(),
-        "/state",
-        HeadIdentity::new("SHA256:head-key"),
-        silent(),
-        spawn,
-        sleep,
-        clock,
-    )
-    .expect("a valid node")
+    SshRunner::with_seams(node(), "/state", silent(), spawn, sleep, clock).expect("a valid node")
+}
+
+/// One path a test can name when it asserts what the error says.
+fn known_hosts() -> PathBuf {
+    PathBuf::from("/state/known_hosts")
 }
 
 #[test]
@@ -167,16 +154,34 @@ fn the_argv_pins_one_ssh_channel_and_no_forwarding() {
             "ServerAliveInterval=15",
             "-o",
             "ServerAliveCountMax=3",
+            "-o",
+            "ConnectTimeout=15",
             "-i",
             "/state/head/id_ed25519",
             "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
             "UserKnownHostsFile=/state/known_hosts",
-            "node.example",
+            "--",
+            "ssh://node.example",
             "errand",
             "node",
             "stdio",
         ]
     );
+}
+
+/// An address ssh would read as an option is refused before ssh sees it, so
+/// a value like `-oProxyCommand=...` cannot run a command on the head.
+#[test]
+fn an_address_that_reads_as_an_option_is_refused() {
+    let mut node = node();
+    node.address = "-oProxyCommand=touch /tmp/owned".to_owned();
+
+    assert!(matches!(
+        ssh_argv(&node, "/state"),
+        Err(SshError::Address { .. })
+    ));
 }
 
 #[test]
@@ -206,12 +211,11 @@ fn no_forbidden_option_appears_in_the_argv() {
 }
 
 #[test]
-fn the_uri_spelling_is_stripped_from_the_destination() {
+fn the_uri_spelling_is_passed_through_to_ssh() {
     let mut named = node();
-    named.address = "ssh://node.example/".to_owned();
+    named.address = "ssh://operator@node.example:2222".to_owned();
     let argv = ssh_argv(&named, "/state").expect("an argv");
-    assert_eq!(argv[18], "node.example");
-    assert!(!argv[18].contains("ssh://"));
+    assert_eq!(argv[argv.len() - 4], "ssh://operator@node.example:2222");
 }
 
 #[test]
@@ -222,139 +226,20 @@ fn an_empty_address_is_refused() {
 }
 
 #[test]
-fn the_head_announces_its_fingerprint_as_the_first_frame() {
-    let identity = HeadIdentity::new("SHA256:head-key");
-    let (process, written) = FakeProcess::new(&[], "");
-    let mut session = SshSession::new(process, identity, "build-1".to_owned(), silent());
-    session.announce_head().expect("the first frame is written");
-
-    let bytes = written.lock().expect("the written lock").clone();
-    let frame: Frame =
-        serde_json::from_str(std::str::from_utf8(&bytes).expect("UTF-8").trim()).expect("a frame");
-    assert_eq!(
-        frame,
-        Frame::Hello {
-            version: FRAME_VERSION,
-            nonce: "SHA256:head-key".to_owned(),
-            applied_seq: BTreeMap::new(),
-        }
-    );
-}
-
-#[test]
-fn a_wrong_head_fingerprint_is_refused_before_any_session_frame() {
-    let identity = HeadIdentity::new("SHA256:head-key");
-    let forged = Frame::Hello {
+fn a_started_link_reads_and_writes_frames() {
+    let the_hello = Frame::Hello {
         version: FRAME_VERSION,
-        nonce: "SHA256:impostor".to_owned(),
-        applied_seq: BTreeMap::new(),
+        applied_seq: std::collections::BTreeMap::new(),
     };
-    let (process, written) = FakeProcess::new(&[forged], "");
-    let mut session = SshSession::new(process, identity, "build-1".to_owned(), silent());
+    let (process, written) = FakeProcess::new(std::slice::from_ref(&the_hello), "");
+    let (mut reader, mut writer, _) = session(process, silent()).split();
 
-    let error = session.accept_head().expect_err("the impostor is refused");
-    match error {
-        SshError::Identity(IdentityError::Mismatch { expected, found }) => {
-            assert_eq!(expected, "SHA256:head-key");
-            assert_eq!(found, "SHA256:impostor");
-        }
-        other => panic!("the fingerprint was not checked: {other}"),
-    }
-    assert!(
-        session
-            .write_frame(&Frame::Shutdown {
-                version: FRAME_VERSION
-            })
-            .is_err(),
-        "a session frame escaped after a refused fingerprint"
-    );
-    assert!(
-        written.lock().expect("the written lock").is_empty(),
-        "a frame was sent to an unverified head"
-    );
-}
-
-#[test]
-fn a_first_frame_that_is_not_hello_is_refused() {
-    let identity = HeadIdentity::new("SHA256:head-key");
-    let start = Frame::Start {
-        version: FRAME_VERSION,
-        thread_id: "thread".to_owned(),
-        spec: Spec {
-            project: "p".to_owned(),
-            model: "m".to_owned(),
-            provider: "provider".to_owned(),
-            initial_prompt: "hello".to_owned(),
-        },
-    };
-    let (process, _) = FakeProcess::new(&[start], "");
-    let mut session = SshSession::new(process, identity, "build-1".to_owned(), silent());
-    let error = session.accept_head().expect_err("a Start is not a Hello");
-    assert!(
-        matches!(error, SshError::Identity(IdentityError::NotHello)),
-        "{error}"
-    );
-}
-
-#[test]
-fn a_first_frame_with_the_wrong_version_is_refused() {
-    let identity = HeadIdentity::new("SHA256:head-key");
-    let hello = Frame::Hello {
-        version: FRAME_VERSION + 1,
-        nonce: "SHA256:head-key".to_owned(),
-        applied_seq: BTreeMap::new(),
-    };
-    let (process, _) = FakeProcess::new(&[hello], "");
-    let mut session = SshSession::new(process, identity, "build-1".to_owned(), silent());
-    let error = session.accept_head().expect_err("a new version is refused");
-    assert!(
-        matches!(
-            error,
-            SshError::Identity(IdentityError::Version(version)) if version == FRAME_VERSION + 1
-        ),
-        "{error}"
-    );
-}
-
-#[test]
-fn a_matching_head_is_accepted_before_frames_flow() {
-    let identity = HeadIdentity::new("SHA256:head-key");
-    let heartbeat = Frame::Heartbeat {
-        version: FRAME_VERSION,
-        node: "node-1".to_owned(),
-        sessions: 1,
-        queue: 0,
-        bytes_behind: 0,
-        chat_429: 0,
-        provider_429: 0,
-        identify_count: 0,
-        poll_count: 0,
-        not_modified_count: 0,
-        limits: Limits {
-            max_concurrent_turns: 1,
-            max_live_sessions: 1,
-            max_queue_length: 1,
-        },
-    };
-    let (process, written) = FakeProcess::new(
-        &[
-            Frame::Hello {
-                version: FRAME_VERSION,
-                nonce: "SHA256:head-key".to_owned(),
-                applied_seq: BTreeMap::new(),
-            },
-            heartbeat.clone(),
-        ],
-        "",
-    );
-    let mut session = SshSession::new(process, identity, "build-1".to_owned(), silent());
-    session.accept_head().expect("the pinned head is accepted");
-    assert_eq!(session.read_frame().expect("a frame follows"), heartbeat);
-    session
+    assert_eq!(reader.read_frame().expect("a frame follows"), the_hello);
+    writer
         .write_frame(&Frame::Shutdown {
             version: FRAME_VERSION,
         })
-        .expect("a session can now start");
+        .expect("a frame is written");
     assert!(
         !written.lock().expect("the written lock").is_empty(),
         "the frame was not written"
@@ -373,22 +258,40 @@ fn child_stderr_reaches_the_logger_and_not_the_frame_stream() {
     );
     let (process, written) =
         FakeProcess::new(&[], "Warning: remote port forwarding failed\nsecond line\n");
-    let mut session = SshSession::new(
-        process,
-        HeadIdentity::new("SHA256:head-key"),
-        "build-1".to_owned(),
-        log,
-    );
-    session.accept_head().expect_err("no Hello arrived");
-    session.drain_stderr();
+    let (_, _, diagnostics) = session(process, log).split();
+    diagnostics.watch();
     let written_lines = lines.lock().expect("the line lock").clone();
-    assert_eq!(written_lines.len(), 2, "{written_lines:?}");
+    assert_eq!(written_lines.len(), 3, "{written_lines:?}");
     assert!(written_lines[0].contains("remote port forwarding failed"));
     assert!(written_lines[1].contains("second line"));
+    assert!(
+        written_lines[2].contains("the ssh link exited"),
+        "the child is reaped once its stderr closes: {written_lines:?}"
+    );
     assert!(
         written.lock().expect("the written lock").is_empty(),
         "a diagnostic became a frame"
     );
+}
+
+#[test]
+fn an_unknown_host_key_names_the_known_hosts_file() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&lines);
+    let log = Logger::new(
+        LogFields::new(),
+        Arc::new(move |_level, line| {
+            kept.lock().expect("the line lock").push(line.to_owned());
+        }),
+    );
+    let (process, _) = FakeProcess::new(&[], "Host key verification failed.\n");
+    let (_, _, diagnostics) = session(process, log).split();
+    diagnostics.watch();
+
+    let said = lines.lock().expect("the line lock").join("\n");
+    assert!(said.contains("/state/known_hosts"), "{said}");
+    assert!(said.contains("ssh-keyscan"), "{said}");
+    assert!(said.contains("build-1"), "{said}");
 }
 
 #[test]
@@ -430,8 +333,7 @@ fn a_later_start_succeeds_inside_the_bound() {
         advancing_clock(clock_millis),
     );
 
-    let mut session = runner.open().expect("the third attempt starts");
-    assert_eq!(session.wait().expect("a wait"), Some(0));
+    let _session = runner.open().expect("the third attempt starts");
     assert_eq!(calls.lock().expect("the call lock").len(), 3);
     assert_eq!(
         *delays.lock().expect("the delay lock"),
@@ -459,24 +361,10 @@ fn every_attempt_uses_the_same_pinned_argv() {
 
 #[test]
 fn an_ended_frame_stream_is_reported_instead_of_reading_a_frame() {
-    let hello = Frame::Hello {
-        version: FRAME_VERSION,
-        nonce: "SHA256:head-key".to_owned(),
-        applied_seq: BTreeMap::new(),
-    };
-    let (process, _) = FakeProcess::new(&[hello], "");
-    let mut session = SshSession::new(
-        process,
-        HeadIdentity::new("SHA256:head-key"),
-        "build-1".to_owned(),
-        silent(),
-    );
-    session.accept_head().expect("the first frame is a Hello");
+    let (process, _) = FakeProcess::new(&[], "");
+    let (mut reader, _, _) = session(process, silent()).split();
     assert!(
-        matches!(
-            session.read_frame(),
-            Err(SshError::Io { .. } | SshError::Identity(_))
-        ),
+        reader.read_frame().is_err(),
         "the stream ending is reported rather than read as a frame"
     );
 }

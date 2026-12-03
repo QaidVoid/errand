@@ -621,7 +621,8 @@ pub fn configuration_page(
                 fallback
             } else if (name == "Plugin" && field.name == "path")
                 || (name == "ForgeTrigger" && field.name == "allowedUsers")
-                || (name == "Node" && matches!(field.name.as_str(), "name" | "address" | "key"))
+                || (name == "Node"
+                    && matches!(field.name.as_str(), "name" | "address" | "identityFile"))
                 || required.contains(&format!("{key}.{}", field.name))
                 || required.contains(&field.name)
             {

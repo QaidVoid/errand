@@ -6,33 +6,26 @@
 //! order and sends at most one batch from each, so a busy session cannot keep
 //! another session's events behind its own.
 //!
-//! Consecutive [`crate::session::event::SessionEvent::Upload`] and
-//! [`crate::session::event::SessionEvent::Attachment`] events are kept
-//! together. The session fan-out delivers an upload and the attachment kept
-//! from it as two events in that order. When the writer sends an upload it
-//! follows with that attachment before it visits the next session, so no
-//! other session's frame lands between them.
+//! Every event carries the sequence the session's log gave it, whether it
+//! comes from the live queue or from the log. The writer remembers the last
+//! sequence it sent for each session and skips anything at or below it, so
+//! history read from the log and the same events still in the queue reach the
+//! link once. A session's unsent history goes out before its queued events,
+//! which keeps each session in log order.
 //!
 //! The sink is a trait so a test can collect frames in memory, or sleep to
 //! stand in for a socket, without either touching the network.
-//!
-//! A session can also have history the head has not applied yet. The writer
-//! reads that history through a [`ReplaySource`] and sends it before the
-//! session's queued events. A replayed event keeps the sequence the log gave
-//! it, so a gap in the log stays a gap on the link. The writer's counter
-//! numbers live events and follows the last sequence replayed, so a live
-//! event never reuses one. One writer therefore owns the order in which a
-//! session's recorded and live events reach the link.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use tokio::sync::Notify;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::node::protocol::FRAME_VERSION;
-use crate::node::protocol::Frame;
+use crate::node::protocol::{Frame, GapReason};
 use crate::session::event::SessionEvent;
-use crate::session::event_log::{EventRecord, Recorded, ReplayQueue};
+use crate::session::event_log::{EventRecord, Recorded};
 use crate::session::link_view::LinkQueue;
 
 /// Where a writer sends the frames it drains.
@@ -56,10 +49,8 @@ impl FrameSink for Box<dyn FnMut(Frame) -> Result<(), String> + Send> {
 
 /// Where a writer reads a session's recorded history.
 ///
-/// The sequenced log owns the records and their sequence numbers. The writer
-/// takes a snapshot from a sequence and sends those records before the
-/// session's live events. A test supplies a source built from a fixture, so
-/// replay needs no log on disk.
+/// The sequenced log owns the records and their sequence numbers. A test
+/// supplies a source built from a fixture, so replay needs no log on disk.
 pub trait ReplaySource: Send + Sync {
     /// Returns the records at or after `from_seq`, in sequence order.
     fn records_from(&self, thread_id: &str, from_seq: u64) -> Vec<EventRecord>;
@@ -76,41 +67,27 @@ where
 
 /// One node's fair writer over its sessions' queues.
 ///
-/// The writer holds a queue per thread id. `run` repeatedly wakes for any
-/// queue that has work, then visits the ready sessions in sorted order,
-/// sending one batch each and moving to the next before returning to a
-/// session it already served. Sessions joined while the writer runs take
-/// their turn in the same walk.
-///
-/// A session's recorded history is read when it joins and sent before its
-/// live events. A [`ReplayQueue`] holds records left after that first
-/// delivery so later batches of live events release them without letting a
-/// long history crowd out new events. Replayed records carry the log's own
-/// sequences; the writer's counter numbers live events from the last one.
+/// The writer holds a queue per thread id. `run_with` repeatedly wakes for
+/// any queue that has work, then visits the ready sessions in sorted order,
+/// sending one batch each before returning to a session it already served.
+/// A session that still has history to send spends its turn on that history,
+/// so its live events never overtake its older records.
 pub struct LinkWriter {
     queues: BTreeMap<String, LinkQueue>,
     joined: Arc<Notify>,
-    next_seq: BTreeMap<String, u64>,
-    applied_seq: BTreeMap<String, u64>,
+    sent: BTreeMap<String, u64>,
     replay_source: Option<Arc<dyn ReplaySource>>,
     pending_replay: BTreeMap<String, VecDeque<EventRecord>>,
-    replay: BTreeMap<String, ReplayQueue>,
     batch: usize,
 }
 
 impl LinkWriter {
-    /// How many events one session sends per turn by default.
+    /// How many frames one session sends per turn by default.
     ///
-    /// One event per turn keeps the round robin even when one session has a
+    /// One frame per turn keeps the round robin even when one session has a
     /// full queue. A caller can raise it with [`Self::with_batch`] when the
     /// link is cheap and throughput matters more than evenness.
     pub const DEFAULT_BATCH: usize = 1;
-
-    /// How many live events release one replayed record after the first walk.
-    ///
-    /// This is the budget of [`ReplayQueue`]. It keeps a long history from
-    /// crowding out new events once live traffic arrives.
-    pub const REPLAY_BUDGET: u32 = 4;
 
     /// Creates a writer with no sessions.
     #[must_use]
@@ -118,7 +95,7 @@ impl LinkWriter {
         Self::with_batch(Self::DEFAULT_BATCH)
     }
 
-    /// Creates a writer that sends at most `batch` events per session turn.
+    /// Creates a writer that sends at most `batch` frames per session turn.
     ///
     /// A batch of zero reads as one so a writer always makes progress.
     #[must_use]
@@ -126,11 +103,9 @@ impl LinkWriter {
         Self {
             queues: BTreeMap::new(),
             joined: Arc::new(Notify::new()),
-            next_seq: BTreeMap::new(),
-            applied_seq: BTreeMap::new(),
+            sent: BTreeMap::new(),
             replay_source: None,
             pending_replay: BTreeMap::new(),
-            replay: BTreeMap::new(),
             batch: batch.max(1),
         }
     }
@@ -144,34 +119,19 @@ impl LinkWriter {
 
     /// Records the last sequence the head applied for a session.
     ///
-    /// Replay starts after this sequence, and the first live event takes the
-    /// sequence after it. The call is ignored once a session has sent a
-    /// frame, so an applied sequence cannot move the counter backwards.
+    /// Nothing at or below it is sent again. A sequence below one already
+    /// sent on this link is ignored, so the cursor never moves backwards.
     pub fn set_applied_seq(&mut self, thread_id: impl Into<String>, seq: u64) {
-        let thread_id = thread_id.into();
-        if self.next_seq.contains_key(&thread_id) {
-            return;
-        }
-        self.next_seq
-            .insert(thread_id.clone(), seq.saturating_add(1));
-        self.applied_seq.insert(thread_id, seq);
-    }
-
-    /// Moves the live counter past a sequence the replay just sent.
-    ///
-    /// Replayed records keep the log's sequence. The counter only numbers
-    /// live events, so it must start after the highest sequence replayed or
-    /// the next live event would reuse one.
-    fn observe_replay(&mut self, thread_id: &str, seq: u64) {
-        let next = self.next_seq.entry(thread_id.to_owned()).or_insert(1);
-        *next = (*next).max(seq.saturating_add(1));
+        let sent = self.sent.entry(thread_id.into()).or_insert(0);
+        *sent = (*sent).max(seq);
     }
 
     /// Registers a session's queue under `thread_id`.
     ///
-    /// Registering a queue for a thread that already had one starts a new
-    /// session under the same name: its sequence continues from the last one
-    /// sent, while the old queue's remaining events are dropped.
+    /// The session's history after the last sequence sent is read from the
+    /// log and goes out first. Registering a queue for a thread that already
+    /// had one replaces it; the sequence cursor carries over, so nothing the
+    /// old queue sent is sent again.
     pub fn add(&mut self, thread_id: impl Into<String>, queue: LinkQueue) {
         let thread_id = thread_id.into();
         self.load_replay(&thread_id);
@@ -180,6 +140,7 @@ impl LinkWriter {
     }
 
     /// How many sessions are registered.
+    #[cfg(test)]
     #[must_use]
     pub fn session_count(&self) -> usize {
         self.queues.len()
@@ -187,149 +148,179 @@ impl LinkWriter {
 
     /// Drains ready queues in round-robin order until all are closed.
     ///
-    /// A closed queue with no events left is removed from the rotation. A
-    /// sink failure is returned to the caller so the head can report the
-    /// link instead of silently losing frames. A session's recorded history
-    /// is sent before its queued events, both through one sequence counter.
+    /// # Errors
+    ///
+    /// Returns the reason a frame could not be written.
+    #[cfg(test)]
+    pub async fn run(&mut self, sink: &mut dyn FrameSink) -> Result<(), String> {
+        self.run_with(sink, None).await
+    }
+
+    /// Drains ready queues and also accepts sessions added while it runs.
+    ///
+    /// A node link starts with the sessions already running and gains one
+    /// each time the head starts another. The receiver carries those queues
+    /// to the same writer, so no second task ever writes a frame. A closed
+    /// queue with nothing left to send leaves the rotation. A sink failure is
+    /// returned so the caller can report the link instead of losing frames.
     ///
     /// # Errors
     ///
     /// Returns the reason a frame could not be written.
-    pub async fn run(&mut self, sink: &mut dyn FrameSink) -> Result<(), String> {
+    pub async fn run_with(
+        &mut self,
+        sink: &mut dyn FrameSink,
+        commands: Option<&mut UnboundedReceiver<(String, LinkQueue)>>,
+    ) -> Result<(), String> {
+        let mut commands = commands;
         loop {
+            if let Some(receiver) = commands.as_deref_mut() {
+                while let Ok((thread_id, queue)) = receiver.try_recv() {
+                    self.add(thread_id, queue);
+                }
+            }
             let ids: Vec<String> = self.queues.keys().cloned().collect();
             let mut sent_any = false;
             for thread_id in ids {
-                sent_any |= self.drain_replay(&thread_id, sink)?;
-                let Some(queue) = self.queues.get(&thread_id).cloned() else {
-                    continue;
-                };
-                if queue.is_empty() {
-                    if queue.is_closed() {
-                        self.finish_session(&thread_id);
-                    }
-                    continue;
-                }
-                sent_any = true;
-                for event in queue.drain_up_to(self.batch) {
-                    let was_upload = matches!(event, SessionEvent::Upload { .. });
-                    self.send_event(&thread_id, event, sink)?;
-                    self.observe_live(&thread_id);
-                    if was_upload {
-                        self.send_attachment_pair(&thread_id, &queue, sink)?;
-                    }
-                }
-                if queue.is_closed() && queue.is_empty() {
-                    self.finish_session(&thread_id);
-                }
+                sent_any |= self.serve(&thread_id, sink)?;
             }
             if self.queues.is_empty() {
-                return Ok(());
+                let Some(receiver) = commands.as_deref_mut() else {
+                    return Ok(());
+                };
+                match receiver.recv().await {
+                    Some((thread_id, queue)) => self.add(thread_id, queue),
+                    None => return Ok(()),
+                }
+                continue;
             }
             if sent_any {
                 tokio::task::yield_now().await;
+            } else if let Some(receiver) = commands.as_deref_mut() {
+                let wake = {
+                    let waiting = self.wait_for_work();
+                    tokio::pin!(waiting);
+                    tokio::select! {
+                        () = &mut waiting => None,
+                        command = receiver.recv() => command,
+                    }
+                };
+                if let Some((thread_id, queue)) = wake {
+                    self.add(thread_id, queue);
+                }
             } else {
                 self.wait_for_work().await;
             }
         }
     }
 
-    /// Sends one event as a sequenced frame for `thread_id`.
+    /// Gives one session its turn, and reports whether anything was sent.
+    fn serve(&mut self, thread_id: &str, sink: &mut dyn FrameSink) -> Result<bool, String> {
+        let Some(queue) = self.queues.get(thread_id).cloned() else {
+            return Ok(false);
+        };
+        if queue.take_behind() {
+            let _ = queue.drain();
+            self.load_replay(thread_id);
+        }
+        if self.pending_replay.contains_key(thread_id) {
+            return self.send_replay(thread_id, sink);
+        }
+        let mut sent_any = false;
+        for (seq, event) in queue.drain_up_to(self.batch) {
+            sent_any |= self.send_event(thread_id, seq, event, sink)?;
+        }
+        if queue.is_closed() && queue.is_empty() {
+            self.queues.remove(thread_id);
+        }
+        Ok(sent_any)
+    }
+
+    /// Sends one batch of a session's history, in log order.
+    ///
+    /// A record past the next sequence the head expects means the log no
+    /// longer holds what lies between, so that range goes out as a gap first.
+    /// The head then knows the hole is real rather than waiting for it.
+    fn send_replay(&mut self, thread_id: &str, sink: &mut dyn FrameSink) -> Result<bool, String> {
+        let mut due = Vec::new();
+        if let Some(pending) = self.pending_replay.get_mut(thread_id) {
+            let count = self.batch.min(pending.len());
+            due.extend(pending.drain(..count));
+            if pending.is_empty() {
+                self.pending_replay.remove(thread_id);
+            }
+        }
+        let mut sent_any = false;
+        for record in &due {
+            let expected = self.last_sent(thread_id) + 1;
+            if record.seq > expected {
+                sink.send(Frame::Gap {
+                    version: FRAME_VERSION,
+                    thread_id: thread_id.to_owned(),
+                    from_seq: expected,
+                    to_seq: record.seq - 1,
+                    reason: GapReason::NotHeld,
+                })?;
+                sent_any = true;
+            }
+            sent_any |= self.send_record(thread_id, record, sink)?;
+        }
+        Ok(sent_any || !due.is_empty())
+    }
+
+    /// The last sequence sent for a session on this link.
+    fn last_sent(&self, thread_id: &str) -> u64 {
+        self.sent.get(thread_id).copied().unwrap_or(0)
+    }
+
+    /// Sends one live event unless its sequence already went out.
     fn send_event(
         &mut self,
         thread_id: &str,
+        seq: u64,
         event: SessionEvent,
         sink: &mut dyn FrameSink,
-    ) -> Result<(), String> {
-        let seq = self.next_seq.entry(thread_id.to_owned()).or_insert(1);
-        let frame = Frame::Event {
+    ) -> Result<bool, String> {
+        if seq <= self.last_sent(thread_id) {
+            return Ok(false);
+        }
+        sink.send(Frame::Event {
             version: FRAME_VERSION,
             thread_id: thread_id.to_owned(),
-            seq: *seq,
+            seq,
             event,
-        };
-        *seq += 1;
-        sink.send(frame)
+        })?;
+        self.sent.insert(thread_id.to_owned(), seq);
+        Ok(true)
     }
 
-    /// Loads a session's unapplied records from the source when it joins.
+    /// Reads a session's history after the last sequence sent.
     fn load_replay(&mut self, thread_id: &str) {
         let Some(source) = self.replay_source.as_ref() else {
             return;
         };
-        let applied = self.applied_seq.get(thread_id).copied().unwrap_or(0);
-        let from = applied.saturating_add(1).max(1);
-        let records = source.records_from(thread_id, from);
-        self.pending_replay
-            .insert(thread_id.to_owned(), records.into());
-    }
-
-    /// Sends replay due for `thread_id` before or alongside live events.
-    ///
-    /// On the first walk the pending snapshot is sent in front of the queue.
-    /// After that, the [`ReplayQueue`] releases one record per full batch of
-    /// live events. Both paths use [`Self::send_record`], so the sequence
-    /// counter stays shared and ordered.
-    fn drain_replay(&mut self, thread_id: &str, sink: &mut dyn FrameSink) -> Result<bool, String> {
-        if self.pending_replay.contains_key(thread_id) {
-            return self.drain_initial_replay(thread_id, sink);
-        }
-        let Some(replay) = self.replay.get_mut(thread_id) else {
-            return Ok(false);
-        };
-        let due = {
-            let mut due = Vec::new();
-            while let Some(record) = replay.next_replay() {
-                due.push(record);
-            }
-            due
-        };
-        let sent = !due.is_empty();
-        for record in &due {
-            self.send_record(thread_id, record, sink)?;
-        }
-        Ok(sent)
-    }
-
-    /// Sends the initial snapshot and moves the rest into the fairness queue.
-    fn drain_initial_replay(
-        &mut self,
-        thread_id: &str,
-        sink: &mut dyn FrameSink,
-    ) -> Result<bool, String> {
-        let Some(records) = self.pending_replay.remove(thread_id) else {
-            return Ok(false);
-        };
-        let mut replay = ReplayQueue::new(Self::REPLAY_BUDGET);
-        replay.push_back(records);
-        let initial = replay.drain();
-        self.replay.insert(thread_id.to_owned(), replay);
-        for record in &initial {
-            self.send_record(thread_id, record, sink)?;
-        }
-        Ok(true)
-    }
-
-    /// Accounts for one live event against a session's replay fairness.
-    fn observe_live(&mut self, thread_id: &str) {
-        if let Some(replay) = self.replay.get_mut(thread_id) {
-            replay.observe_live();
+        let records = source.records_from(thread_id, self.last_sent(thread_id) + 1);
+        if records.is_empty() {
+            self.pending_replay.remove(thread_id);
+        } else {
+            self.pending_replay
+                .insert(thread_id.to_owned(), records.into());
         }
     }
 
     /// Sends one record with the sequence the log gave it.
     ///
     /// A withdrawal has no event to carry, so it goes out as its own frame
-    /// and the head blanks the matching line. An event frame carries
-    /// `record.seq`, letting the head's applied cursor point into the log
-    /// even when records carry gaps. The live counter moves past each
-    /// replayed sequence so a later live event cannot reuse one.
+    /// and the head blanks the matching line.
     fn send_record(
         &mut self,
         thread_id: &str,
         record: &EventRecord,
         sink: &mut dyn FrameSink,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        if record.seq <= self.last_sent(thread_id) {
+            return Ok(false);
+        }
         let frame = match &record.entry {
             Recorded::Event { event } => Frame::Event {
                 version: FRAME_VERSION,
@@ -343,47 +334,12 @@ impl LinkWriter {
                 message_id: message_id.clone(),
             },
         };
-        self.observe_replay(thread_id, record.seq);
-        sink.send(frame)
+        sink.send(frame)?;
+        self.sent.insert(thread_id.to_owned(), record.seq);
+        Ok(true)
     }
 
-    /// Removes a session from the rotation once its history and queue are done.
-    ///
-    /// The sequence state is per session, so a thread id reused later must
-    /// start from one again rather than inheriting the old session's cursor.
-    fn finish_session(&mut self, thread_id: &str) {
-        let drained = self.replay.get(thread_id).is_none_or(ReplayQueue::is_empty);
-        if drained {
-            self.replay.remove(thread_id);
-            self.pending_replay.remove(thread_id);
-            self.queues.remove(thread_id);
-            self.next_seq.remove(thread_id);
-            self.applied_seq.remove(thread_id);
-        }
-    }
-
-    /// Sends the attachment that follows an upload before any other session.
-    ///
-    /// The fan-out emits an upload and the attachment kept from it as two
-    /// events in that order. A round robin that returned to the other queues
-    /// between them would put a frame where a reader expects the pair.
-    fn send_attachment_pair(
-        &mut self,
-        thread_id: &str,
-        queue: &LinkQueue,
-        sink: &mut dyn FrameSink,
-    ) -> Result<(), String> {
-        if queue.front_is_attachment() {
-            let event = queue
-                .drain_up_to(1)
-                .pop()
-                .expect("the front event is an attachment");
-            self.send_event(thread_id, event, sink)?;
-        }
-        Ok(())
-    }
-
-    /// Waits for an event on any queue, or for a new session to join.
+    /// Waits for work on any queue, or for a new session to join.
     ///
     /// The writer parks here with no lock held, so a session that enqueues
     /// while it waits wakes it without ever waiting on the link itself.

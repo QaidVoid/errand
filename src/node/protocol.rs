@@ -20,6 +20,51 @@ use crate::session::event::SessionEvent;
 /// The version written into every new frame.
 pub const FRAME_VERSION: u8 = 1;
 
+/// One attached file, as metadata the node fetches itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Attachment {
+    /// The chat service's own id for the file.
+    pub id: String,
+    /// The name the sender's file had.
+    pub name: String,
+    /// Where to fetch it from, which the service signs and expires.
+    pub url: String,
+    /// How large the service says it is, in bytes.
+    pub size: u64,
+    /// What the service believes it is, when it says.
+    pub content_type: Option<String>,
+}
+
+/// One message to deliver to an existing session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    /// The message's own id, as the head names it.
+    pub id: String,
+    /// Who sent it.
+    pub author_id: String,
+    /// Their display name, when the head had one.
+    pub author_name: Option<String>,
+    /// What was said.
+    pub content: String,
+    /// Files the message carried, as metadata the node fetches.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+}
+
+/// Why a session was ended from the head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EndCause {
+    /// Somebody stopped the session.
+    Stopped,
+    /// The thread it belonged to was archived or deleted.
+    ThreadArchived,
+    /// The head is shutting down.
+    Shutdown,
+}
+
 /// What a session is started with, as the node needs to see it.
 ///
 /// The provider here is a name the node looks up in its own routes. It is not
@@ -27,14 +72,24 @@ pub const FRAME_VERSION: u8 = 1;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Spec {
-    /// The project the agent works in.
-    pub project: String,
-    /// The model the session asked for.
+    /// The model the session starts on, served by `provider`.
+    ///
+    /// Empty means the node's own default. A model named in the opening
+    /// message wins over this, as it does in a combined daemon.
     pub model: String,
     /// The name of the provider the node must use.
     pub provider: String,
     /// The first thing said to the session.
     pub initial_prompt: String,
+    /// Who asked for the session.
+    #[serde(default)]
+    pub author_id: String,
+    /// Their display name, when the head had one.
+    #[serde(default)]
+    pub author_name: Option<String>,
+    /// Files the opening message carried, as metadata the node fetches.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
 }
 
 /// The capacity a node says it can carry, as plain counts.
@@ -56,13 +111,13 @@ pub struct Limits {
     pub max_queue_length: u32,
 }
 
-/// How much of a session's log the head has not applied yet.
+/// How many of a session's logged events the head has not been sent yet.
 ///
 /// The log numbers its records from one, so a head that has applied one
 /// sequence is behind by every record after it. A head that is ahead of the
 /// node, which a resumed session can make, is never behind.
 #[must_use]
-pub fn bytes_behind(last_seq: u64, applied_seq: u64) -> u64 {
+pub fn events_behind(last_seq: u64, applied_seq: u64) -> u64 {
     last_seq.saturating_sub(applied_seq)
 }
 
@@ -76,23 +131,20 @@ pub enum RejectReason {
     NonProxyEgress,
     /// The node has no room for another session.
     AtCapacity,
+    /// The thread has no live or resumable session.
+    NoSession,
+    /// The session runtime refused for a reason of its own.
+    Refused,
 }
 
 /// Why a range of a session's events cannot be replayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GapReason {
-    /// The log dropped the events to keep under a cap.
-    Cap,
-    /// The events were lost before a restart.
-    Restart,
-    /// An event could not be written to the log.
-    WriteFailure,
-    /// A sequence was recorded as applied before the frame carrying it was delivered.
-    ///
-    /// The node advances the applied sequence before it sends an event, so a
-    /// crash between the two leaves a recorded sequence the head never saw.
-    Unposted,
+    /// The node's log does not hold the events. It dropped them to stay
+    /// under its cap, lost them in a restart, or could not write them; the
+    /// node's own log says which.
+    NotHeld,
 }
 
 /// Why a node is no longer on the link.
@@ -152,6 +204,29 @@ pub fn class_of(event: &SessionEvent) -> SessionViewClass {
     }
 }
 
+/// One model a node serves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServedModel {
+    /// The provider that serves it.
+    pub provider: String,
+    /// The model id, as a session names it.
+    pub id: String,
+}
+
+/// One provider's usage window, as a node last read it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageWindow {
+    /// The provider the window belongs to.
+    pub provider: String,
+    /// How much of the window is spent, 0 to 100, or none when the provider
+    /// has not answered.
+    pub percentage: Option<f64>,
+    /// When the window rolls over, in epoch milliseconds, where known.
+    pub resets_at: Option<i64>,
+}
+
 /// One message on the link between a head and a node.
 ///
 /// The tag names the message and every variant carries its own format
@@ -173,7 +248,36 @@ pub enum Frame {
         /// What the session starts with.
         spec: Spec,
     },
-    /// Refuses a start, with the reason the node found.
+    /// Delivers a message to an existing thread.
+    Deliver {
+        /// The format version of this frame.
+        version: u8,
+        /// The thread the message belongs to.
+        thread_id: String,
+        /// What to deliver.
+        message: Message,
+    },
+    /// Ends a thread's session.
+    End {
+        /// The format version of this frame.
+        version: u8,
+        /// The thread whose session ends.
+        thread_id: String,
+        /// Why it ended.
+        reason: EndCause,
+    },
+    /// Accepts a start: the thread's session is running on the node.
+    ///
+    /// This and [`Frame::Rejected`] are the only answers to a start, and both
+    /// name the thread, so a head with several starts in flight on one link
+    /// knows which one was answered.
+    Started {
+        /// The format version of this frame.
+        version: u8,
+        /// The thread whose session is running.
+        thread_id: String,
+    },
+    /// Refuses a start or a delivery, with the reason the node found.
     Rejected {
         /// The format version of this frame.
         version: u8,
@@ -182,7 +286,7 @@ pub enum Frame {
         /// Why the start was refused.
         reason: RejectReason,
     },
-    /// Announces a node, its nonce, and what the head has applied per session.
+    /// Announces what the head has applied, when a link attaches.
     ///
     /// The map is keyed by thread id and holds the last sequence the head
     /// applied for that session. A node uses it to send only the events a new
@@ -191,8 +295,6 @@ pub enum Frame {
     Hello {
         /// The format version of this frame.
         version: u8,
-        /// The nonce that identifies this node on the link.
-        nonce: String,
         /// The last sequence applied for each thread, keyed by thread id.
         applied_seq: BTreeMap<String, u64>,
     },
@@ -206,20 +308,19 @@ pub enum Frame {
         sessions: u32,
         /// Prompts waiting for a turn.
         queue: u32,
-        /// Sequences the node has that the head has not applied.
-        bytes_behind: u64,
-        /// Invalid chat responses counted on the head.
-        chat_429: u64,
+        /// Logged events the node has not yet sent the head.
+        events_behind: u64,
         /// Provider rate-limit responses counted on the node.
         provider_429: u64,
-        /// Gateway identifies counted on the head.
-        identify_count: u64,
-        /// Forge polls counted on the head.
-        poll_count: u64,
-        /// Forge polls that found no change, counted on the head.
-        not_modified_count: u64,
         /// The node's own admission bounds.
         limits: Limits,
+        /// The models the node serves, for `!model` asked on the head.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        models: Vec<ServedModel>,
+        /// Each provider's usage window as the node last read it, for
+        /// `!usage` asked on the head.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        usage: Vec<UsageWindow>,
     },
     /// Reports a range of sequences that can no longer be replayed.
     Gap {
@@ -242,15 +343,6 @@ pub enum Frame {
         thread_id: String,
         /// The id the chat service gave the message.
         message_id: String,
-    },
-    /// Asks for a session's events from one sequence onwards.
-    Replay {
-        /// The format version of this frame.
-        version: u8,
-        /// The session whose events are wanted.
-        session: String,
-        /// The first sequence to send.
-        from_seq: u64,
     },
     /// Carries one sequenced event from a session.
     Event {

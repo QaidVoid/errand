@@ -1,20 +1,17 @@
 //! Tests for the enqueue-only session view.
 //!
-//! The important property is that a blocked writer cannot delay the session:
-//! a writer that never drains its queue holds the link while `observe` still
-//! hands events over.
+//! The important properties are that a session never waits for the link, and
+//! that the queue numbers events exactly as the session's log does.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tokio::sync::Notify;
-
-use super::{DEFAULT_QUEUE_LIMIT, LinkQueue, LinkView};
+use super::{LinkQueue, LinkView};
 use crate::log::{LogFields, Logger};
 use crate::node::protocol::{SessionViewClass, class_of};
 use crate::session::event::SessionEvent;
-use crate::session::views::{SessionView, ViewFanOut};
+use crate::session::event_log::{EventLog, MemoryFiles};
+use crate::session::views::ViewFanOut;
 
 fn silent() -> Logger {
     Logger::new(LogFields::new(), Arc::new(|_level, _line| {}))
@@ -27,104 +24,65 @@ fn post(text: &str) -> SessionEvent {
     }
 }
 
-struct BlockedWriter {
-    queue: LinkQueue,
-    entered: Arc<Notify>,
-    release: Arc<Notify>,
-    done: Arc<AtomicBool>,
-}
-
-impl BlockedWriter {
-    fn start(mut self) -> tokio::task::JoinHandle<Vec<SessionEvent>> {
-        tokio::spawn(async move {
-            let mut received = Vec::new();
-            self.entered.notify_one();
-            self.release.notified().await;
-            while let Some(event) = self.queue.recv().await {
-                received.push(event);
-                if received.len() == 3 {
-                    break;
-                }
-            }
-            self.done.store(true, Ordering::SeqCst);
-            received
-        })
-    }
+/// A fan-out with a sequenced log held in memory, as a node session has.
+fn logged_fan() -> Arc<ViewFanOut> {
+    let log = EventLog::with_clock(Box::new(MemoryFiles::new()), None, || 0);
+    Arc::new(ViewFanOut::new(silent()).with_event_log(log))
 }
 
 #[tokio::test]
-async fn observe_returns_while_the_writer_is_blocked() {
-    let (view, queue) = LinkView::paired(DEFAULT_QUEUE_LIMIT, usize::MAX);
-    let fan = Arc::new(ViewFanOut::new(silent()));
-    let attached = fan.clone().attach(Arc::new(view)).await;
+async fn a_sent_event_is_queued_with_the_sequence_the_log_gave_it() {
+    let fan = logged_fan();
+    let queue = LinkQueue::new(8);
+    let attached = fan.clone().attach(Arc::new(LinkView::new(&queue))).await;
 
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let done = Arc::new(AtomicBool::new(false));
-    let writer = BlockedWriter {
-        queue,
-        entered: Arc::clone(&entered),
-        release: Arc::clone(&release),
-        done: Arc::clone(&done),
-    }
-    .start();
-    entered.notified().await;
+    fan.send(post("first")).await;
+    fan.send(post("second")).await;
 
-    let observe_post = async {
-        fan.send(post("first")).await;
-        fan.send(post("second")).await;
-        fan.send(post("third")).await;
+    assert_eq!(queue.drain(), vec![(1, post("first")), (2, post("second"))]);
+    attached.detach();
+}
+
+/// The log keeps an upload as itself, and the attachment the fan-out shows
+/// after it is not logged, so the link carries one event under one sequence.
+#[tokio::test]
+async fn an_upload_is_queued_once_under_its_own_sequence() {
+    let fan = logged_fan();
+    let queue = LinkQueue::new(8);
+    let attached = fan.clone().attach(Arc::new(LinkView::new(&queue))).await;
+    let upload = SessionEvent::Upload {
+        name: "file".to_owned(),
+        bytes: vec![1, 2],
+        caption: String::new(),
     };
-    tokio::time::timeout(Duration::from_millis(200), observe_post)
-        .await
-        .expect("send must not wait for the writer");
 
-    assert!(!done.load(Ordering::SeqCst), "the writer is still blocked");
-    release.notify_one();
-    let received = tokio::time::timeout(Duration::from_secs(2), writer)
-        .await
-        .expect("the writer must finish once released")
-        .expect("the writer task must not panic");
-    let texts: Vec<String> = received
-        .iter()
-        .map(|event| match event {
-            SessionEvent::Post { text, .. } => text.clone(),
-            _ => panic!("expected a post"),
-        })
-        .collect();
-    assert_eq!(texts, ["first", "second", "third"]);
+    fan.send(upload.clone()).await;
+    fan.send(post("after")).await;
+
+    assert_eq!(queue.drain(), vec![(1, upload), (2, post("after"))]);
+    attached.detach();
+}
+
+/// History a view is shown when it attaches comes from the log on the link,
+/// so the replay the fan-out gives a new view is not queued again.
+#[tokio::test]
+async fn history_shown_on_attach_is_not_queued() {
+    let fan = logged_fan();
+    fan.send(post("before")).await;
+    let queue = LinkQueue::new(8);
+    let attached = fan.clone().attach(Arc::new(LinkView::new(&queue))).await;
+
+    assert!(queue.is_empty());
+    fan.send(post("after")).await;
+    assert_eq!(queue.drain(), vec![(2, post("after"))]);
     attached.detach();
 }
 
 #[tokio::test]
-async fn observe_clones_the_event_into_the_queue() {
-    let (view, queue) = LinkView::paired(4, usize::MAX);
-    view.observe(&post("held")).await.unwrap();
-    assert_eq!(queue.len(), 1);
-    assert_eq!(queue.drain(), vec![post("held")]);
-    assert!(queue.is_empty());
-}
-
-#[tokio::test]
-async fn a_full_queue_is_reported_without_blocking() {
-    let (view, queue) = LinkView::paired(1, usize::MAX);
-    view.observe(&post("first")).await.unwrap();
-    let second = view.observe(&post("second")).await;
-    assert!(second.is_err());
-    assert_eq!(queue.len(), 1);
-    assert_eq!(queue.overflow_count(), 1);
-    assert!(queue.closed());
-
-    assert_eq!(queue.drain(), vec![post("first")]);
-    assert!(view.observe(&post("third")).await.is_err());
-    assert_eq!(queue.overflow_count(), 2);
-}
-
-#[tokio::test]
 async fn a_full_queue_does_not_delay_the_fan_out() {
-    let (view, queue) = LinkView::paired(1, usize::MAX);
-    let fan = Arc::new(ViewFanOut::new(silent()));
-    let attached = fan.clone().attach(Arc::new(view)).await;
+    let fan = logged_fan();
+    let queue = LinkQueue::new(1);
+    let attached = fan.clone().attach(Arc::new(LinkView::new(&queue))).await;
 
     let sends = async {
         for text in ["one", "two", "three"] {
@@ -134,44 +92,81 @@ async fn a_full_queue_does_not_delay_the_fan_out() {
     tokio::time::timeout(Duration::from_millis(200), sends)
         .await
         .expect("a full queue must never stall the session");
-    assert_eq!(queue.drain(), vec![post("one")]);
+    assert_eq!(queue.drain(), vec![(1, post("one"))]);
     assert_eq!(queue.overflow_count(), 2);
+    assert!(queue.take_behind());
     attached.detach();
 }
 
-#[tokio::test]
-async fn recv_waits_for_an_event_and_wakes_on_arrival() {
-    let (view, mut queue) = LinkView::paired(2, usize::MAX);
-    let sending = tokio::spawn(async move {
-        tokio::task::yield_now().await;
-        view.observe(&post("woken")).await.unwrap();
-    });
-    let received = tokio::time::timeout(Duration::from_secs(2), queue.recv())
-        .await
-        .expect("recv must wake when an event is queued")
-        .expect("a queue with a live sender must not close");
-    assert_eq!(received, post("woken"));
-    sending.await.unwrap();
+#[test]
+fn an_overflowing_live_event_is_dropped_and_counted() {
+    let queue = LinkQueue::new(1);
+    let sender = queue.sender();
+    assert!(sender.try_send(1, post("first")));
+    let live = SessionEvent::Busy { busy: true };
+    assert_eq!(class_of(&live), SessionViewClass::Live);
+
+    assert!(!sender.try_send(2, live));
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue.overflow_count(), 1);
+    assert!(!queue.take_behind(), "a live event is not recovered");
+}
+
+#[test]
+fn an_overflowing_durable_event_marks_the_queue_behind_once() {
+    let queue = LinkQueue::new(1);
+    let sender = queue.sender();
+    assert!(sender.try_send(1, post("first")));
+
+    assert!(!sender.try_send(2, post("second")));
+    assert!(!queue.is_closed(), "the session keeps its queue");
+    assert!(queue.take_behind());
+    assert!(!queue.take_behind(), "taking it clears it");
+}
+
+#[test]
+fn a_byte_bound_is_enforced_independently_of_the_event_count() {
+    let queue = LinkQueue::with_limits(usize::MAX, 200);
+    let sender = queue.sender();
+    assert!(sender.try_send(1, post("small")));
+    assert!(sender.try_send(2, post("small")));
+
+    assert!(!sender.try_send(3, post(&"x".repeat(500))));
+    assert_eq!(queue.len(), 2);
+    assert!(queue.take_behind());
+}
+
+#[test]
+fn a_closed_queue_refuses_without_counting() {
+    let queue = LinkQueue::new(4);
+    let sender = queue.sender();
+    sender.close();
+
+    assert!(!sender.try_send(1, post("late")));
+    assert!(queue.is_closed());
+    assert_eq!(queue.overflow_count(), 0);
 }
 
 #[tokio::test]
-async fn closing_the_queue_ends_recv() {
-    let (_view, mut queue) = LinkView::paired(2, usize::MAX);
-    let go_ahead = Arc::new(Notify::new());
-    let closer_task = {
-        let queue = queue.sender();
-        let signal = Arc::clone(&go_ahead);
-        tokio::spawn(async move {
-            signal.notified().await;
-            queue.close();
-        })
-    };
-    go_ahead.notify_one();
-    let result = tokio::time::timeout(Duration::from_secs(2), queue.recv())
-        .await
-        .expect("recv must wake when the queue closes");
-    assert!(result.is_none());
-    closer_task.await.unwrap();
+async fn ready_wakes_for_an_event_a_backlog_or_a_close() {
+    for wake in ["event", "behind", "close"] {
+        let queue = LinkQueue::with_limits(4, 200);
+        let sender = queue.sender();
+        let waiting = {
+            let queue = queue.clone();
+            tokio::spawn(async move { queue.ready().await })
+        };
+        tokio::task::yield_now().await;
+        match wake {
+            "event" => assert!(sender.try_send(1, post("woken"))),
+            "behind" => assert!(!sender.try_send(1, post(&"x".repeat(500)))),
+            _ => sender.close(),
+        }
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap_or_else(|_| panic!("ready must wake for {wake}"))
+            .expect("the waiting task must not panic");
+    }
 }
 
 fn fixture_usage() -> crate::session::event::SessionUsage {
@@ -361,104 +356,4 @@ fn every_event_variant_has_its_protocol_class() {
     for (index, (event, class)) in table.iter().enumerate() {
         assert_eq!(class_of(event), *class, "{}", named[index]);
     }
-}
-
-#[tokio::test]
-async fn an_overflowing_live_event_is_dropped_and_counted() {
-    let (view, queue) = LinkView::paired(1, usize::MAX);
-    view.observe(&post("first")).await.unwrap();
-    let live = SessionEvent::Busy { busy: true };
-    assert_eq!(class_of(&live), SessionViewClass::Live);
-    view.observe(&live).await.unwrap();
-    assert_eq!(queue.len(), 1);
-    assert_eq!(queue.overflow_count(), 1);
-    assert!(!queue.closed());
-}
-
-#[tokio::test]
-async fn an_overflowing_durable_event_closes_the_queue_for_replay() {
-    let (view, queue) = LinkView::paired(1, usize::MAX);
-    view.observe(&post("first")).await.unwrap();
-    let second = post("second");
-    assert_eq!(class_of(&second), SessionViewClass::Durable);
-    let error = view
-        .observe(&second)
-        .await
-        .expect_err("durable overflow is reported");
-    assert!(error.to_string().contains("replayed"));
-    assert_eq!(queue.len(), 1);
-    assert_eq!(queue.overflow_count(), 1);
-    assert!(queue.closed());
-}
-
-#[tokio::test]
-async fn a_byte_bound_is_enforced_independently_of_the_event_count() {
-    let (view, queue) = LinkView::paired(usize::MAX, 200);
-    let big = post(&"x".repeat(500));
-    assert!(view.observe(&big).await.is_err());
-    assert!(queue.closed());
-    assert_eq!(queue.len(), 0);
-    assert_eq!(queue.overflow_count(), 1);
-}
-
-#[tokio::test]
-async fn a_byte_bound_admits_small_events_until_full() {
-    let (view, queue) = LinkView::paired(usize::MAX, 200);
-    let small = post("small");
-    assert!(view.observe(&small).await.is_ok());
-    assert_eq!(queue.len(), 1);
-    assert!(!queue.closed());
-    assert!(view.observe(&small).await.is_ok());
-    assert_eq!(queue.len(), 2);
-    assert!(!queue.closed());
-    assert_eq!(queue.drain(), vec![small.clone(), small]);
-}
-
-#[tokio::test]
-async fn a_full_queue_does_not_stall_session_fan_out() {
-    let (view, queue) = LinkView::paired(1, usize::MAX);
-    let fan = Arc::new(ViewFanOut::new(silent()));
-    let attached = fan.clone().attach(Arc::new(view)).await;
-    let sends = async {
-        for text in ["one", "two", "three"] {
-            fan.send(post(text)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_millis(200), sends)
-        .await
-        .expect("a full queue must never stall the session");
-    assert_eq!(queue.drain(), vec![post("one")]);
-    assert_eq!(queue.overflow_count(), 2);
-    assert!(queue.closed());
-    attached.detach();
-}
-
-#[tokio::test]
-async fn a_saturated_queue_never_blocks_the_session() {
-    let (view, queue) = LinkView::paired(1, usize::MAX);
-    view.observe(&post("first")).await.unwrap();
-    let durable = post("second");
-    let live = SessionEvent::Busy { busy: true };
-    assert_eq!(class_of(&durable), SessionViewClass::Durable);
-    assert_eq!(class_of(&live), SessionViewClass::Live);
-
-    let closes = async { view.observe(&durable).await };
-    let error = tokio::time::timeout(Duration::from_millis(200), closes)
-        .await
-        .expect("a saturated queue must not block the session")
-        .expect_err("the durable event must report the closed link");
-    assert!(error.to_string().contains("replayed"));
-    assert!(queue.closed());
-    assert_eq!(queue.len(), 1);
-    assert_eq!(queue.overflow_count(), 1);
-
-    let drops = async { view.observe(&live).await };
-    tokio::time::timeout(Duration::from_millis(200), drops)
-        .await
-        .expect("a live event must not block the session")
-        .expect("a live event is dropped, not reported");
-    assert_eq!(queue.len(), 1);
-    assert_eq!(queue.overflow_count(), 2);
-
-    assert_eq!(queue.drain(), vec![post("first")]);
 }

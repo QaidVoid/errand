@@ -26,7 +26,7 @@ use crate::sandbox::backend::{
     CapabilityReport, Orphan, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
 };
 use crate::session::event::{EndReason, NoticeLevel, SessionEvent};
-use crate::session::event_log::{EventLog, RealFiles};
+use crate::session::event_log::{EventLog, EventRecord, RealFiles};
 use crate::session::github::transcript_link;
 use crate::session::ids::{TOKEN_LENGTH, session_token};
 use crate::session::model::{
@@ -473,6 +473,52 @@ impl SessionManager {
             .find(|session| session.id() == session_id)
     }
 
+    /// The recorded events at or after `from_seq` for one thread.
+    ///
+    /// The sequenced log is the durable record a node replays from. A live
+    /// thread's log is read through its fan-out. One whose session has ended
+    /// is read from the log its record names, so a head that was away when
+    /// it ended still sees how it ended.
+    #[must_use]
+    pub fn records_from(&self, thread_id: &str, from_seq: u64) -> Vec<EventRecord> {
+        if let Some(fan_out) = self.fan_out_for(thread_id) {
+            return fan_out.records_from(from_seq);
+        }
+        let state_dir = self
+            .options
+            .registry
+            .lock()
+            .expect("the registry lock")
+            .get(thread_id)
+            .map(|record| record.state_dir.clone());
+        let Some(state_dir) = state_dir else {
+            return Vec::new();
+        };
+        EventLog::new(
+            Box::new(RealFiles::new(record_dir(&state_dir))),
+            Some(self.shared.log.clone()),
+        )
+        .from_seq(from_seq)
+    }
+
+    /// The highest sequence recorded for a live thread, or zero.
+    #[must_use]
+    pub fn last_seq(&self, thread_id: &str) -> u64 {
+        self.fan_out_for(thread_id)
+            .map_or(0, |fan_out| fan_out.last_seq())
+    }
+
+    /// The fan-out a live thread reports through.
+    fn fan_out_for(&self, thread_id: &str) -> Option<Arc<ViewFanOut>> {
+        let session = self.for_thread(thread_id)?;
+        self.state
+            .views
+            .lock()
+            .expect("the views map lock")
+            .get(session.id())
+            .cloned()
+    }
+
     /// Whether a turn is running for the named live session.
     ///
     /// The state lives on the session's fan-out, which the manager already
@@ -563,9 +609,18 @@ impl SessionManager {
     /// on every failure path, so a refused or failed start cannot consume a
     /// slot.
     pub async fn start(&self, message: IncomingMessage) -> StartOutcome {
+        self.start_on(message, None).await
+    }
+
+    /// Starts a session on `model` unless the message names a model itself.
+    ///
+    /// A node uses this for the model the head chose. A model named in the
+    /// opening message still wins, as it does in a combined daemon.
+    pub async fn start_on(&self, message: IncomingMessage, model: Option<String>) -> StartOutcome {
         self.pace_start().await;
         let token = self.next_id();
-        self.launch(token, message, ThreadKind::Created).await
+        self.launch(token, message, ThreadKind::Created, model)
+            .await
     }
 
     /// Starts a session that no message created.
@@ -588,7 +643,7 @@ impl SessionManager {
             from_interface: true,
         };
 
-        self.launch(token, message, ThreadKind::Opened).await
+        self.launch(token, message, ThreadKind::Opened, None).await
     }
 
     /// A model named as `--model` names one, with the provider that serves it.
@@ -687,13 +742,22 @@ impl SessionManager {
         clippy::too_many_lines,
         reason = "one arm per step, in the order the original refuses and reserves"
     )]
-    async fn launch(&self, id: String, message: IncomingMessage, kind: ThreadKind) -> StartOutcome {
+    async fn launch(
+        &self,
+        id: String,
+        message: IncomingMessage,
+        kind: ThreadKind,
+        model: Option<String>,
+    ) -> StartOutcome {
         // The opening message may name the model, because by the time there
         // is a thread to type `!model` in, the session has already started on
         // another. Read before the window is checked: which provider this
         // runs on decides whose window matters, and another provider's being
         // spent is not a reason to refuse work this one can do.
-        let asked = select_model(&message.content);
+        let mut asked = select_model(&message.content);
+        if asked.value.is_none() {
+            asked.value = model;
+        }
         // A name that matches nothing is refused here rather than dropped, so
         // the person is told the model was not found instead of finding out
         // from a turn that fails at the provider after a sandbox has started.

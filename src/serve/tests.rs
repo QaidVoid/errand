@@ -12,10 +12,10 @@ use serenity::model::id::ChannelId;
 
 use super::{
     BoxedGateRead, NO_CHAT_REPLY, addressed, answer_in, brokerable_providers,
-    brokering_credential_names, check_no_provider_credentials, check_provider_names, due_providers,
-    fixed_until_restart, host_of, looks_like_credential_var, next_wake, provider_upstreams,
-    read_usage, rebuild_catalog, refusal, refuse_gateway_budget, reload_launch_settings,
-    reply_callbacks, reply_to, usage_sources,
+    brokering_credential_names, check_fleet_identity_files, check_no_provider_credentials,
+    check_provider_names, due_providers, fixed_until_restart, host_of, identity_file_problem,
+    looks_like_credential_var, next_wake, provider_upstreams, read_usage, rebuild_catalog, refusal,
+    refuse_gateway_budget, reload_launch_settings, reply_callbacks, reply_to, usage_sources,
 };
 use crate::chat::gateway_budget::Refusal;
 use crate::config::schema::Role;
@@ -220,7 +220,67 @@ fn head_config() -> crate::config::schema::Config {
     .expect("a head with no credential resolves")
 }
 
-/// A file that names no role is the single daemon existing deployments run:
+/// A head refuses to start when a configured node's identity file is missing,
+/// naming the node and the path rather than failing when the first session is
+/// placed.
+#[test]
+fn a_head_refuses_a_missing_identity_file() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let missing = dir.path().join("id_ed25519");
+    let config = validate_config(&json!({
+        "role": "head",
+        "fleet": {
+            "epoch": 1,
+            "nodes": [{
+                "name": "build-1",
+                "address": "ssh://build.example",
+                "identityFile": missing.display().to_string(),
+                "limits": {},
+            }],
+        },
+        "chat": { "token": "chat-token", "channelId": "c", "allowedUserIds": ["u"] },
+        "agent": {
+            "provider": "gateway",
+            "providers": {
+                "gateway": {
+                    "baseUrl": "https://gateway.example/v1",
+                    "models": [{ "id": "m" }],
+                },
+            },
+        },
+        "projectRoot": "/tmp/p",
+        "stateDir": "/tmp/s",
+    }))
+    .expect("a head with a fleet resolves");
+    let log = Logger::new(LogFields::new(), Arc::new(|_level, _line| {}));
+
+    assert!(matches!(
+        check_fleet_identity_files(&config, &log),
+        Err(crate::serve::Exit::Refused)
+    ));
+}
+
+/// An identity file readable by group or others is refused, and one only its
+/// owner can read is accepted.
+#[cfg(unix)]
+#[test]
+fn an_identity_file_must_be_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let key = dir.path().join("id_ed25519");
+    std::fs::write(&key, "private key").expect("the key file");
+    let shown = key.display().to_string();
+
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644))
+        .expect("the shared mode");
+    assert!(identity_file_problem(&shown).is_err());
+
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))
+        .expect("the private mode");
+    assert!(identity_file_problem(&shown).is_ok());
+}
+
 /// it holds chat and the provider keys together, so the head's refusal must
 /// not apply to it.
 #[test]

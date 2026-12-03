@@ -11,20 +11,16 @@ use crate::session::event::{
 };
 
 /// Placeholder values carrying the markers the link must never see.
-const MARKERS: [&str; 5] = [
-    "secret-token",
-    "sk-key",
-    "https://",
-    "authorization",
-    "egress",
-];
+const MARKERS: [&str; 4] = ["secret-token", "sk-key", "authorization", "egress"];
 
 fn spec() -> Spec {
     Spec {
-        project: "project".to_owned(),
         model: "model".to_owned(),
         provider: "provider".to_owned(),
         initial_prompt: "prompt".to_owned(),
+        author_id: "owner".to_owned(),
+        author_name: Some("OctoCat".to_owned()),
+        attachments: Vec::new(),
     }
 }
 
@@ -186,14 +182,39 @@ fn frames() -> Vec<Frame> {
             thread_id: "thread".to_owned(),
             spec: spec(),
         },
+        Frame::Started {
+            version: FRAME_VERSION,
+            thread_id: "thread".to_owned(),
+        },
         Frame::Rejected {
             version: FRAME_VERSION,
             thread_id: "thread".to_owned(),
             reason: super::RejectReason::UnknownProvider,
         },
+        Frame::Deliver {
+            version: FRAME_VERSION,
+            thread_id: "thread".to_owned(),
+            message: super::Message {
+                id: "message".to_owned(),
+                author_id: "owner".to_owned(),
+                author_name: Some("OctoCat".to_owned()),
+                content: "again".to_owned(),
+                attachments: vec![super::Attachment {
+                    id: "file".to_owned(),
+                    name: "note.txt".to_owned(),
+                    url: "https://cdn.example/note.txt".to_owned(),
+                    size: 4,
+                    content_type: Some("text/plain".to_owned()),
+                }],
+            },
+        },
+        Frame::End {
+            version: FRAME_VERSION,
+            thread_id: "thread".to_owned(),
+            reason: super::EndCause::ThreadArchived,
+        },
         Frame::Hello {
             version: FRAME_VERSION,
-            nonce: "nonce".to_owned(),
             applied_seq: BTreeMap::from([("thread".to_owned(), 7)]),
         },
         Frame::Heartbeat {
@@ -201,30 +222,23 @@ fn frames() -> Vec<Frame> {
             node: "node".to_owned(),
             sessions: 1,
             queue: 2,
-            bytes_behind: 3,
-            chat_429: 4,
+            events_behind: 3,
             provider_429: 5,
-            identify_count: 6,
-            poll_count: 7,
-            not_modified_count: 8,
             limits: limits(),
+            models: Vec::new(),
+            usage: Vec::new(),
         },
         Frame::Gap {
             version: FRAME_VERSION,
             thread_id: "thread".to_owned(),
             from_seq: 1,
             to_seq: 2,
-            reason: super::GapReason::Cap,
+            reason: super::GapReason::NotHeld,
         },
         Frame::Withdraw {
             version: FRAME_VERSION,
             thread_id: "thread".to_owned(),
             message_id: "message".to_owned(),
-        },
-        Frame::Replay {
-            version: FRAME_VERSION,
-            session: "thread".to_owned(),
-            from_seq: 1,
         },
         Frame::Event {
             version: FRAME_VERSION,
@@ -249,20 +263,24 @@ fn allowed_keys() -> &'static [&'static str] {
         "type",
         "version",
         "threadId",
-        "session",
         "spec",
-        "project",
         "model",
         "provider",
         "initialPrompt",
+        "authorId",
+        "authorName",
+        "attachments",
+        "content",
+        "contentType",
+        "url",
+        "message",
         "reason",
-        "nonce",
         "appliedSeq",
         "thread",
         "node",
         "sessions",
         "queue",
-        "bytesBehind",
+        "eventsBehind",
         "chat429",
         "provider429",
         "identifyCount",
@@ -383,8 +401,7 @@ fn no_frame_can_carry_a_secret_or_a_route() {
                 || key.eq_ignore_ascii_case("mode")
                 || key.contains("credential")
                 || key.contains("token")
-                || key.contains("header")
-                || key.contains("url")),
+                || key.contains("header")),
             "a frame exposed a route or egress setting: {bytes}"
         );
     }
@@ -469,7 +486,6 @@ fn hello_carries_one_applied_sequence_per_session() {
     let applied_seq = BTreeMap::from([("alpha".to_owned(), 3), ("beta".to_owned(), 9)]);
     let frame = Frame::Hello {
         version: FRAME_VERSION,
-        nonce: "nonce".to_owned(),
         applied_seq: applied_seq.clone(),
     };
     let bytes = serde_json::to_string(&frame).expect("the frame serializes");
@@ -486,26 +502,13 @@ fn hello_carries_one_applied_sequence_per_session() {
 }
 
 #[test]
-fn a_replay_asks_for_one_session_by_name() {
-    let frame = Frame::Replay {
-        version: FRAME_VERSION,
-        session: "thread-7".to_owned(),
-        from_seq: 42,
-    };
-    let value = serde_json::to_value(&frame).expect("the frame serializes");
-    assert_eq!(value["session"], "thread-7");
-    assert_eq!(value["fromSeq"], 42);
-    assert!(value.get("threadId").is_none());
-}
-
-#[test]
-fn an_unposted_gap_names_the_range_the_head_must_skip() {
+fn a_gap_names_the_range_the_head_must_skip() {
     let frame = Frame::Gap {
         version: FRAME_VERSION,
         thread_id: "thread-1".to_owned(),
         from_seq: 4,
         to_seq: 6,
-        reason: super::GapReason::Unposted,
+        reason: super::GapReason::NotHeld,
     };
     let bytes = serde_json::to_string(&frame).expect("the gap serializes");
     let back: Frame = serde_json::from_str(&bytes).expect("the gap deserializes");
@@ -513,7 +516,7 @@ fn an_unposted_gap_names_the_range_the_head_must_skip() {
     let value: Value = serde_json::from_str(&bytes).expect("the gap is JSON");
     assert_eq!(value["fromSeq"], 4);
     assert_eq!(value["toSeq"], 6);
-    assert_eq!(value["reason"], "unposted");
+    assert_eq!(value["reason"], "notHeld");
 }
 
 #[test]
@@ -539,4 +542,30 @@ fn a_card_is_still_only_event_data() {
     for marker in MARKERS {
         assert!(!bytes.contains(marker), "a frame exposed {marker}: {bytes}");
     }
+}
+
+/// A heartbeat with no models and no usage leaves both keys out, and one
+/// without them reads back as empty, so an idle node's heartbeat stays small.
+#[test]
+fn a_heartbeat_without_models_or_usage_omits_them() {
+    let frame = Frame::Heartbeat {
+        version: FRAME_VERSION,
+        node: "node-1".to_owned(),
+        sessions: 0,
+        queue: 0,
+        events_behind: 0,
+        provider_429: 0,
+        limits: Limits {
+            max_concurrent_turns: 1,
+            max_live_sessions: 1,
+            max_queue_length: 1,
+        },
+        models: Vec::new(),
+        usage: Vec::new(),
+    };
+    let value = serde_json::to_value(&frame).expect("the frame serializes");
+    assert!(value.get("models").is_none());
+    assert!(value.get("usage").is_none());
+    let back: Frame = serde_json::from_value(value).expect("the frame reads back");
+    assert_eq!(back, frame);
 }

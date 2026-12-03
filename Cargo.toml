@@ -24,7 +24,7 @@ getrandom = "0.4.3"
 http = "1.5.0"
 jiff = "1.0.3"
 jsonc-parser = { version = "0.34.0", features = ["serde"] }
-nix = { version = "0.32.0", features = ["signal", "process", "fs"] }
+nix = { version = "0.32.0", features = ["signal", "process", "fs", "socket", "user"] }
 reqwest = { version = "0.13.5", features = ["form", "json", "stream"] }
 ring = "0.17"
 rusqlite = { version = "0.43.0", features = ["bundled"] }

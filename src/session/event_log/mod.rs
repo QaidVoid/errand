@@ -25,7 +25,6 @@
 
 #[cfg(test)]
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::io;
 use std::path::PathBuf;
 
@@ -95,91 +94,6 @@ impl From<u64> for Seq {
 impl From<Seq> for u64 {
     fn from(seq: Seq) -> Self {
         seq.0
-    }
-}
-
-/// A queue of records waiting to be replayed, with a fixed fairness budget.
-///
-/// Live events and replayed history share the same delivery path. If replay
-/// could emit without limit, a session with a long log would keep the path
-/// busy and starve new events. This queue lets replay send at most one record
-/// for every [`Self::budget`] live events delivered: each live event adds one
-/// credit up to the budget, and one replay record spends a credit. The head
-/// therefore always makes progress through history while live events keep
-/// their priority. A budget of `n` means one replay record per `n` live
-/// events.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ReplayQueue {
-    pending: VecDeque<EventRecord>,
-    budget: u32,
-    credits: u32,
-}
-
-impl ReplayQueue {
-    /// A queue that sends one replay record per `budget` live events.
-    ///
-    /// A budget of zero would never spend a credit, so it reads as one.
-    #[must_use]
-    pub fn new(budget: u32) -> Self {
-        Self {
-            pending: VecDeque::new(),
-            budget: budget.max(1),
-            credits: 0,
-        }
-    }
-
-    /// How many live events are needed for one replay record.
-    #[must_use]
-    pub const fn budget(&self) -> u32 {
-        self.budget
-    }
-
-    /// How many replay records are waiting.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.pending.len()
-    }
-
-    /// Whether no replay records are waiting.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.pending.is_empty()
-    }
-
-    /// Takes every waiting record in sequence order, leaving the queue empty.
-    ///
-    /// A writer uses this to send a session's initial history in front of
-    /// its live events before fairness credits begin to apply.
-    #[must_use]
-    pub fn drain(&mut self) -> Vec<EventRecord> {
-        std::mem::take(&mut self.pending).into()
-    }
-
-    /// Adds records to the back of the replay queue, in order.
-    pub fn push_back(&mut self, records: impl IntoIterator<Item = EventRecord>) {
-        self.pending.extend(records);
-    }
-
-    /// Accounts for one live event, adding one credit up to the budget.
-    pub fn observe_live(&mut self) {
-        if self.credits < self.budget {
-            self.credits += 1;
-        }
-    }
-
-    /// Takes the next replay record when a full batch of live events has
-    /// arrived.
-    ///
-    /// Live events come first: until [`Self::budget`] of them are observed
-    /// this returns `None` even when records are waiting, so replay cannot
-    /// crowd out new events. One record is released per full batch.
-    pub fn next_replay(&mut self) -> Option<EventRecord> {
-        if self.credits < self.budget {
-            return None;
-        }
-        let record = self.pending.pop_front()?;
-        self.credits = 0;
-        Some(record)
     }
 }
 

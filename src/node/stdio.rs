@@ -5,15 +5,23 @@
 //! a frame. The reader and writer are injected, which lets a test drive the
 //! bridge with memory buffers instead of a process or a socket.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
-use crate::log::{LogFields, LogLevel, Logger, Sink, stderr_sink};
 use crate::node::protocol::Frame;
+
+/// The longest line read as one frame.
+///
+/// A frame from the other end of the link is not trusted to be short. An
+/// upload's bytes travel as a JSON array of numbers, up to four bytes per
+/// byte, so this leaves room for one well above the default upload limit
+/// while still bounding what a broken peer can make the reader hold.
+pub const MAX_FRAME_BYTES: u64 = 256 * 1024 * 1024;
 
 /// A framed link over a line-oriented reader and writer.
 pub struct StdioLink<R, W> {
     reader: R,
     writer: W,
+    limit: u64,
 }
 
 impl<R, W> StdioLink<R, W>
@@ -23,7 +31,19 @@ where
 {
     /// Wraps the streams the link reads frames from and writes frames to.
     pub fn new(reader: R, writer: W) -> Self {
-        Self { reader, writer }
+        Self {
+            reader,
+            writer,
+            limit: MAX_FRAME_BYTES,
+        }
+    }
+
+    /// The same link with a smaller frame limit, so a test need not send
+    /// hundreds of megabytes to reach it.
+    #[cfg(test)]
+    pub fn with_limit(mut self, limit: u64) -> Self {
+        self.limit = limit;
+        self
     }
 
     /// Writes one frame as a single line and flushes it before returning.
@@ -50,17 +70,24 @@ where
     ///
     /// # Errors
     ///
-    /// Returns the error from reading a line or from deserializing a frame.
+    /// Returns the error from reading a line or from deserializing a frame,
+    /// or says the line was longer than a frame may be.
     pub fn read_frame(&mut self) -> Result<Frame, String> {
         let mut line = String::new();
         loop {
             line.clear();
-            let count = self
-                .reader
+            let count = (&mut self.reader)
+                .take(self.limit + 1)
                 .read_line(&mut line)
                 .map_err(|error| error.to_string())?;
             if count == 0 {
                 return Err("the frame stream ended before a frame arrived".to_owned());
+            }
+            if count as u64 > self.limit {
+                return Err(format!(
+                    "a frame was longer than {} bytes, so the link was closed",
+                    self.limit
+                ));
             }
             if !line.trim().is_empty() {
                 break;
@@ -68,42 +95,6 @@ where
         }
         serde_json::from_str(line.trim()).map_err(|error| error.to_string())
     }
-}
-
-/// Builds the logger a node uses while its stdout carries frames.
-///
-/// The sink is injected so a test can read the lines instead of a stream.
-pub fn frame_logger(max: LogLevel, sink: Sink) -> Logger {
-    Logger::new(LogFields::new(), sink).up_to(max)
-}
-
-/// Checks that a logger writes every level to the stderr sink.
-///
-/// The check runs before the bridge starts, so a logger that would put a line
-/// on stdout is refused before it can corrupt a frame. A test can pass a
-/// logger bound to an injected sink and check that no line reaches the frame
-/// writer.
-///
-/// # Errors
-///
-/// Returns the reason the logger cannot keep the frame stream clean.
-pub fn check_frame_stream(max: LogLevel, log: &Logger) -> Result<(), String> {
-    if !log.uses_sink(&stderr_sink()) {
-        return Err("the node logger does not write to stderr".to_owned());
-    }
-    for level in [
-        LogLevel::Error,
-        LogLevel::Warn,
-        LogLevel::Info,
-        LogLevel::Debug,
-        LogLevel::Trace,
-        LogLevel::Wire,
-    ] {
-        if level <= max && !log.enabled(level) {
-            return Err(format!("the logger refuses {level:?} lines"));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

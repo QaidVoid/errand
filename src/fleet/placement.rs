@@ -1,13 +1,12 @@
-//! Static placement of a session onto a configured node.
+//! The fleet's nodes, their capacity, and the channel a head opens to one.
 //!
 //! The configured list is the whole candidate set. A head walks it in order
-//! and asks each node to admit the start: the node is the final admitter, so a
+//! and asks each node to admit a start: the node is the final admitter, so a
 //! cap or an unknown route the head knows nothing about still decides the
-//! placement. A refusal moves on to the next node, and the last refusal is
-//! what the caller sees when none admits. No node is tried twice and nothing
-//! is placed on a node that was not configured.
+//! placement. No node is tried twice and nothing is placed on a node that was
+//! not configured.
 //!
-//! Before a node is dialled, the head checks the node's own advertised caps
+//! Before a node is asked, the head checks the node's own advertised caps
 //! and the fleet's summed cap. A node with no room is skipped as if it had
 //! refused, so no link is opened for a start that cannot be admitted. The
 //! slots are held until the session's reservation is released.
@@ -17,22 +16,22 @@ use std::fmt;
 use std::sync::Mutex;
 
 use crate::config::schema::FleetConfig;
-use crate::log::{LogValue, Logger, fields};
-use crate::node::protocol::{FRAME_VERSION, Frame, Limits, RejectReason, Spec};
+use crate::node::protocol::{Frame, Limits, RejectReason};
 
 /// One configured node a head may try, with what it advertises.
 ///
-/// The address and key name the link the dial opens. The limits are the
-/// node's own account of its admission bounds, kept here so a later cap check
-/// can read them before a node answers. The key is never put in a frame.
+/// The address and identity file name the link the dial opens. The limits are
+/// the node's own account of its admission bounds, kept here so a later cap
+/// check can read them before a node answers. The identity file is never put
+/// in a frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfiguredNode {
     /// The node's configured name, reported with a refusal.
     pub name: String,
     /// Where the head reaches the node.
     pub address: String,
-    /// The key authenticating this node to the head.
-    pub key: String,
+    /// The head's private key for this node, used by `ssh -i`.
+    pub identity_file: String,
     /// The admission bounds the node advertises.
     pub limits: Limits,
 }
@@ -223,59 +222,48 @@ impl Capacity {
     }
 }
 
-/// Opens one framed link to a configured node.
+/// Opens one framed channel to a configured node.
 ///
-/// The production adapter wraps the node's ssh runner and announces the
-/// head's identity before the start is sent. A test returns fake sessions
-/// driven by a scripted first frame, so placement needs no real `ssh` process.
+/// The production adapter starts the node's ssh relay. A test returns an
+/// in-memory channel, so the head needs no real `ssh` process. The head says
+/// `Hello` itself once the channel is open.
 pub trait Dial: Send + Sync {
-    /// Opens and identifies a link to the named node.
+    /// Opens a channel to the named node.
     ///
     /// # Errors
     ///
-    /// Returns the reason the link could not be opened or identified.
-    fn dial(&self, node: &ConfiguredNode) -> Result<Box<dyn SessionLink>, String>;
+    /// Returns the reason the channel could not be opened.
+    fn dial(&self, node: &ConfiguredNode) -> Result<Channel, String>;
 }
 
-impl<D: Dial + ?Sized> Dial for &D {
-    fn dial(&self, node: &ConfiguredNode) -> Result<Box<dyn SessionLink>, String> {
-        (**self).dial(node)
-    }
+/// The two halves of one open channel to a node.
+pub struct Channel {
+    /// Where the head writes frames.
+    pub writer: Box<dyn FrameWriter>,
+    /// Where the head reads the node's frames.
+    pub reader: Box<dyn FrameReader>,
+    /// Ends the channel, so a read or write blocked on it returns.
+    pub stop: crate::node::ssh::Stop,
 }
 
-/// The send and receive half of one open node link.
-///
-/// Only the first answer to a `Start` is needed here; the session stays open
-/// with the placed session so the rest of the conversation can continue on
-/// it. This keeps the head's view of a link independent of the transport.
-pub trait SessionLink: Send {
-    /// Sends the head's identity and the start request on this link.
+/// The write half of a node channel.
+pub trait FrameWriter: Send {
+    /// Writes one frame to the node.
     ///
     /// # Errors
     ///
-    /// Returns the reason a frame could not be written.
-    fn start(&mut self, thread: &str, spec: &Spec) -> Result<(), String>;
+    /// Returns the reason the frame could not be written.
+    fn write(&mut self, frame: &Frame) -> Result<(), String>;
+}
 
-    /// Reads the node's first answer to the start request.
+/// The read half of a node channel, owned by the task that reads it.
+pub trait FrameReader: Send {
+    /// Reads one frame from the node.
     ///
     /// # Errors
     ///
     /// Returns the reason no frame could be read.
-    fn reply(&mut self) -> Result<Frame, String>;
-}
-
-/// A session handed to a node that admitted it.
-///
-/// The returned link stays open on the admitting node so the head can carry
-/// on the conversation from the frame the node first answered with.
-#[must_use]
-pub struct Placed {
-    /// The configured node that admitted the start.
-    pub node: String,
-    /// The open link to the admitted session.
-    pub session: Box<dyn SessionLink>,
-    /// The capacity held by this session until it ends.
-    pub reservation: Reservation,
+    fn read(&mut self) -> Result<Frame, String>;
 }
 
 /// Why no node took a session.
@@ -283,22 +271,24 @@ pub struct Placed {
 pub enum PlacementFailure {
     /// No nodes are configured, so there is nothing to try.
     NoNodes,
-    /// Every configured node refused the start.
-    ///
-    /// The reason and name are the last node's, the most recent account of
-    /// why the session could not be placed.
-    AllRejected {
+    /// Every node that was tried refused, and this was the last refusal.
+    Rejected {
         /// The name of the last node that refused.
         node: String,
-        /// Why the last node refused.
+        /// Why it refused.
         reason: RejectReason,
     },
-    /// A node's link could not be opened or used.
+    /// The last node tried could not be reached.
     LinkFailed {
         /// The name of the node whose link failed.
         node: String,
         /// What the link reported.
         detail: String,
+    },
+    /// The last node tried did not answer the start in time.
+    NoAnswer {
+        /// The name of the node that stayed silent.
+        node: String,
     },
 }
 
@@ -306,43 +296,46 @@ impl fmt::Display for PlacementFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoNodes => write!(f, "no nodes are configured for placement"),
-            Self::AllRejected { node, reason } => {
+            Self::Rejected { node, reason } => {
                 write!(
                     f,
-                    "every node refused the session; last from {node}: {reason:?}"
+                    "no node took the session; the last, {node}, refused: {reason:?}"
                 )
             }
-            Self::LinkFailed { node, detail } => write!(f, "the link to {node} failed: {detail}"),
+            Self::LinkFailed { node, detail } => write!(
+                f,
+                "no node took the session; the last, {node}, could not be reached: {detail}"
+            ),
+            Self::NoAnswer { node } => write!(
+                f,
+                "no node took the session; the last, {node}, did not answer in time"
+            ),
         }
     }
 }
 
 impl std::error::Error for PlacementFailure {}
 
-/// Places sessions on the nodes of one fleet, in configured order.
+/// The nodes of one fleet, in the order a start tries them, and their capacity.
 ///
-/// [`Placer::place`] dials each node, sends the start, and reads the first
-/// frame. A `Rejected` frame records that node's reason and moves on. The
-/// first other frame admits the session; the session is returned still open
-/// on that node. When every node refuses, the last reason is reported.
-pub struct Placer<D: Dial> {
+/// The configured list is the whole candidate set. The head walks it in order
+/// and asks each node with room to admit the start.
+pub struct Placer {
     nodes: Vec<ConfiguredNode>,
     capacity: Capacity,
-    dial: D,
-    log: Logger,
 }
 
-impl<D: Dial> Placer<D> {
-    /// Builds a placer from a fleet section and an injected dial.
+impl Placer {
+    /// Builds a placer from a fleet section.
     #[must_use]
-    pub fn new(fleet: Option<&FleetConfig>, dial: D, log: Logger) -> Self {
+    pub fn new(fleet: Option<&FleetConfig>) -> Self {
         let nodes: Vec<ConfiguredNode> = fleet
             .into_iter()
             .flat_map(|fleet| fleet.nodes.iter())
             .map(|node| ConfiguredNode {
                 name: node.name.clone(),
                 address: node.address.clone(),
-                key: node.key.clone(),
+                identity_file: node.identity_file.clone(),
                 limits: Limits {
                     max_concurrent_turns: node.limits.max_concurrent_turns,
                     max_live_sessions: node.limits.max_live_sessions,
@@ -351,12 +344,7 @@ impl<D: Dial> Placer<D> {
             })
             .collect();
         let capacity = Capacity::new(&nodes);
-        Self {
-            nodes,
-            capacity,
-            dial,
-            log,
-        }
+        Self { nodes, capacity }
     }
 
     /// The configured nodes, in the order they are tried.
@@ -365,129 +353,16 @@ impl<D: Dial> Placer<D> {
         &self.nodes
     }
 
+    /// The configured node with this name.
+    #[must_use]
+    pub fn node(&self, name: &str) -> Option<&ConfiguredNode> {
+        self.nodes.iter().find(|node| node.name == name)
+    }
+
     /// The capacity tracker for this fleet.
     #[must_use]
     pub fn capacity(&self) -> &Capacity {
         &self.capacity
-    }
-
-    /// Advertises new bounds for a node, reflected on the next Start.
-    ///
-    /// The node's own cap changes at once and the next placement sees it.
-    /// The fleet cap stays the sum made at enrolment. Returns false when no
-    /// enrolled node has that name.
-    pub fn advertise(&mut self, node: &str, limits: Limits) -> bool {
-        let known = self.capacity.set_limits(node, limits);
-        if known && let Some(entry) = self.nodes.iter_mut().find(|entry| entry.name == node) {
-            entry.limits = limits;
-        }
-        known
-    }
-
-    /// Returns the capacity a placed session holds, once it ends.
-    pub fn release(&self, reservation: &Reservation) {
-        self.capacity.release(reservation);
-    }
-
-    /// Places one session on the first node that admits it.
-    ///
-    /// A node with no room, by its own advertised bounds or by the fleet's
-    /// summed bounds, is skipped before a link is opened and recorded as a
-    /// refusal with `AtCapacity`. The first node that admits the start holds
-    /// a reservation until the caller releases it; a node that refuses or
-    /// fails gives its reservation back at once.
-    ///
-    /// The node's first frame is the decision: a `Rejected` frame moves to
-    /// the next node, anything else means the session was admitted. A link
-    /// that cannot be opened or read is not a refusal, so it is reported as a
-    /// link failure with that node named.
-    ///
-    /// # Errors
-    ///
-    /// Returns why no node admitted the session: no nodes, every node
-    /// refusing with the last reason, or a failing link.
-    pub fn place(&self, spec: &Spec, thread: &str) -> Result<Placed, PlacementFailure> {
-        if self.nodes.is_empty() {
-            self.log
-                .warn("no nodes are configured for placement", &fields([]));
-            return Err(PlacementFailure::NoNodes);
-        }
-        let mut last = None;
-        for node in &self.nodes {
-            let reservation = match self.capacity.try_reserve(&node.name, thread) {
-                Ok(reservation) => reservation,
-                Err(reason) => {
-                    self.log.debug(
-                        "a node has no capacity for a start",
-                        &fields([("node", LogValue::from(node.name.as_str()))]),
-                    );
-                    last = Some((node.name.clone(), reason));
-                    continue;
-                }
-            };
-            let mut session = match self.dial.dial(node) {
-                Ok(session) => session,
-                Err(detail) => {
-                    self.capacity.release(&reservation);
-                    return Err(PlacementFailure::LinkFailed {
-                        node: node.name.clone(),
-                        detail,
-                    });
-                }
-            };
-            if let Err(detail) = session.start(thread, spec) {
-                self.capacity.release(&reservation);
-                return Err(PlacementFailure::LinkFailed {
-                    node: node.name.clone(),
-                    detail,
-                });
-            }
-            match session.reply() {
-                Ok(Frame::Rejected {
-                    reason,
-                    thread_id,
-                    version,
-                }) => {
-                    if version != FRAME_VERSION || thread_id != thread {
-                        self.capacity.release(&reservation);
-                        return Err(PlacementFailure::LinkFailed {
-                            node: node.name.clone(),
-                            detail: "the node answered for another frame or thread".to_owned(),
-                        });
-                    }
-                    self.log.debug(
-                        "a node refused a start",
-                        &fields([
-                            ("node", LogValue::from(node.name.as_str())),
-                            ("reason", LogValue::from(format!("{reason:?}"))),
-                        ]),
-                    );
-                    self.capacity.release(&reservation);
-                    last = Some((node.name.clone(), reason));
-                }
-                Ok(_) => {
-                    self.log.debug(
-                        "a node admitted a start",
-                        &fields([("node", LogValue::from(node.name.as_str()))]),
-                    );
-                    return Ok(Placed {
-                        node: node.name.clone(),
-                        session,
-                        reservation,
-                    });
-                }
-                Err(detail) => {
-                    self.capacity.release(&reservation);
-                    return Err(PlacementFailure::LinkFailed {
-                        node: node.name.clone(),
-                        detail,
-                    });
-                }
-            }
-        }
-        let (node, reason) =
-            last.expect("a non-empty node list that all refused has a last reason");
-        Err(PlacementFailure::AllRejected { node, reason })
     }
 }
 

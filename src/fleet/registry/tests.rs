@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::schema::FleetConfig;
 use crate::fleet::registry::{
-    Clock, DEPLOYMENT_FILENAME, Filesystem, NodeRegistry, NodeStatus, REGISTRY_FILENAME,
+    Clock, DEPLOYMENT_FILENAME, Filesystem, HeadCounters, NodeRegistry, NodeStatus,
+    PLACEMENTS_FILENAME, Placement, REGISTRY_FILENAME,
 };
 use crate::issues::poll::{PollCounters, PollStatus};
 use crate::log::{LogFields, LogLevel, Logger};
@@ -164,21 +165,14 @@ fn status() -> NodeStatus {
         heartbeat_at: None,
         sessions: 3,
         queue: 4,
-        bytes_behind: 5,
-        chat429: 6,
+        events_behind: 5,
         provider429: 7,
-        identifies: 8,
-        poll: PollCounters {
-            last_poll_at: Some(9),
-            last_status: Some(PollStatus::NotModified),
-            poll_count: 10,
-            not_modified_count: 11,
-        },
         limits: Limits {
             max_concurrent_turns: 12,
             max_live_sessions: 13,
             max_queue_length: 14,
         },
+        lost: false,
     }
 }
 
@@ -194,13 +188,11 @@ fn a_heartbeat_writes_every_field_from_its_producer() {
         node: "node-b".to_owned(),
         sessions: 21,
         queue: 22,
-        bytes_behind: crate::node::protocol::bytes_behind(100, 3),
-        chat_429: 23,
+        events_behind: crate::node::protocol::events_behind(100, 3),
         provider_429: 24,
-        identify_count: 25,
-        poll_count: 26,
-        not_modified_count: 27,
         limits: frame_limits(),
+        models: Vec::new(),
+        usage: Vec::new(),
     };
     head.record_heartbeat(&frame);
 
@@ -212,12 +204,8 @@ fn a_heartbeat_writes_every_field_from_its_producer() {
     assert_eq!(written.heartbeat_at, Some(now));
     assert_eq!(written.sessions, 21);
     assert_eq!(written.queue, 22);
-    assert_eq!(written.bytes_behind, 97);
-    assert_eq!(written.chat429, 23);
+    assert_eq!(written.events_behind, 97);
     assert_eq!(written.provider429, 24);
-    assert_eq!(written.identifies, 25);
-    assert_eq!(written.poll.poll_count, 26);
-    assert_eq!(written.poll.not_modified_count, 27);
     assert_eq!(written.limits, frame_limits());
 }
 
@@ -229,13 +217,13 @@ fn frame_limits() -> Limits {
     }
 }
 
-/// The log's last sequence minus the applied sequence is the bytes behind,
+/// The log's last sequence minus the applied sequence is the events behind,
 /// and a head that has applied everything reports zero.
 #[test]
-fn bytes_behind_come_from_the_log_sequence() {
-    assert_eq!(crate::node::protocol::bytes_behind(120, 20), 100);
-    assert_eq!(crate::node::protocol::bytes_behind(20, 120), 0);
-    assert_eq!(crate::node::protocol::bytes_behind(0, 0), 0);
+fn events_behind_come_from_the_log_sequence() {
+    assert_eq!(crate::node::protocol::events_behind(120, 20), 100);
+    assert_eq!(crate::node::protocol::events_behind(20, 120), 0);
+    assert_eq!(crate::node::protocol::events_behind(0, 0), 0);
 }
 
 /// Both files are written under a temporary name, restricted, then renamed.
@@ -305,6 +293,34 @@ fn all_admission_fields_round_trip() {
     reopened.load();
 
     assert_eq!(reopened.nodes(), vec![expected]);
+}
+
+/// The head's own counters survive a reload, are left alone by a node's
+/// heartbeat, and are written only when they change.
+#[test]
+fn the_heads_counters_round_trip_and_are_not_a_nodes() {
+    let (mut head, files, clock, lines) = registry(None);
+    head.load();
+    let counters = HeadCounters {
+        chat429: 6,
+        identifies: 8,
+        poll: PollCounters {
+            last_poll_at: Some(9),
+            last_status: Some(PollStatus::NotModified),
+            poll_count: 10,
+            not_modified_count: 11,
+        },
+    };
+    head.record_head(counters);
+    let writes = files.state.lock().unwrap().renames.len();
+    head.record_head(counters);
+    assert_eq!(files.state.lock().unwrap().renames.len(), writes);
+    head.update(status());
+
+    let mut reopened = open(files, clock, None, &lines);
+    reopened.load();
+
+    assert_eq!(reopened.head(), counters);
 }
 
 /// The deployment id is drawn once and read back after a restart.
@@ -521,4 +537,97 @@ fn only_a_startup_read_draws_a_deployment_id() {
 
     let drawn = NodeRegistry::deployment_id_for(&dir, &log).expect("an id is drawn");
     assert_eq!(NodeRegistry::existing_deployment_id(&dir, &log), Ok(drawn));
+}
+
+/// A dropped link marks the node lost without forgetting what it last
+/// reported, and the node's next heartbeat clears the mark.
+#[test]
+fn a_lost_node_keeps_its_report_until_a_heartbeat_clears_it() {
+    let (mut head, _files, _clock, _lines) = registry(None);
+    head.load();
+    head.update(status());
+    head.mark_lost("node-a");
+    head.mark_lost("node-unknown");
+
+    let nodes = head.nodes();
+    assert_eq!(nodes.len(), 1, "an unknown node is not invented");
+    assert!(nodes[0].lost);
+    assert_eq!(nodes[0].sessions, 3);
+
+    head.record_heartbeat(&Frame::Heartbeat {
+        version: FRAME_VERSION,
+        node: "node-a".to_owned(),
+        sessions: 1,
+        queue: 0,
+        events_behind: 0,
+        provider_429: 0,
+        limits: frame_limits(),
+        models: Vec::new(),
+        usage: Vec::new(),
+    });
+    assert!(!head.nodes()[0].lost);
+}
+
+/// A head's placements survive a reload, are written owner-only, and are
+/// not written again when nothing changed.
+#[test]
+fn placements_round_trip_and_are_written_only_on_change() {
+    let (mut head, files, clock, lines) = registry(None);
+    head.load();
+    let kept = BTreeMap::from([(
+        "thread-1".to_owned(),
+        Placement {
+            node: "build-1".to_owned(),
+            applied: 7,
+        },
+    )]);
+    head.keep_placements(kept.clone());
+    let path = Path::new("/state").join(PLACEMENTS_FILENAME);
+    let renames = |files: &FakeFiles| {
+        files
+            .state
+            .lock()
+            .unwrap()
+            .renames
+            .iter()
+            .filter(|(_, to)| to == &path)
+            .count()
+    };
+    assert_eq!(renames(&files), 1);
+    assert_eq!(files.state.lock().unwrap().modes.get(&path), Some(&0o600));
+
+    head.keep_placements(kept.clone());
+    assert_eq!(renames(&files), 1, "an unchanged map is not written again");
+
+    let mut again = open(files.clone(), clock, None, &lines);
+    again.load();
+    assert_eq!(again.placements(), &kept);
+}
+
+/// An unreadable placements file is reported and kept, not replaced.
+#[test]
+fn an_unparseable_placements_file_is_reported_and_left_alone() {
+    let (mut head, files, _clock, lines) = registry(None);
+    let path = Path::new("/state").join(PLACEMENTS_FILENAME);
+    files
+        .state
+        .lock()
+        .unwrap()
+        .files
+        .insert(path.clone(), b"not json".to_vec());
+
+    head.load();
+
+    assert!(head.placements().is_empty());
+    assert!(
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, line)| line.contains("placements could not be parsed"))
+    );
+    assert_eq!(
+        files.state.lock().unwrap().files.get(&path),
+        Some(&b"not json".to_vec())
+    );
 }

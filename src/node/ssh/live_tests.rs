@@ -1,40 +1,30 @@
 //! Live check of the pinned `ssh` channel against a real forced command.
 //!
-//! This check needs an `sshd` host that runs `errand node stdio` as the forced
-//! command for one key, and a second process on the other end of that channel.
-//! Set `ERRAND_NODE_SSH_TARGET` to the node's address and
-//! `ERRAND_NODE_SSH_KEY` to the private key the head uses to reach it. Set
-//! `ERRAND_NODE_SSH_GOOD_KEY` and `ERRAND_BAD_HEAD_KEY` to files holding the
-//! public keys whose fingerprints the node accepts and refuses. The private
-//! key authenticates the node to the head, and the head identity is the
-//! fingerprint carried in the first frame over the pinned channel.
+//! This check needs an `sshd` host whose `authorized_keys` admits the head's
+//! key as `restrict,command="errand node stdio"`. Set
+//! `ERRAND_NODE_SSH_TARGET` to the node's address, `ERRAND_NODE_SSH_KEY` to
+//! the private key the head uses, `ERRAND_NODE_SSH_BAD_KEY` to a private key
+//! that is not in the node's `authorized_keys`, and `ERRAND_NODE_SSH_STATE`
+//! to a state directory whose `known_hosts` already holds the node's host
+//! key.
 //!
 //! Every test here is ignored, since none of that is available in ordinary
 //! CI. Each one prints a clear SKIP and returns when a variable is unset or
 //! `ssh` cannot run, so `cargo test node::ssh::live_tests -- --ignored
-//! --nocapture` passes with a visible reason on a host with no setup. The
-//! known-hosts file in the state directory must hold the node's host key,
-//! since the hardened argv refuses an unknown host in batch mode.
+//! --nocapture` passes with a visible reason on a host with no setup.
 //!
-//! The node daemon is not yet wired into the `errand node stdio` command. That
-//! command answers the node's `Hello` and reads frames, so this check proves
-//! the link and identity layer: a real `ssh -T` built from the hardened argv
-//! announces a fingerprint, the second process answers a session frame, a
-//! channel can be dropped and a new one opened, and a wrong fingerprint is
-//! refused before any session frame is accepted. It does not prove a session
-//! keeps running in the node runtime while the channel is gone; that seam is
-//! covered by the injected link tests in `node::daemon`.
+//! Authentication is sshd's. There is no in-band identity frame, so a key
+//! refused by sshd gets no channel and therefore no frame.
 
-use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
 use crate::config::schema::{LimitsConfig, NodeConfig};
 use crate::log::{LogFields, Logger};
 use crate::node::protocol::{FRAME_VERSION, Frame};
-use crate::node::ssh::{HeadIdentity, IdentityError, SshRunner, ssh_argv};
+use crate::node::ssh::{SshRunner, ssh_argv};
 
 /// One started `ssh` child and its pipes, owned so a frame can be read while
 /// another is written without taking the process twice.
@@ -42,7 +32,6 @@ struct Channel {
     child: Child,
     stdin: Box<dyn Write + Send>,
     stdout: Box<dyn BufRead + Send>,
-    stderr: Box<dyn BufRead + Send>,
 }
 
 impl Channel {
@@ -52,21 +41,17 @@ impl Channel {
             .args(&argv[1..])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .spawn()
             .map_err(|error| format!("ssh did not start: {error}"))?;
         let stdin = Box::new(child.stdin.take().expect("stdin is piped"));
         let stdout = Box::new(std::io::BufReader::new(
             child.stdout.take().expect("stdout is piped"),
         ));
-        let stderr = Box::new(std::io::BufReader::new(
-            child.stderr.take().expect("stderr is piped"),
-        ));
         Ok(Self {
             child,
             stdin,
             stdout,
-            stderr,
         })
     }
 
@@ -108,6 +93,14 @@ impl Drop for Channel {
     }
 }
 
+/// The `Hello` a head opens every link with, having applied nothing.
+fn head_hello() -> Frame {
+    Frame::Hello {
+        version: FRAME_VERSION,
+        applied_seq: std::collections::BTreeMap::new(),
+    }
+}
+
 /// Reads a required setting, printing a SKIP and returning none when it is
 /// unset or empty.
 fn setting(name: &str) -> Option<String> {
@@ -120,45 +113,12 @@ fn setting(name: &str) -> Option<String> {
     }
 }
 
-/// The fingerprint of a public key file, or a SKIP reason when it is unusable.
-fn fingerprint(name: &str) -> Option<String> {
-    let path = setting(name)?;
-    let output = Command::new("ssh-keygen")
-        .arg("-l")
-        .arg("-f")
-        .arg(&path)
-        .output();
-    let Ok(output) = output else {
-        println!("SKIP {name} could not be read by ssh-keygen");
-        return None;
-    };
-    if !output.status.success() {
-        println!(
-            "SKIP {name} is not a public key: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let found = text
-        .split_whitespace()
-        .nth(1)
-        .map(str::to_owned)
-        .filter(|value| value.contains(':'));
-    if let Some(value) = found {
-        Some(value)
-    } else {
-        println!("SKIP {name} has no fingerprint: {text}");
-        None
-    }
-}
-
-/// The node configuration the head uses to build its argv and identity.
+/// The node configuration the head uses to build its argv.
 fn node(target: &str, key: &str) -> NodeConfig {
     NodeConfig {
         name: "live-node".to_owned(),
         address: target.to_owned(),
-        key: key.to_owned(),
+        identity_file: key.to_owned(),
         limits: LimitsConfig {
             max_concurrent_turns: 1,
             max_live_sessions: 1,
@@ -169,29 +129,27 @@ fn node(target: &str, key: &str) -> NodeConfig {
     }
 }
 
-/// A state directory for the live check's own known-hosts file, so the
-/// operator's file is never written by a test.
-fn state_dir() -> PathBuf {
-    let path = std::env::temp_dir().join(format!("errand-ssh-live-{}", std::process::id()));
-    if let Err(error) = std::fs::create_dir_all(&path) {
-        println!("SKIP the live state directory could not be made: {error}");
+/// A state directory whose `known_hosts` already holds the node's host key.
+fn state_dir() -> Option<PathBuf> {
+    let path = setting("ERRAND_NODE_SSH_STATE")?;
+    let path = PathBuf::from(path);
+    if !path.join("known_hosts").is_file() {
+        println!("SKIP {} does not hold a known_hosts file", path.display());
+        return None;
     }
-    path
+    Some(path)
 }
 
 /// The hardened argv as the head builds it.
-fn live_argv(target: &str, key: &str) -> Vec<String> {
-    let state = state_dir();
+fn live_argv(target: &str, key: &str, state: &Path) -> Vec<String> {
     ssh_argv(&node(target, key), &state.to_string_lossy()).expect("a valid node address")
 }
 
-/// The runner carrying an identity, used to check the live link uses the same
-/// hardened path as the head.
-fn runner(target: &str, key: &str, identity: &str) -> SshRunner {
+/// A runner with the real process and no in-band identity.
+fn runner(target: &str, key: &str, state: &Path) -> SshRunner {
     SshRunner::new(
         node(target, key),
-        &state_dir().to_string_lossy(),
-        HeadIdentity::new(identity),
+        &state.to_string_lossy(),
         Logger::new(LogFields::new(), Arc::new(|_level, _line| {})),
     )
     .expect("a valid node address")
@@ -216,35 +174,9 @@ fn ssh_is_available() -> bool {
     }
 }
 
-/// Opens a channel, announces a fingerprint and reads the node's `Hello`.
-fn announce(argv: &[String], identity: &str, name: &str) -> Channel {
-    let mut channel =
-        Channel::open(argv).unwrap_or_else(|error| panic!("{name} did not start: {error}"));
-    channel
-        .write(&Frame::Hello {
-            version: FRAME_VERSION,
-            nonce: identity.to_owned(),
-            applied_seq: BTreeMap::new(),
-        })
-        .expect("the Hello is written");
-    let answer = channel.read().expect("the node answers its Hello");
-    assert!(
-        matches!(
-            answer,
-            Frame::Hello {
-                version: FRAME_VERSION,
-                ..
-            }
-        ),
-        "{name} began with {answer:?}, not a current-version Hello"
-    );
-    channel
-}
-
-/// A real `ssh -T` forced command carries a frame after the head announces
-/// its fingerprint, and a second channel can be opened after the first is
-/// dropped. The forced command is the only thing `ssh` can run there, so both
-/// channels reach the same node process.
+/// A real `ssh -T` forced command answers a frame, and a second channel can
+/// be opened after the first is dropped. The forced command is the only thing
+/// `ssh` can run there, so both channels reach the same node process.
 #[test]
 #[ignore = "needs a real ssh node and a forced command; run with --ignored"]
 fn a_real_ssh_channel_survives_a_head_disappearing() {
@@ -254,87 +186,71 @@ fn a_real_ssh_channel_survives_a_head_disappearing() {
     let Some(key) = setting("ERRAND_NODE_SSH_KEY") else {
         return;
     };
-    let Some(good) = fingerprint("ERRAND_NODE_SSH_GOOD_KEY") else {
+    let Some(state) = state_dir() else {
         return;
     };
     if !ssh_is_available() {
         return;
     }
-    let argv = live_argv(&target, &key);
-    let mut first = runner(&target, &key, &good)
-        .open()
-        .expect("the first channel starts");
+    let argv = live_argv(&target, &key, &state);
+    let mut first = Channel::open(&argv).expect("the first channel starts");
     first
-        .announce_head()
-        .expect("the first frame pins the good fingerprint");
-    let session = Frame::Shutdown {
-        version: FRAME_VERSION,
-    };
+        .write(&head_hello())
+        .expect("the head says Hello first");
+    let hello = first.read().expect("the node announces itself");
+    assert!(
+        matches!(hello, Frame::Hello { version, .. } if version == FRAME_VERSION),
+        "the node began with {hello:?}"
+    );
     first
-        .write_frame(&session)
-        .expect("the node accepts a frame after the Hello");
+        .write(&Frame::Shutdown {
+            version: FRAME_VERSION,
+        })
+        .expect("the node accepts a frame");
 
     drop(first);
-    let mut second = announce(&argv, &good, "the reattached channel");
+    let mut second = Channel::open(&argv).expect("a second channel starts");
     second
-        .write(&session)
-        .expect("a new channel can carry a session frame after the first was dropped");
+        .write(&head_hello())
+        .expect("the head says Hello first");
+    let hello = second.read().expect("the reattached node announces itself");
+    assert!(
+        matches!(hello, Frame::Hello { version, .. } if version == FRAME_VERSION),
+        "the reattached node began with {hello:?}"
+    );
+    second
+        .write(&Frame::Shutdown {
+            version: FRAME_VERSION,
+        })
+        .expect("a new channel can carry a frame after the first was dropped");
+
+    let _ = runner(&target, &key, &state);
 }
 
-/// A head pinned to one fingerprint refuses a peer announcing another over a
-/// real forced-command channel. The head's `accept_head` is the check that
-/// exists today; the node process does not yet run a runtime that pins heads,
-/// so this proves the head side of the identity boundary only.
+/// A key sshd does not admit gets no channel, so no frame reaches the node.
 #[test]
 #[ignore = "needs a real ssh node and a forced command; run with --ignored"]
-fn a_pinned_head_refuses_a_peer_with_a_different_fingerprint() {
+fn a_key_outside_authorized_keys_gets_no_frame() {
     let Some(target) = setting("ERRAND_NODE_SSH_TARGET") else {
         return;
     };
-    let Some(key) = setting("ERRAND_NODE_SSH_KEY") else {
+    let Some(bad) = setting("ERRAND_NODE_SSH_BAD_KEY") else {
         return;
     };
-    let Some(good) = fingerprint("ERRAND_NODE_SSH_GOOD_KEY") else {
-        return;
-    };
-    let Some(bad) = fingerprint("ERRAND_BAD_HEAD_KEY") else {
+    let Some(state) = state_dir() else {
         return;
     };
     if !ssh_is_available() {
         return;
     }
-    assert!(
-        good != bad,
-        "the refused fingerprint is different from the pinned one"
-    );
-
-    let mut session = runner(&target, &key, &good)
+    let (mut reader, _writer, diagnostics) = runner(&target, &bad, &state)
         .open()
-        .expect("a channel starts");
-    let error = session
-        .accept_head()
-        .expect_err("the peer did not announce the pinned fingerprint");
+        .expect("ssh starts and is refused during authentication")
+        .split();
+    let answer = reader.read_frame();
     assert!(
-        matches!(
-            error,
-            crate::node::ssh::SshError::Identity(IdentityError::Mismatch { .. })
-        ),
-        "a different fingerprint was not refused: {error}"
+        answer.is_err(),
+        "a key sshd refused still reached a frame: {answer:?}"
     );
-    session
-        .write_frame(&Frame::Shutdown {
-            version: FRAME_VERSION,
-        })
-        .expect_err("no session frame is accepted before identities match");
-}
-
-#[cfg(test)]
-mod self_checks {
-    #[test]
-    fn the_module_documents_that_no_node_runtime_is_wired() {
-        let text = include_str!("live_tests.rs");
-        assert!(text.contains("not yet wired into the `errand node stdio` command"));
-        assert!(!text.contains('\u{2014}'));
-        assert!(text.is_ascii());
-    }
+    diagnostics.watch();
 }

@@ -1,0 +1,1514 @@
+//! The head's session dispatch over one link per node.
+//!
+//! A head holds chat, the thread index and the fleet registry. It keeps one
+//! link to each node that runs its sessions and carries every thread on that
+//! node over it. One reader per link hands each frame to the thread the frame
+//! names, and each thread shows its events in order on its own task, so a
+//! slow chat thread does not hold up another. A start is placed by asking the
+//! configured nodes in order and waiting, for a bounded time, for the answer
+//! that names its thread. No sandbox and no session runtime is built here:
+//! the node owns both.
+//!
+//! What each node last reported, its models and usage windows among it, is
+//! kept in memory, so a command typed in the channel is answered here
+//! without asking a node and waiting.
+//!
+//! Which node runs each thread, and the last sequence shown in it, is kept
+//! in the registry. A restarted head reads it back and dials those nodes
+//! naming what it showed, so its threads carry on without a repeat.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::{mpsc, oneshot};
+
+use crate::chat::inbound::{InboundDecision, RawMessage};
+use crate::chat::render::thread_name;
+use crate::chat::render::{listed_models, model_pages, usage_card};
+use crate::daemon::{ReplyInChannel, SlashCommand};
+use crate::fleet::placement::{
+    Channel, ConfiguredNode, Dial, FrameReader, FrameWriter, PlacementFailure, Placer, Reservation,
+};
+use crate::fleet::registry::{NodeRegistry, Placement};
+use crate::log::{LogValue, Logger, fields};
+use crate::node::protocol::{
+    Attachment, EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, ServedModel,
+    SessionViewClass, Spec, UsageWindow, class_of,
+};
+use crate::node::ssh::Stop;
+use crate::provider::models::AvailableModel;
+use crate::provider::usage::Quota;
+use crate::session::attachments::RawAttachment;
+use crate::session::commands::{
+    answer_without_session, argument_of, first_word, is_addressed_to_bot, is_aside, is_command,
+};
+use crate::session::event::{Answer, Card, CardColor, NoticeLevel, SessionEvent};
+use crate::session::manager::ThreadFactory;
+use crate::session::session::IncomingMessage;
+use crate::session::views::SessionView;
+
+/// How long a head waits for a node to answer a start before trying the next.
+///
+/// A start builds a sandbox before the node answers, which can take a while
+/// on a cold node, so this is generous. A node that has not answered by then
+/// is told to end the session and treated as having refused.
+pub const START_ANSWER_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How long a head waits before its first redial of a lost node.
+///
+/// Each failed redial doubles the wait, up to [`REDIAL_MAX`].
+pub const REDIAL_FIRST: Duration = Duration::from_secs(1);
+
+/// The longest a head waits between two redials of a lost node.
+pub const REDIAL_MAX: Duration = Duration::from_secs(60);
+
+/// How often a head asks each node it holds a link to for a heartbeat.
+///
+/// The answer keeps the registry current for fleet status, and each round
+/// writes how far every thread has been shown, so a head that dies without
+/// stopping repeats at most this much in each thread when it comes back.
+pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(15);
+
+/// How long a head waits for a node's `Hello` on a new link, and for one
+/// frame to be written to a node.
+///
+/// A link that has not managed either by then is stopped and redialled.
+pub const LINK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What a head needs to place and drive sessions.
+pub struct HeadOptions {
+    /// The configured nodes and their capacity.
+    pub placer: Arc<Placer>,
+    /// Opens a channel to a node.
+    pub dial: Arc<dyn Dial>,
+    /// What makes a chat thread for a new session.
+    pub threads: Arc<dyn ThreadFactory>,
+    /// Posts a refusal back to the channel.
+    pub reply_in_channel: ReplyInChannel,
+    /// The node registry, kept current from heartbeats.
+    pub registry: Arc<Mutex<NodeRegistry>>,
+    /// The provider name a session starts under.
+    pub provider: String,
+    /// The model a session starts on.
+    pub model: String,
+    /// How long a start waits for its node's answer.
+    pub answer_timeout: Duration,
+    /// How long the first redial of a lost node waits.
+    pub redial_first: Duration,
+    /// How long a new link waits for the node's `Hello`, and a frame for its
+    /// write to finish.
+    pub link_timeout: Duration,
+    /// How often each linked node is asked for a heartbeat.
+    pub heartbeat_every: Duration,
+    /// Where the head reports what it is doing.
+    pub log: Logger,
+}
+
+/// The head's live view of the sessions it placed.
+pub struct Head {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    options: HeadOptions,
+    state: Mutex<State>,
+    dialing: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+#[derive(Default)]
+struct State {
+    links: BTreeMap<String, Link>,
+    threads: BTreeMap<String, Placed>,
+    pending: BTreeMap<String, Pending>,
+    lost: BTreeSet<String>,
+    reports: BTreeMap<String, Report>,
+    generation: u64,
+    closing: bool,
+}
+
+/// The write half of one node's link.
+type Writer = Arc<NodeWriter>;
+
+/// The write half of one node's link, with what stops the link when a write
+/// does not finish.
+struct NodeWriter {
+    frames: Mutex<Box<dyn FrameWriter>>,
+    stop: Stop,
+}
+
+/// One open link, numbered so a reader that outlived it is recognised.
+struct Link {
+    generation: u64,
+    writer: Writer,
+}
+
+/// What a node said it serves in its last heartbeat.
+#[derive(Default)]
+struct Report {
+    models: Vec<ServedModel>,
+    usage: Vec<UsageWindow>,
+}
+
+/// How many events one thread may have waiting to be shown in chat.
+///
+/// The reader of a link hands events to every thread on it, so it must never
+/// wait on one thread's chat view. A thread whose view falls this far behind
+/// drops what does not fit instead.
+const THREAD_BACKLOG: usize = 1024;
+
+/// A thread whose session runs on a node.
+struct Placed {
+    node: String,
+    events: mpsc::Sender<(Option<u64>, SessionEvent)>,
+    /// The last sequence handed to the thread's worker. A new link names it,
+    /// since this head will still show everything up to it.
+    applied: u64,
+    /// The last sequence the thread's worker has shown in chat. This is what
+    /// is written to disk, so a head that dies repeats rather than loses
+    /// what it had taken but not shown.
+    shown: Arc<AtomicU64>,
+    reservation: Option<Reservation>,
+    behind: Option<Dropped>,
+}
+
+/// What a thread that fell behind has dropped so far.
+#[derive(Default)]
+struct Dropped {
+    live: u64,
+    durable: u64,
+}
+
+impl Placed {
+    /// Queues an event for the thread's chat view without waiting.
+    ///
+    /// When the backlog is full the event is dropped and counted, and the
+    /// fall is logged once. A live event only shows current state, so losing
+    /// one is harmless. Once there is room again, the thread is told how many
+    /// of its durable events it did not see, and the log says it caught up.
+    fn show(&mut self, seq: Option<u64>, event: SessionEvent, thread: &str, log: &Logger) {
+        if let Some(dropped) = self.behind.take() {
+            let caught_up = if dropped.durable == 0 {
+                true
+            } else {
+                self.events
+                    .try_send((
+                        None,
+                        notice(if dropped.durable == 1 {
+                            "1 event was not shown here because this thread fell behind".to_owned()
+                        } else {
+                            format!(
+                                "{} events were not shown here because this thread fell behind",
+                                dropped.durable
+                            )
+                        }),
+                    ))
+                    .is_ok()
+            };
+            if caught_up {
+                log.info(
+                    "a thread that fell behind caught up",
+                    &fields([
+                        ("thread", LogValue::from(thread)),
+                        ("dropped_live", LogValue::from(dropped.live)),
+                        ("dropped_durable", LogValue::from(dropped.durable)),
+                    ]),
+                );
+            } else {
+                self.behind = Some(dropped);
+            }
+        }
+        let Err(mpsc::error::TrySendError::Full((_, event))) = self.events.try_send((seq, event))
+        else {
+            return;
+        };
+        let dropped = self.behind.get_or_insert_with(|| {
+            log.warn(
+                "a thread's chat view fell behind, so its events are dropped until it catches up",
+                &fields([("thread", LogValue::from(thread))]),
+            );
+            Dropped::default()
+        });
+        if matches!(class_of(&event), SessionViewClass::Live) {
+            dropped.live += 1;
+        } else {
+            dropped.durable += 1;
+        }
+    }
+}
+
+/// A start waiting for its node's answer.
+struct Pending {
+    node: String,
+    answer: oneshot::Sender<StartAnswer>,
+}
+
+/// How a node answered a start.
+enum StartAnswer {
+    Started,
+    Rejected(RejectReason),
+    Lost(String),
+}
+
+impl Head {
+    /// Builds a head over its placer, chat threads and node registry.
+    #[must_use]
+    pub fn new(options: HeadOptions) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                options,
+                state: Mutex::new(State::default()),
+                dialing: Mutex::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    /// Picks up the threads a previous head placed, then keeps them current.
+    ///
+    /// Each kept thread gets its chat view back before this returns, so a
+    /// message to it is delivered rather than refused. Its node is dialled in
+    /// the background, naming the last sequence shown, so the node sends only
+    /// what the thread has not seen. A thread whose node is no longer
+    /// configured, or whose chat thread is gone, is forgotten and logged. A
+    /// node that cannot be reached is redialled as a lost one. From then on,
+    /// every linked node is asked for a heartbeat on a fixed period.
+    pub async fn resume(&self) {
+        let shared = &self.shared;
+        let kept = shared
+            .options
+            .registry
+            .lock()
+            .expect("the registry lock")
+            .placements()
+            .clone();
+        let mut nodes = BTreeSet::new();
+        for (thread, placement) in kept {
+            if let Some(node) = shared.restore(&thread, placement).await {
+                nodes.insert(node);
+            }
+        }
+        shared.persist();
+        for node in nodes {
+            let shared = Arc::clone(shared);
+            tokio::spawn(async move {
+                if let Err(detail) = shared.link(&node).await {
+                    shared.went_away(
+                        &node,
+                        detail,
+                        "a node with kept threads could not be reached",
+                    );
+                }
+            });
+        }
+        shared.ping();
+    }
+
+    /// Whether a thread has a session this head placed on a node.
+    #[must_use]
+    pub fn places(&self, thread_id: &str) -> bool {
+        self.shared.lock().threads.contains_key(thread_id)
+    }
+
+    /// Handles one message the gateway admitted.
+    ///
+    /// A message in the channel starts a session only when it is work. An
+    /// aside is left alone. A command for this system is answered here, and
+    /// another bot's command is left alone, as a combined daemon does.
+    pub async fn handle(&self, raw: RawMessage, decision: InboundDecision) {
+        if let InboundDecision::Ignore { .. } = decision {
+            return;
+        }
+        let message = incoming(&raw);
+        match decision {
+            InboundDecision::Thread { thread_id } => {
+                self.shared.deliver(thread_id, message).await;
+            }
+            InboundDecision::Start | InboundDecision::Ignore { .. } => {
+                if is_aside(&message.content) {
+                    return;
+                }
+                if is_addressed_to_bot(&message.content) {
+                    if is_command(&message.content) {
+                        let answer = self.shared.answer_in_channel(&message.content);
+                        self.shared.reply(message, answer).await;
+                    }
+                    return;
+                }
+                self.shared.start(message).await;
+            }
+        }
+    }
+
+    /// Answers a slash command.
+    pub async fn run_command(&self, command: &SlashCommand) -> String {
+        let word = command
+            .content
+            .split_whitespace()
+            .next()
+            .unwrap_or_default();
+        let Some(thread_id) = command.thread_id.as_deref() else {
+            return self.shared.answer_in_channel(&command.content);
+        };
+        if word == "!stop" {
+            return match self.shared.end_thread(thread_id, EndCause::Stopped).await {
+                Ok(()) => "the session was stopped".to_owned(),
+                Err(error) => format!(
+                    "the stop did not reach the node, so the session is still running: \
+                     {error}; ask again once the node is back"
+                ),
+            };
+        }
+        let message = Message {
+            id: format!("slash-{}", command.user_id),
+            author_id: command.user_id.clone(),
+            author_name: Some(command.user_name.clone()),
+            content: command.content.clone(),
+            attachments: Vec::new(),
+        };
+        let frame = Frame::Deliver {
+            version: FRAME_VERSION,
+            thread_id: thread_id.to_owned(),
+            message,
+        };
+        match self.shared.send(thread_id, frame).await {
+            Ok(()) => String::new(),
+            Err(error) => format!("the message did not reach the node: {error}"),
+        }
+    }
+
+    /// Ends a thread's session because its thread is gone.
+    ///
+    /// The thread is forgotten even when the node cannot be told, since
+    /// nothing is left to show its session in. The node ends it when it
+    /// goes idle.
+    pub async fn thread_closed(&self, thread_id: &str) {
+        if let Err(error) = self
+            .shared
+            .end_thread(thread_id, EndCause::ThreadArchived)
+            .await
+        {
+            self.shared.options.log.warn(
+                "a closed thread's end did not reach its node; the session runs until it is idle",
+                &fields([
+                    ("thread", LogValue::from(thread_id)),
+                    ("detail", LogValue::from(error)),
+                ]),
+            );
+            self.shared.abandon(thread_id);
+        }
+    }
+
+    /// Takes back a message from the thread it was sent in.
+    pub async fn withdraw(&self, message_id: &str, thread_id: Option<&str>) {
+        let Some(thread_id) = thread_id else {
+            return;
+        };
+        let frame = Frame::Withdraw {
+            version: FRAME_VERSION,
+            thread_id: thread_id.to_owned(),
+            message_id: message_id.to_owned(),
+        };
+        if let Err(error) = self.shared.send(thread_id, frame).await {
+            self.shared.options.log.warn(
+                "a withdrawal did not reach the node",
+                &fields([
+                    ("thread", LogValue::from(thread_id)),
+                    ("detail", LogValue::from(error)),
+                ]),
+            );
+        }
+    }
+
+    /// Closes every node link and leaves the sessions running on the nodes.
+    ///
+    /// A node's sessions outlive the head: the next head to dial in picks
+    /// them up from the applied sequences it names. Only a node's own stop
+    /// ends them.
+    ///
+    /// Frames still arriving are no longer shown once this begins, and only
+    /// then are the applied sequences written, so the next head replays
+    /// exactly what this one did not show.
+    pub async fn shutdown(&self) {
+        let links: Vec<Writer> = {
+            let mut state = self.shared.lock();
+            state.closing = true;
+            std::mem::take(&mut state.links)
+                .into_values()
+                .map(|link| link.writer)
+                .collect()
+        };
+        let waiting: Vec<Pending> = std::mem::take(&mut self.shared.lock().pending)
+            .into_values()
+            .collect();
+        for pending in waiting {
+            let _ = pending
+                .answer
+                .send(StartAnswer::Lost("the head is shutting down".to_owned()));
+        }
+        self.shared.persist();
+        for writer in links {
+            let _ = write(
+                writer,
+                Frame::Shutdown {
+                    version: FRAME_VERSION,
+                },
+                self.shared.options.link_timeout,
+            )
+            .await;
+        }
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().expect("the head state lock")
+    }
+
+    async fn start(self: &Arc<Self>, message: IncomingMessage) {
+        let name = thread_name(&message.content);
+        let created = match Arc::clone(&self.options.threads)
+            .create(message.clone(), name)
+            .await
+        {
+            Ok(created) => created,
+            Err(error) => {
+                self.reply(message, format!("no session was started: {error}"))
+                    .await;
+                return;
+            }
+        };
+        let spec = Spec {
+            model: self.options.model.clone(),
+            provider: self.options.provider.clone(),
+            initial_prompt: message.content.clone(),
+            author_id: message.author_id.clone(),
+            author_name: message.author_name.clone(),
+            attachments: message.attachments.iter().map(attachment).collect(),
+        };
+        match self.place(&created.id, &spec, &created.view).await {
+            Ok(node) => self.options.log.info(
+                "a session was placed on a node",
+                &fields([
+                    ("thread", LogValue::from(created.id.as_str())),
+                    ("node", LogValue::from(node)),
+                ]),
+            ),
+            Err(failure) => {
+                self.options.log.warn(
+                    "no node took a session",
+                    &fields([
+                        ("thread", LogValue::from(created.id.as_str())),
+                        ("detail", LogValue::from(failure.to_string())),
+                    ]),
+                );
+                self.reply(message, failure.to_string()).await;
+            }
+        }
+    }
+
+    /// Asks each configured node with room, in order, to take the session.
+    ///
+    /// The thread is registered on a node before its start is sent, so an
+    /// event that arrives just before the answer is not taken for a stranger.
+    /// A refusal, a link that cannot be opened and a node that does not
+    /// answer in time all move on to the next node; the last of them is what
+    /// the caller sees when none admits.
+    async fn place(
+        self: &Arc<Self>,
+        thread: &str,
+        spec: &Spec,
+        view: &Arc<dyn SessionView>,
+    ) -> Result<String, PlacementFailure> {
+        let nodes = self.options.placer.nodes().to_vec();
+        if nodes.is_empty() {
+            return Err(PlacementFailure::NoNodes);
+        }
+        let mut last = None;
+        for node in nodes {
+            let name = node.name.clone();
+            let reservation = match self.options.placer.capacity().try_reserve(&name, thread) {
+                Ok(reservation) => reservation,
+                Err(reason) => {
+                    last = Some(PlacementFailure::Rejected { node: name, reason });
+                    continue;
+                }
+            };
+            let (answer, answered) = oneshot::channel();
+            {
+                let mut state = self.lock();
+                state.threads.insert(
+                    thread.to_owned(),
+                    self.placed(&name, thread, Arc::clone(view), Some(reservation)),
+                );
+                state.pending.insert(
+                    thread.to_owned(),
+                    Pending {
+                        node: name.clone(),
+                        answer,
+                    },
+                );
+            }
+            let start = Frame::Start {
+                version: FRAME_VERSION,
+                thread_id: thread.to_owned(),
+                spec: spec.clone(),
+            };
+            let writer = match self.link(&name).await {
+                Ok(writer) => writer,
+                Err(detail) => {
+                    self.abandon(thread);
+                    last = Some(PlacementFailure::LinkFailed { node: name, detail });
+                    continue;
+                }
+            };
+            self.persist();
+            if let Err(detail) = write(writer, start, self.options.link_timeout).await {
+                self.unconfirmed(thread, &name, &detail, view).await;
+                return Ok(name);
+            }
+            match tokio::time::timeout(self.options.answer_timeout, answered).await {
+                Ok(Ok(StartAnswer::Started)) => return Ok(name),
+                Ok(Ok(StartAnswer::Rejected(reason))) => {
+                    self.abandon(thread);
+                    last = Some(PlacementFailure::Rejected { node: name, reason });
+                }
+                Ok(Ok(StartAnswer::Lost(detail))) => {
+                    self.unconfirmed(thread, &name, &detail, view).await;
+                    return Ok(name);
+                }
+                Ok(Err(_)) => {
+                    let detail = "the start was dropped without an answer";
+                    self.unconfirmed(thread, &name, detail, view).await;
+                    return Ok(name);
+                }
+                Err(_) => {
+                    if let Err(detail) = self.silent_node(thread, &name, view).await {
+                        self.unconfirmed(thread, &name, &detail, view).await;
+                        return Ok(name);
+                    }
+                    last = Some(PlacementFailure::NoAnswer { node: name });
+                }
+            }
+        }
+        Err(last.expect("a non-empty node list leaves a last failure"))
+    }
+
+    /// Gives up on a node that did not answer a start, and says so.
+    ///
+    /// The node may still start the session later, so it is told to end it
+    /// before the next node is asked. The node handles a thread's frames in
+    /// order, so an `End` that was written lands after the `Start`. An `End`
+    /// that could not be written is returned as an error, and the caller must
+    /// not try another node: two nodes could then run the same thread.
+    async fn silent_node(
+        self: &Arc<Self>,
+        thread: &str,
+        node: &str,
+        view: &Arc<dyn SessionView>,
+    ) -> Result<(), String> {
+        let writer = self
+            .lock()
+            .links
+            .get(node)
+            .map(|link| Arc::clone(&link.writer))
+            .ok_or_else(|| format!("the link to {node} is gone"))?;
+        self.lock().pending.remove(thread);
+        write(
+            writer,
+            Frame::End {
+                version: FRAME_VERSION,
+                thread_id: thread.to_owned(),
+                reason: EndCause::Stopped,
+            },
+            self.options.link_timeout,
+        )
+        .await?;
+        self.abandon(thread);
+        let seconds = self.options.answer_timeout.as_secs();
+        self.options.log.warn(
+            "a node did not answer a start in time; trying the next node",
+            &fields([
+                ("thread", LogValue::from(thread)),
+                ("node", LogValue::from(node)),
+                ("waited_s", LogValue::from(seconds)),
+            ]),
+        );
+        let _ = view
+            .observe(&notice(format!(
+                "{node} did not answer within {seconds}s; trying the next node"
+            )))
+            .await;
+        Ok(())
+    }
+
+    /// Keeps a thread on a node that may have started its session.
+    ///
+    /// The start reached the node, or may have, but its answer did not come
+    /// back. Asking another node could leave two running the same thread, so
+    /// the thread stays where it is and the link is redialled. If the node
+    /// started the session, its events follow once the link is back; if it
+    /// did not, the next message there is refused by the node and says so.
+    async fn unconfirmed(
+        self: &Arc<Self>,
+        thread: &str,
+        node: &str,
+        detail: &str,
+        view: &Arc<dyn SessionView>,
+    ) {
+        self.lock().pending.remove(thread);
+        self.persist();
+        self.options.log.warn(
+            "a start reached a node but its answer did not come back; the thread stays there",
+            &fields([
+                ("thread", LogValue::from(thread)),
+                ("node", LogValue::from(node)),
+                ("detail", LogValue::from(detail)),
+            ]),
+        );
+        let _ = view
+            .observe(&notice(format!(
+                "the link to {node} dropped before it answered the start, so this thread \
+                 stays on {node}; if the session started there it carries on once the link \
+                 is back, and if not, the next message here says so"
+            )))
+            .await;
+    }
+
+    /// Forgets a start that was not admitted and returns its capacity.
+    fn abandon(&self, thread: &str) {
+        let placed = {
+            let mut state = self.lock();
+            state.pending.remove(thread);
+            state.threads.remove(thread)
+        };
+        if let Some(reservation) = placed.and_then(|placed| placed.reservation) {
+            self.options.placer.capacity().release(&reservation);
+        }
+        self.persist();
+    }
+
+    /// Keeps each thread's node, and how far it was shown, on disk.
+    ///
+    /// A start still waiting for its answer is kept too: the node may have
+    /// started it, and a head that restarts must still know where it is.
+    fn persist(&self) {
+        let placements = {
+            let state = self.lock();
+            state
+                .threads
+                .iter()
+                .map(|(thread, placed)| {
+                    (
+                        thread.clone(),
+                        Placement {
+                            node: placed.node.clone(),
+                            applied: placed.shown.load(Ordering::Relaxed),
+                        },
+                    )
+                })
+                .collect()
+        };
+        self.options
+            .registry
+            .lock()
+            .expect("the registry lock")
+            .keep_placements(placements);
+    }
+
+    /// Registers a thread a previous head placed, and names its node.
+    async fn restore(&self, thread: &str, placement: Placement) -> Option<String> {
+        let forget = |why: &str| {
+            self.options.log.warn(
+                why,
+                &fields([
+                    ("thread", LogValue::from(thread)),
+                    ("node", LogValue::from(placement.node.as_str())),
+                ]),
+            );
+        };
+        if self.options.placer.node(&placement.node).is_none() {
+            forget("a kept thread names a node that is no longer configured; it is forgotten");
+            return None;
+        }
+        let Some(view) = Arc::clone(&self.options.threads)
+            .port_for(thread.to_owned())
+            .await
+        else {
+            forget("a kept thread is no longer in chat; it is forgotten");
+            return None;
+        };
+        let reservation = self
+            .options
+            .placer
+            .capacity()
+            .try_reserve(&placement.node, thread)
+            .ok();
+        if reservation.is_none() {
+            self.options.log.warn(
+                "a kept thread does not fit its node's capacity, so it is kept \
+                     without a slot and the node may run over its limit",
+                &fields([
+                    ("thread", LogValue::from(thread)),
+                    ("node", LogValue::from(placement.node.as_str())),
+                ]),
+            );
+        }
+        let mut placed = self.placed(&placement.node, thread, view, reservation);
+        placed.applied = placement.applied;
+        placed.shown.store(placement.applied, Ordering::Relaxed);
+        self.lock().threads.insert(thread.to_owned(), placed);
+        Some(placement.node)
+    }
+
+    /// Asks every linked node for a heartbeat, on a fixed period, and keeps
+    /// the placements on disk after each round.
+    fn ping(self: &Arc<Self>) {
+        let shared = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(shared.options.heartbeat_every);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            every.tick().await;
+            loop {
+                every.tick().await;
+                let links: Vec<(String, Writer)> = {
+                    let state = shared.lock();
+                    if state.closing {
+                        return;
+                    }
+                    state
+                        .links
+                        .iter()
+                        .map(|(node, link)| (node.clone(), Arc::clone(&link.writer)))
+                        .collect()
+                };
+                for (node, writer) in links {
+                    if let Err(detail) =
+                        write(writer, ping(&node), shared.options.link_timeout).await
+                    {
+                        shared.options.log.warn(
+                            "a heartbeat could not be sent; the link reader will see it end",
+                            &fields([
+                                ("node", LogValue::from(node)),
+                                ("detail", LogValue::from(detail)),
+                            ]),
+                        );
+                    }
+                }
+                shared.persist();
+            }
+        });
+    }
+
+    /// Registers a thread on a node, with a task that shows its events in order.
+    fn placed(
+        &self,
+        node: &str,
+        thread: &str,
+        view: Arc<dyn SessionView>,
+        reservation: Option<Reservation>,
+    ) -> Placed {
+        let (events, mut received) = mpsc::channel::<(Option<u64>, SessionEvent)>(THREAD_BACKLOG);
+        let shown = Arc::new(AtomicU64::new(0));
+        let showing = Arc::clone(&shown);
+        let log = self.options.log.clone();
+        let thread = thread.to_owned();
+        tokio::spawn(async move {
+            while let Some((seq, event)) = received.recv().await {
+                let result = view.observe(&event).await;
+                if let Some(seq) = seq {
+                    showing.fetch_max(seq, Ordering::Relaxed);
+                }
+                if let Err(error) = result {
+                    log.warn(
+                        "an event could not be shown in its thread",
+                        &fields([
+                            ("thread", LogValue::from(thread.as_str())),
+                            ("detail", LogValue::from(error.to_string())),
+                        ]),
+                    );
+                }
+            }
+        });
+        Placed {
+            node: node.to_owned(),
+            events,
+            applied: 0,
+            shown,
+            reservation,
+            behind: None,
+        }
+    }
+
+    async fn deliver(self: &Arc<Self>, thread_id: String, message: IncomingMessage) {
+        if self.lock().pending.contains_key(&thread_id) {
+            self.reply(
+                message,
+                "the session is still starting; say that again in a moment".to_owned(),
+            )
+            .await;
+            return;
+        }
+        let frame = Frame::Deliver {
+            version: FRAME_VERSION,
+            thread_id: thread_id.clone(),
+            message: Message {
+                id: message.id.clone(),
+                author_id: message.author_id.clone(),
+                author_name: message.author_name.clone(),
+                content: message.content.clone(),
+                attachments: message.attachments.iter().map(attachment).collect(),
+            },
+        };
+        if let Err(error) = self.send(&thread_id, frame).await {
+            self.reply(
+                message,
+                format!("the message did not reach the node: {error}"),
+            )
+            .await;
+        }
+    }
+
+    /// Asks a thread's node to end its session, and forgets the thread once
+    /// the node has been told. A thread whose node cannot be told is kept,
+    /// since its session is still running there.
+    async fn end_thread(self: &Arc<Self>, thread_id: &str, cause: EndCause) -> Result<(), String> {
+        let frame = Frame::End {
+            version: FRAME_VERSION,
+            thread_id: thread_id.to_owned(),
+            reason: cause,
+        };
+        self.send(thread_id, frame).await?;
+        self.abandon(thread_id);
+        Ok(())
+    }
+
+    /// Sends a frame to the node a thread runs on, dialling it if needed.
+    async fn send(self: &Arc<Self>, thread_id: &str, frame: Frame) -> Result<(), String> {
+        let node = self
+            .lock()
+            .threads
+            .get(thread_id)
+            .map(|placed| placed.node.clone())
+            .ok_or_else(|| "this thread has no session on a node".to_owned())?;
+        let writer = self.link(&node).await?;
+        write(writer, frame, self.options.link_timeout).await
+    }
+
+    /// The node's open link, dialling one when there is none.
+    ///
+    /// Dials to one node are made one at a time, so two starts that need it
+    /// at once share one link rather than each replacing the other's. Dials
+    /// to different nodes do not wait on each other, and each is bounded by
+    /// the link timeout, so a node that never answers holds up only itself.
+    async fn link(self: &Arc<Self>, node: &str) -> Result<Writer, String> {
+        if let Some(link) = self.lock().links.get(node) {
+            return Ok(Arc::clone(&link.writer));
+        }
+        let gate = Arc::clone(
+            self.dialing
+                .lock()
+                .expect("the dialing lock")
+                .entry(node.to_owned())
+                .or_default(),
+        );
+        let _dialing = gate.lock().await;
+        let applied = {
+            let state = self.lock();
+            if let Some(link) = state.links.get(node) {
+                return Ok(Arc::clone(&link.writer));
+            }
+            if state.closing {
+                return Err("the head is shutting down".to_owned());
+            }
+            state
+                .threads
+                .iter()
+                .filter(|(_, placed)| placed.node == node)
+                .map(|(thread, placed)| (thread.clone(), placed.applied))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let configured = self
+            .options
+            .placer
+            .node(node)
+            .cloned()
+            .ok_or_else(|| format!("{node} is not a configured node"))?;
+        let channel = open(
+            Arc::clone(&self.options.dial),
+            configured,
+            applied,
+            self.options.link_timeout,
+        )
+        .await?;
+        let writer: Writer = Arc::new(NodeWriter {
+            frames: Mutex::new(channel.writer),
+            stop: channel.stop,
+        });
+        let (generation, restored) = {
+            let mut state = self.lock();
+            state.generation += 1;
+            let generation = state.generation;
+            state.links.insert(
+                node.to_owned(),
+                Link {
+                    generation,
+                    writer: Arc::clone(&writer),
+                },
+            );
+            (generation, state.lost.remove(node))
+        };
+        self.options.log.info(
+            "a node link is open",
+            &fields([("node", LogValue::from(node))]),
+        );
+        if restored {
+            self.tell_node(node, &format!("reconnected to {node}"));
+        }
+        self.read(node.to_owned(), generation, channel.reader);
+        Ok(writer)
+    }
+
+    /// Reads one link's frames and hands each to the thread it names.
+    fn read(self: &Arc<Self>, node: String, generation: u64, mut reader: Box<dyn FrameReader>) {
+        let (frames, mut received) = mpsc::unbounded_channel::<Result<Frame, String>>();
+        std::thread::spawn(move || {
+            loop {
+                let frame = reader.read();
+                let ended = frame.is_err();
+                if frames.send(frame).is_err() || ended {
+                    break;
+                }
+            }
+        });
+        let shared = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut strangers = BTreeSet::new();
+            let ended = loop {
+                match received.recv().await {
+                    Some(Ok(frame)) => {
+                        if let Err(reason) = shared.apply(&node, frame, &mut strangers) {
+                            break reason;
+                        }
+                    }
+                    Some(Err(error)) => break error,
+                    None => break "the link reader stopped".to_owned(),
+                }
+            };
+            shared.lost(&node, generation, ended);
+        });
+    }
+
+    /// Applies one frame from a node, or says why the link is over.
+    fn apply(
+        &self,
+        node: &str,
+        frame: Frame,
+        strangers: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        if self.lock().closing {
+            return Err("the head is closing its links".to_owned());
+        }
+        match frame {
+            Frame::Started { thread_id, .. } => {
+                self.answer(node, &thread_id, StartAnswer::Started);
+            }
+            Frame::Rejected {
+                thread_id, reason, ..
+            } => {
+                if !self.answer(node, &thread_id, StartAnswer::Rejected(reason)) {
+                    self.tell(
+                        &thread_id,
+                        format!("the node could not take that message: {reason:?}"),
+                    );
+                }
+            }
+            Frame::Event {
+                thread_id,
+                seq,
+                event,
+                ..
+            } => {
+                let mut state = self.lock();
+                if state.closing {
+                    return Err("the head is closing its links".to_owned());
+                }
+                match state.threads.get_mut(&thread_id) {
+                    Some(placed) if placed.node == node => {
+                        if seq > placed.applied {
+                            placed.applied = seq;
+                            placed.show(Some(seq), event, &thread_id, &self.options.log);
+                        }
+                    }
+                    _ => {
+                        drop(state);
+                        if strangers.insert(thread_id.clone()) {
+                            self.options.log.warn(
+                                "a node sent events for a thread this head does not place \
+                                 there; they are dropped",
+                                &fields([
+                                    ("node", LogValue::from(node)),
+                                    ("thread", LogValue::from(thread_id)),
+                                ]),
+                            );
+                        }
+                    }
+                }
+            }
+            Frame::Gap {
+                thread_id,
+                from_seq,
+                to_seq,
+                reason,
+                ..
+            } => {
+                if let Some(placed) = self.lock().threads.get_mut(&thread_id)
+                    && placed.node == node
+                {
+                    placed.applied = placed.applied.max(to_seq);
+                    let said = notice(format!(
+                        "events {from_seq} to {to_seq} of this session could not be \
+                         replayed ({reason:?})"
+                    ));
+                    placed.show(Some(to_seq), said, &thread_id, &self.options.log);
+                }
+            }
+            Frame::Heartbeat { .. } => self.reported(node, frame),
+            // A withdrawal starts in chat, where the message is already gone,
+            // so a node echoing one back has nothing left to change here.
+            Frame::Hello { .. } | Frame::Withdraw { .. } => {}
+            Frame::NodeLost { reason, .. } => return Err(format!("the node reported {reason:?}")),
+            Frame::Shutdown { .. } => return Err("the node is shutting down".to_owned()),
+            Frame::Start { .. } | Frame::Deliver { .. } | Frame::End { .. } => {
+                self.options.log.warn(
+                    "a node sent a frame meant for a node",
+                    &fields([("node", LogValue::from(node))]),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Answers a command typed in the channel from what the nodes reported.
+    ///
+    /// Nothing here waits on a node. A command that acts on a node's host,
+    /// rather than describing the fleet, is refused with where to ask.
+    fn answer_in_channel(&self, content: &str) -> String {
+        if let Some(card) = answer_without_session(content) {
+            return card.words();
+        }
+        match first_word(content) {
+            "!status" => self.fleet_status(),
+            "!model" if argument_of(content, "!model").is_empty() => self.fleet_models(),
+            "!model" => "a session runs on one model at a time, so switch it inside a session \
+                         thread with `!model <name>`"
+                .to_owned(),
+            "!usage" if argument_of(content, "!usage").is_empty() => {
+                let rows = self.fleet_usage();
+                if rows.is_empty() {
+                    "no node has reported a usage window yet".to_owned()
+                } else {
+                    usage_card(&rows).words()
+                }
+            }
+            "!usage" => {
+                "a head shows the windows its nodes last read; say `!usage` alone".to_owned()
+            }
+            _ => "that command runs on a node, so say it inside a session thread".to_owned(),
+        }
+    }
+
+    /// Each configured node's state and load, as the registry last saw it.
+    fn fleet_status(&self) -> String {
+        let registry = self.options.registry.lock().expect("the registry lock");
+        let known = registry.nodes();
+        let mut lines = vec![format!("{} nodes", self.options.placer.nodes().len())];
+        for node in self.options.placer.nodes() {
+            let status = known.iter().find(|status| status.name == node.name);
+            let line = match status {
+                Some(status) if status.lost => format!(
+                    "{}: lost, last seen with {} sessions",
+                    node.name, status.sessions
+                ),
+                Some(status) if status.heartbeat_at.is_some() => format!(
+                    "{}: up, {}/{} sessions, {} waiting",
+                    node.name, status.sessions, status.limits.max_live_sessions, status.queue
+                ),
+                _ => format!("{}: not heard from yet", node.name),
+            };
+            lines.push(line);
+        }
+        lines.join("\n")
+    }
+
+    /// Every model some node serves, listed the way a combined daemon lists
+    /// its own.
+    fn fleet_models(&self) -> String {
+        let mut available: Vec<AvailableModel> = Vec::new();
+        for report in self.lock().reports.values() {
+            for model in &report.models {
+                if !available
+                    .iter()
+                    .any(|known| known.provider == model.provider && known.id == model.id)
+                {
+                    available.push(AvailableModel {
+                        provider: model.provider.clone(),
+                        id: model.id.clone(),
+                        default_level: None,
+                    });
+                }
+            }
+        }
+        if available.is_empty() {
+            return "no node has reported its models yet".to_owned();
+        }
+        let shown = if self.options.model.is_empty() {
+            "each node's default".to_owned()
+        } else {
+            format!("`{}/{}`", self.options.provider, self.options.model)
+        };
+        let list = listed_models(
+            &available,
+            &self.options.provider,
+            &self.options.model,
+            &BTreeMap::new(),
+        );
+        Card::paged(
+            CardColor::Ready,
+            "models on this fleet".to_owned(),
+            model_pages(&format!("a new session runs on {shown}"), &list),
+            Some("switch with `!model <name>` in a session thread".to_owned()),
+        )
+        .words()
+    }
+
+    /// One usage window per provider, as the first node to report it read it.
+    fn fleet_usage(&self) -> Vec<(String, Option<Quota>)> {
+        let mut rows: Vec<(String, Option<Quota>)> = Vec::new();
+        for report in self.lock().reports.values() {
+            for window in &report.usage {
+                if rows
+                    .iter()
+                    .any(|(provider, _)| *provider == window.provider)
+                {
+                    continue;
+                }
+                let quota = window.percentage.map(|percentage| Quota {
+                    percentage,
+                    resets_at: window.resets_at,
+                });
+                rows.push((window.provider.clone(), quota));
+            }
+        }
+        rows
+    }
+
+    /// Keeps what a node said in a heartbeat, under the name the head knows
+    /// it by.
+    fn reported(&self, node: &str, mut frame: Frame) {
+        let Frame::Heartbeat {
+            node: ref mut named,
+            limits,
+            ref mut models,
+            ref mut usage,
+            ..
+        } = frame
+        else {
+            return;
+        };
+        node.clone_into(named);
+        let report = Report {
+            models: std::mem::take(models),
+            usage: std::mem::take(usage),
+        };
+        self.lock().reports.insert(node.to_owned(), report);
+        self.options.placer.capacity().set_limits(node, limits);
+        {
+            let mut registry = self.options.registry.lock().expect("the registry lock");
+            registry.record_heartbeat(&frame);
+            registry.save();
+        }
+        self.persist();
+    }
+
+    /// Hands a start its answer, and reports whether one was waiting.
+    ///
+    /// Only the node the start was sent to can answer it. A late answer from
+    /// a node that was given up on names the same thread, and must not be
+    /// taken for the answer of the node asked after it.
+    fn answer(&self, node: &str, thread: &str, answer: StartAnswer) -> bool {
+        let mut state = self.lock();
+        if state
+            .pending
+            .get(thread)
+            .is_none_or(|pending| pending.node != node)
+        {
+            return false;
+        }
+        let pending = state.pending.remove(thread).expect("the start is waiting");
+        drop(state);
+        let _ = pending.answer.send(answer);
+        true
+    }
+
+    /// Shows a warning in a thread, in order with its events.
+    fn tell(&self, thread: &str, text: String) {
+        if let Some(placed) = self.lock().threads.get_mut(thread) {
+            placed.show(None, notice(text), thread, &self.options.log);
+        }
+    }
+
+    /// Shows a warning in every thread placed on a node.
+    fn tell_node(&self, node: &str, text: &str) {
+        for (thread, placed) in &mut self.lock().threads {
+            if placed.node == node {
+                placed.show(None, notice(text.to_owned()), thread, &self.options.log);
+            }
+        }
+    }
+
+    /// Handles a link that ended, unless a newer link already replaced it.
+    ///
+    /// Starts waiting on the link are answered as failed. The node's threads
+    /// are told once, the node is marked lost, and a redial begins. The
+    /// sessions are still running on the node, so their slots stay held.
+    fn lost(self: &Arc<Self>, node: &str, generation: u64, detail: String) {
+        let pending = {
+            let mut state = self.lock();
+            if state
+                .links
+                .get(node)
+                .is_none_or(|link| link.generation != generation)
+            {
+                return;
+            }
+            state.links.remove(node);
+            if state.closing {
+                return;
+            }
+            let waiting: Vec<String> = state
+                .pending
+                .iter()
+                .filter(|(_, pending)| pending.node == node)
+                .map(|(thread, _)| thread.clone())
+                .collect();
+            waiting
+                .into_iter()
+                .filter_map(|thread| state.pending.remove(&thread))
+                .collect::<Vec<_>>()
+        };
+        for pending in pending {
+            let _ = pending.answer.send(StartAnswer::Lost(detail.clone()));
+        }
+        self.went_away(node, detail, "a node link was lost; redialing");
+    }
+
+    /// Marks a node lost, tells its threads once, and starts redialing it.
+    fn went_away(self: &Arc<Self>, node: &str, detail: String, what: &str) {
+        if !self.lock().lost.insert(node.to_owned()) {
+            return;
+        }
+        self.options.log.warn(
+            what,
+            &fields([
+                ("node", LogValue::from(node)),
+                ("detail", LogValue::from(detail)),
+            ]),
+        );
+        self.options
+            .registry
+            .lock()
+            .expect("the registry lock")
+            .mark_lost(node);
+        self.tell_node(
+            node,
+            &format!(
+                "lost the link to {node}; the session keeps running there while the head reconnects"
+            ),
+        );
+        self.redial(node.to_owned());
+    }
+
+    /// Dials a lost node again until it answers, waiting longer each time.
+    ///
+    /// The loop stops once the node is back, by this loop or because a
+    /// message dialled it first, or once no thread is left on it.
+    fn redial(self: &Arc<Self>, node: String) {
+        let shared = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut delay = shared.options.redial_first;
+            loop {
+                tokio::time::sleep(delay).await;
+                {
+                    let state = shared.lock();
+                    let wanted = state.threads.values().any(|placed| placed.node == node);
+                    if state.closing || !state.lost.contains(&node) || !wanted {
+                        return;
+                    }
+                }
+                match shared.link(&node).await {
+                    Ok(_) => return,
+                    Err(detail) => {
+                        delay = (delay * 2).min(REDIAL_MAX);
+                        shared.options.log.warn(
+                            "a node could not be redialed; trying again",
+                            &fields([
+                                ("node", LogValue::from(node.as_str())),
+                                ("detail", LogValue::from(detail)),
+                                ("retry_in_s", LogValue::from(delay.as_secs())),
+                            ]),
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    async fn reply(&self, message: IncomingMessage, text: String) {
+        (self.options.reply_in_channel)(message, Answer::Text(text)).await;
+    }
+}
+
+/// Opens a channel to a node and exchanges `Hello`s on it.
+///
+/// The head names what it has applied for each thread on the node, so the
+/// node sends only what the head has not shown. A node that answers with
+/// another frame version is refused with both versions named.
+///
+/// The node's `Hello` must arrive within `limit`. A node that accepts the
+/// connection and then says nothing has its channel stopped, which releases
+/// the read waiting on it.
+async fn open(
+    dial: Arc<dyn Dial>,
+    node: ConfiguredNode,
+    applied_seq: BTreeMap<String, u64>,
+    limit: Duration,
+) -> Result<Channel, String> {
+    let name = node.name.clone();
+    let mut channel = tokio::task::spawn_blocking(move || {
+        let mut channel = dial.dial(&node)?;
+        channel.writer.write(&Frame::Hello {
+            version: FRAME_VERSION,
+            applied_seq,
+        })?;
+        Ok::<_, String>(channel)
+    })
+    .await
+    .map_err(|error| format!("the dial task failed: {error}"))??;
+    let mut reader = channel.reader;
+    let reading = tokio::task::spawn_blocking(move || {
+        let frame = reader.read();
+        (reader, frame)
+    });
+    let Ok(joined) = tokio::time::timeout(limit, reading).await else {
+        (channel.stop)();
+        return Err(format!(
+            "{name} did not answer the link's Hello within {}s",
+            limit.as_secs()
+        ));
+    };
+    let (reader, frame) = joined.map_err(|error| format!("the read task failed: {error}"))?;
+    channel.reader = reader;
+    match frame? {
+        Frame::Hello { version, .. } if version == FRAME_VERSION => Ok(channel),
+        Frame::Hello { version, .. } => Err(format!(
+            "{name} speaks frame version {version} and this head speaks {FRAME_VERSION}; \
+             upgrade the older side"
+        )),
+        _ => Err(format!("{name} did not answer with Hello")),
+    }
+}
+
+/// Writes one frame off the async runtime, since a full pipe would block.
+///
+/// A write that does not finish within `limit` stops the link, which
+/// releases the blocked write. The link's reader then sees it end, and the
+/// node is redialled as a lost one.
+async fn write(writer: Writer, frame: Frame, limit: Duration) -> Result<(), String> {
+    let writing = {
+        let writer = Arc::clone(&writer);
+        tokio::task::spawn_blocking(move || {
+            writer
+                .frames
+                .lock()
+                .expect("the node link writer lock")
+                .write(&frame)
+        })
+    };
+    let Ok(joined) = tokio::time::timeout(limit, writing).await else {
+        (writer.stop)();
+        return Err(format!(
+            "a write to the node did not finish within {}s, so the link was closed",
+            limit.as_secs()
+        ));
+    };
+    joined.map_err(|error| format!("the write task failed: {error}"))?
+}
+
+/// The heartbeat a head sends to ask a node for its own.
+///
+/// Only the node's answer carries counts; this one names the node and
+/// leaves every count at zero.
+fn ping(node: &str) -> Frame {
+    Frame::Heartbeat {
+        version: FRAME_VERSION,
+        node: node.to_owned(),
+        sessions: 0,
+        queue: 0,
+        events_behind: 0,
+        provider_429: 0,
+        limits: Limits {
+            max_concurrent_turns: 0,
+            max_live_sessions: 0,
+            max_queue_length: 0,
+        },
+        models: Vec::new(),
+        usage: Vec::new(),
+    }
+}
+
+/// A warning shown in a thread.
+fn notice(text: String) -> SessionEvent {
+    SessionEvent::Notice {
+        text,
+        level: NoticeLevel::Warning,
+        card: None,
+    }
+}
+
+/// The message a node receives, built from a chat message.
+fn incoming(raw: &RawMessage) -> IncomingMessage {
+    IncomingMessage {
+        id: raw.id.clone(),
+        author_id: raw.author_id.clone(),
+        channel_id: raw.channel_id.clone(),
+        author_name: raw.author_name.clone(),
+        content: raw.content.clone(),
+        attachments: raw
+            .attachments
+            .iter()
+            .map(|file| RawAttachment {
+                id: file.id.clone(),
+                name: file.name.clone(),
+                url: file.url.clone(),
+                size: file.size,
+                content_type: file.content_type.clone(),
+            })
+            .collect(),
+        from_interface: false,
+    }
+}
+
+/// The attachment metadata the node fetches itself.
+fn attachment(raw: &RawAttachment) -> Attachment {
+    Attachment {
+        id: raw.id.clone(),
+        name: raw.name.clone(),
+        url: raw.url.clone(),
+        size: raw.size,
+        content_type: raw.content_type.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests;

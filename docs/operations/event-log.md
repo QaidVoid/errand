@@ -63,21 +63,30 @@ Replay is therefore not cut short by the transcript's entry or byte caps: a
 session far past those bounds still replays in order from any sequence the
 log still holds.
 
-A head keeps an applied sequence per session and sends a replay request from
-that sequence. The node advances the applied sequence before it posts each
-frame. Replay runs at lower priority than live events, releasing one record
-for a fixed number of live events, so a long history cannot starve new
-activity. When the link is cut, replay resumes from the head's applied
-sequence and reproduces the live stream with no duplicate and no hole.
+A head keeps an applied sequence per session and names it in the `Hello` that
+opens each link. The node records a sequence as sent once its frame is
+written. Live events travel with the sequence the log gave them, so the link and
+the log number every event the same way. A session's unsent history goes out
+before its live events, in log order, and takes turns with the other sessions
+on the link so a long history cannot hold them back. The node skips any
+sequence it has already sent, so history read from the log and the same
+events still queued for the link are sent once. When the link is cut, replay
+resumes from the head's applied sequence and reproduces the live stream with
+no duplicate and no hole.
 
-## At-most-once posts and the crash gap
+## Gaps and a head that crashes
 
-Recording the applied sequence before the post gives at-most-once delivery:
-a sequence already recorded is never posted twice. The cost is a visible hole
-if the process stops between recording a sequence and delivering its frame.
-The head never saw that event, so the node cannot send it again without a
-duplicate. On the next Hello the node reports the recorded but unposted range
-as a gap. The head skips that range and the missing event becomes a hole in
-the stream rather than a frame posted twice. A link cut and a crash are
-different failure models: the link cut replays without duplication, while the
-crash leaves a gap.
+When the node replays history and the log no longer holds part of it,
+because the cap dropped it, a restart lost it, or it was never written, the
+node sends a `Gap` frame for the missing range where those events would have
+been. The head tells the thread which events could not be replayed, and moves
+past the range rather than waiting for it.
+
+A head that stops cleanly writes the last sequence it showed in each thread,
+so the next head replays exactly the rest. A head that dies without stopping
+has written it at most 15 seconds earlier, at its last heartbeat round. The
+next head then shows the events after that point again. Events the dead head
+had taken but not yet shown in chat are not lost, because the next head asks
+from the sequence written before them. The node cannot tell what a chat
+thread actually displayed, so no gap is reported for a head crash; the cost
+is a short repeat, never a silent hole.

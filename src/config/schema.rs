@@ -990,8 +990,11 @@ pub struct NodeConfig {
     ///
     /// Must be non-empty: without an address the head cannot open the link.
     pub address: String,
-    /// The key authenticating this node to the head. Must be non-empty.
-    pub key: String,
+    /// The head's private key for this node, passed to `ssh -i`.
+    ///
+    /// Must be non-empty, must exist at startup, and must not be readable by
+    /// group or others.
+    pub identity_file: String,
     /// What this node advertises it can carry.
     ///
     /// These are the node's own limits, read on the head at enrolment rather

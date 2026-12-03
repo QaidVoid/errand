@@ -13,7 +13,7 @@ use crate::log::{LogFields, Logger};
 use crate::node::protocol::FRAME_VERSION;
 use crate::node::protocol::Frame;
 use crate::session::event::SessionEvent;
-use crate::session::event_log::{EventRecord, Recorded};
+use crate::session::event_log::{EventLog, EventRecord, MemoryFiles, Recorded};
 use crate::session::link_view::{LinkQueue, LinkSender, LinkView};
 use crate::session::views::ViewFanOut;
 
@@ -29,9 +29,8 @@ struct Sent {
 enum Kind {
     Post(String),
     Thinking(String),
-    Upload(String),
-    Attachment(String),
     Withdraw(String),
+    Gap(u64, u64),
 }
 
 fn sent(frame: Frame) -> Sent {
@@ -46,8 +45,6 @@ fn sent(frame: Frame) -> Sent {
             let kind = match event {
                 SessionEvent::Post { text, .. } => Kind::Post(text),
                 SessionEvent::Thinking { text } => Kind::Thinking(text),
-                SessionEvent::Upload { name, .. } => Kind::Upload(name),
-                SessionEvent::Attachment { name, .. } => Kind::Attachment(name),
                 other => panic!("unexpected event: {other:?}"),
             };
             Sent {
@@ -68,7 +65,17 @@ fn sent(frame: Frame) -> Sent {
                 kind: Kind::Withdraw(message_id),
             }
         }
-        other => panic!("the writer only sends event and withdrawal frames: {other:?}"),
+        Frame::Gap {
+            thread_id,
+            from_seq,
+            to_seq,
+            ..
+        } => Sent {
+            thread: thread_id,
+            seq: 0,
+            kind: Kind::Gap(from_seq, to_seq),
+        },
+        other => panic!("the writer only sends event, withdrawal and gap frames: {other:?}"),
     }
 }
 
@@ -150,30 +157,32 @@ fn source_for(map: BTreeMap<String, Vec<EventRecord>>) -> impl Fn(&str, u64) -> 
     }
 }
 
-fn upload(name: &str) -> SessionEvent {
-    SessionEvent::Upload {
-        name: name.to_owned(),
-        bytes: vec![1, 2],
-        caption: String::new(),
-    }
-}
-
-fn attachment(name: &str) -> SessionEvent {
-    SessionEvent::Attachment {
-        name: name.to_owned(),
-        size: 2,
-        file: None,
-        caption: None,
-    }
-}
-
-fn queue_with(events: Vec<SessionEvent>) -> (LinkSender, LinkQueue) {
+/// A queue holding the given events under the given sequences.
+fn queue_of(events: Vec<(u64, SessionEvent)>) -> (LinkSender, LinkQueue) {
     let queue = LinkQueue::new(events.len().max(1));
     let sender = queue.sender();
-    for event in events {
-        assert!(sender.try_send(event));
+    for (seq, event) in events {
+        assert!(sender.try_send(seq, event));
     }
     (sender, queue)
+}
+
+/// A queue holding the given events, numbered from one.
+fn queue_with(events: Vec<SessionEvent>) -> (LinkSender, LinkQueue) {
+    queue_of((1..).zip(events).collect())
+}
+
+fn seqs(frames: &[Sent]) -> Vec<u64> {
+    frames.iter().map(|item| item.seq).collect()
+}
+
+async fn run_closed(writer: &mut LinkWriter) -> Vec<Sent> {
+    let mut sink = Recording::default();
+    writer
+        .run(&mut sink)
+        .await
+        .expect("the sink accepts frames");
+    sink.frames
 }
 
 #[tokio::test]
@@ -186,38 +195,25 @@ async fn two_sessions_interleave_fairly() {
     qa.sender().close();
     qb.sender().close();
 
-    let mut sink = Recording::default();
-    writer
-        .run(&mut sink)
-        .await
-        .expect("the sink accepts frames");
+    let frames = run_closed(&mut writer).await;
 
-    let threads: Vec<&str> = sink
-        .frames
-        .iter()
-        .map(|item| item.thread.as_str())
-        .collect();
+    let threads: Vec<&str> = frames.iter().map(|item| item.thread.as_str()).collect();
     assert_eq!(threads, ["alpha", "beta", "alpha", "beta", "alpha", "beta"]);
-    let a: Vec<&str> = sink
-        .frames
-        .iter()
-        .filter(|item| item.thread == "alpha")
-        .map(|item| match &item.kind {
-            Kind::Post(text) => text.as_str(),
-            _ => panic!("expected a post"),
-        })
-        .collect();
-    let b: Vec<&str> = sink
-        .frames
-        .iter()
-        .filter(|item| item.thread == "beta")
-        .map(|item| match &item.kind {
-            Kind::Post(text) => text.as_str(),
-            _ => panic!("expected a post"),
-        })
-        .collect();
-    assert_eq!(a, ["a1", "a2", "a3"]);
-    assert_eq!(b, ["b1", "b2", "b3"]);
+    let texts = |thread: &str| -> Vec<Kind> {
+        frames
+            .iter()
+            .filter(|item| item.thread == thread)
+            .map(|item| item.kind.clone())
+            .collect()
+    };
+    assert_eq!(
+        texts("alpha"),
+        ["a1", "a2", "a3"].map(|text| Kind::Post(text.to_owned()))
+    );
+    assert_eq!(
+        texts("beta"),
+        ["b1", "b2", "b3"].map(|text| Kind::Post(text.to_owned()))
+    );
     assert_eq!(writer.session_count(), 0);
 }
 
@@ -231,13 +227,8 @@ async fn a_busy_session_does_not_starve_another() {
     busy.sender().close();
     quiet.sender().close();
 
-    let mut sink = Recording::default();
-    writer
-        .run(&mut sink)
-        .await
-        .expect("the sink accepts frames");
-    let quiet_index = sink
-        .frames
+    let frames = run_closed(&mut writer).await;
+    let quiet_index = frames
         .iter()
         .position(|item| item.thread == "quiet")
         .expect("the quiet session was drained");
@@ -248,70 +239,11 @@ async fn a_busy_session_does_not_starve_another() {
 }
 
 #[tokio::test]
-async fn upload_and_attachment_stay_adjacent_and_in_order() {
-    let mut writer = LinkWriter::new();
-    let events = vec![
-        post("before"),
-        upload("file"),
-        attachment("file"),
-        post("after"),
-    ];
-    let (_sender, queue) = queue_with(events);
-    writer.add("thread", queue.clone());
-    queue.sender().close();
-
-    let mut sink = Recording::default();
-    writer
-        .run(&mut sink)
-        .await
-        .expect("the sink accepts frames");
-    let kinds: Vec<&Kind> = sink.frames.iter().map(|item| &item.kind).collect();
-    assert_eq!(
-        kinds,
-        [
-            &Kind::Post("before".to_owned()),
-            &Kind::Upload("file".to_owned()),
-            &Kind::Attachment("file".to_owned()),
-            &Kind::Post("after".to_owned()),
-        ]
-    );
-    let seqs: Vec<u64> = sink.frames.iter().map(|item| item.seq).collect();
-    assert_eq!(seqs, [1, 2, 3, 4]);
-}
-
-#[tokio::test]
-async fn an_upload_pair_stays_adjacent_across_sessions() {
-    let mut writer = LinkWriter::new();
-    let events = vec![upload("file"), attachment("file"), post("tail")];
-    let (_a, qa) = queue_with(events);
-    let (_b, qb) = queue_with(vec![post("b1"), post("b2")]);
-    writer.add("alpha", qa.clone());
-    writer.add("beta", qb.clone());
-    qa.sender().close();
-    qb.sender().close();
-
-    let mut sink = Recording::default();
-    writer
-        .run(&mut sink)
-        .await
-        .expect("the sink accepts frames");
-    let kinds: Vec<&Kind> = sink.frames.iter().map(|item| &item.kind).collect();
-    assert_eq!(
-        kinds,
-        [
-            &Kind::Upload("file".to_owned()),
-            &Kind::Attachment("file".to_owned()),
-            &Kind::Post("b1".to_owned()),
-            &Kind::Post("tail".to_owned()),
-            &Kind::Post("b2".to_owned()),
-        ]
-    );
-}
-
-#[tokio::test]
 async fn a_sleeping_sink_does_not_block_enqueue() {
     let mut writer = LinkWriter::new();
-    let (sender, queue) = queue_with(vec![post("first")]);
+    let queue = LinkQueue::new(4);
+    let sender = queue.sender();
+    assert!(sender.try_send(1, post("first")));
     writer.add("thread", queue.clone());
 
     let entered = Arc::new(Notify::new());
@@ -327,7 +259,7 @@ async fn a_sleeping_sink_does_not_block_enqueue() {
     entered.notified().await;
 
     let queued = tokio::time::timeout(Duration::from_millis(100), async {
-        assert!(sender.try_send(post("second")));
+        assert!(sender.try_send(2, post("second")));
     })
     .await;
     assert!(
@@ -356,8 +288,8 @@ async fn a_slow_writer_keeps_event_order() {
     };
 
     let driving = async {
-        for n in 0..3 {
-            assert!(sender.try_send(post(&format!("event-{n}"))));
+        for n in 1..=3 {
+            assert!(sender.try_send(n, post(&format!("event-{n}"))));
             tokio::task::yield_now().await;
         }
         sender.close();
@@ -371,16 +303,273 @@ async fn a_slow_writer_keeps_event_order() {
         .await
         .expect("the writer must drain the queue");
     assert_eq!(saw.load(Ordering::SeqCst), 3);
-    let seqs: Vec<u64> = frames.iter().map(|item| item.seq).collect();
-    assert_eq!(seqs, [1, 2, 3]);
-    let texts: Vec<String> = frames
+    assert_eq!(seqs(&frames), [1, 2, 3]);
+}
+
+/// The log is read when a session joins, while the queue may already hold
+/// the newest of the same events. Each sequence goes out once, in order.
+#[tokio::test]
+async fn history_and_queued_events_that_overlap_are_sent_once() {
+    let mut writer = LinkWriter::new().with_replay(source_for(BTreeMap::from([(
+        "thread".to_owned(),
+        records(&[1, 2, 3, 4, 5]),
+    )])));
+    let (_sender, queue) = queue_of(vec![
+        (4, thinking("replay-4")),
+        (5, thinking("replay-5")),
+        (6, post("live")),
+    ]);
+    writer.add("thread", queue.clone());
+    queue.sender().close();
+
+    let frames = run_closed(&mut writer).await;
+    assert_eq!(seqs(&frames), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(frames[5].kind, Kind::Post("live".to_owned()));
+}
+
+#[tokio::test]
+async fn replay_starts_after_the_applied_sequence() {
+    let mut writer = LinkWriter::new().with_replay(source_for(BTreeMap::from([(
+        "thread".to_owned(),
+        records(&[1, 2, 3, 4, 5]),
+    )])));
+    writer.set_applied_seq("thread", 3);
+    let (_sender, queue) = queue_of(vec![(6, post("live"))]);
+    writer.add("thread", queue.clone());
+    queue.sender().close();
+
+    let frames = run_closed(&mut writer).await;
+    assert_eq!(
+        frames.iter().map(|item| &item.kind).collect::<Vec<_>>(),
+        [
+            &Kind::Thinking("replay-4".to_owned()),
+            &Kind::Thinking("replay-5".to_owned()),
+            &Kind::Post("live".to_owned()),
+        ],
+    );
+    assert_eq!(seqs(&frames), [4, 5, 6]);
+}
+
+/// History the log no longer holds goes out as a gap where it would have
+/// been, so the head knows the hole is real.
+#[tokio::test]
+async fn a_hole_in_the_history_is_reported_as_a_gap() {
+    let mut writer = LinkWriter::new().with_replay(source_for(BTreeMap::from([(
+        "thread".to_owned(),
+        records(&[3, 4, 7]),
+    )])));
+    writer.set_applied_seq("thread", 1);
+    let (_sender, queue) = queue_of(vec![(8, post("live"))]);
+    writer.add("thread", queue.clone());
+    queue.sender().close();
+
+    let frames = run_closed(&mut writer).await;
+    assert_eq!(
+        frames
+            .iter()
+            .map(|item| item.kind.clone())
+            .collect::<Vec<_>>(),
+        [
+            Kind::Gap(2, 2),
+            Kind::Thinking("replay-3".to_owned()),
+            Kind::Thinking("replay-4".to_owned()),
+            Kind::Gap(5, 6),
+            Kind::Thinking("replay-7".to_owned()),
+            Kind::Post("live".to_owned()),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn a_session_without_history_sends_only_live_events() {
+    let mut writer = LinkWriter::new().with_replay(source_for(BTreeMap::new()));
+    let (_sender, queue) = queue_with(vec![post("only")]);
+    writer.add("thread", queue.clone());
+    queue.sender().close();
+
+    let frames = run_closed(&mut writer).await;
+    assert_eq!(seqs(&frames), [1]);
+    assert_eq!(frames[0].kind, Kind::Post("only".to_owned()));
+}
+
+/// A session's history spends its turns like live events do, so a long
+/// history on one session does not hold another session's events back.
+#[tokio::test]
+async fn a_long_history_takes_turns_with_other_sessions() {
+    let mut writer = LinkWriter::new().with_replay(source_for(BTreeMap::from([(
+        "alpha".to_owned(),
+        records(&(1..=20).collect::<Vec<_>>()),
+    )])));
+    let (_a, qa) = queue_of(Vec::new());
+    let (_b, qb) = queue_with(vec![post("b1")]);
+    writer.add("alpha", qa.clone());
+    writer.add("beta", qb.clone());
+    qa.sender().close();
+    qb.sender().close();
+
+    let frames = run_closed(&mut writer).await;
+    let beta = frames
         .iter()
-        .map(|item| match &item.kind {
-            Kind::Post(text) => text.clone(),
-            _ => panic!("expected a post"),
-        })
-        .collect();
-    assert_eq!(texts, ["event-0", "event-1", "event-2"]);
+        .position(|item| item.thread == "beta")
+        .expect("beta was sent");
+    assert!(beta <= 1, "beta waited behind alpha's history: {beta}");
+    assert_eq!(frames.len(), 21);
+}
+
+#[tokio::test]
+async fn replay_sends_withdrawals_between_events_in_log_order() {
+    let mut writer = LinkWriter::new().with_replay(source_for(BTreeMap::from([(
+        "thread".to_owned(),
+        post_withdraw_post(),
+    )])));
+    let (_sender, queue) = queue_of(Vec::new());
+    writer.add("thread", queue.clone());
+    queue.sender().close();
+
+    let frames = run_closed(&mut writer).await;
+    assert_eq!(
+        frames,
+        [
+            Sent {
+                thread: "thread".to_owned(),
+                seq: 1,
+                kind: Kind::Post("before".to_owned()),
+            },
+            Sent {
+                thread: "thread".to_owned(),
+                seq: 0,
+                kind: Kind::Withdraw("m-2".to_owned()),
+            },
+            Sent {
+                thread: "thread".to_owned(),
+                seq: 3,
+                kind: Kind::Post("after".to_owned()),
+            },
+        ]
+    );
+}
+
+/// A resumed session hands the writer a new queue under the same thread. Its
+/// log continues, and nothing the first queue sent is sent again.
+#[tokio::test]
+async fn a_new_queue_for_a_thread_continues_after_what_was_sent() {
+    let mut writer = LinkWriter::new().with_replay(source_for(BTreeMap::from([(
+        "thread".to_owned(),
+        records(&[1, 2]),
+    )])));
+    let (first, queue) = queue_of(vec![(3, post("first-live"))]);
+    writer.add("thread", queue);
+    first.close();
+    assert_eq!(seqs(&run_closed(&mut writer).await), [1, 2, 3]);
+
+    let (second, queue) = queue_of(vec![(4, post("second-live"))]);
+    writer.add("thread", queue);
+    second.close();
+    let frames = run_closed(&mut writer).await;
+    assert_eq!(seqs(&frames), [4]);
+    assert_eq!(frames[0].kind, Kind::Post("second-live".to_owned()));
+}
+
+#[tokio::test]
+async fn replay_frames_keep_record_sequences_across_a_gap() {
+    let mut writer = LinkWriter::new().with_replay(source_for(BTreeMap::from([(
+        "thread".to_owned(),
+        records(&[4, 7, 9]),
+    )])));
+    let (_sender, queue) = queue_of(vec![(10, post("live"))]);
+    writer.add("thread", queue.clone());
+    queue.sender().close();
+
+    let frames = run_closed(&mut writer).await;
+    let (gaps, events): (Vec<_>, Vec<_>) = frames
+        .into_iter()
+        .partition(|item| matches!(item.kind, Kind::Gap(..)));
+    assert_eq!(
+        seqs(&events),
+        [4, 7, 9, 10],
+        "replays carry the log's own seqs"
+    );
+    assert_eq!(
+        gaps.into_iter().map(|item| item.kind).collect::<Vec<_>>(),
+        [Kind::Gap(1, 3), Kind::Gap(5, 6), Kind::Gap(8, 8)]
+    );
+}
+
+/// A durable event the queue had no room for is still in the log, so the
+/// writer reads the log again rather than losing it.
+#[tokio::test]
+async fn an_event_the_queue_refused_is_recovered_from_the_log() {
+    let log: Arc<Mutex<Vec<EventRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let reading = Arc::clone(&log);
+    let mut writer = LinkWriter::new().with_replay(move |_: &str, from_seq: u64| {
+        reading
+            .lock()
+            .expect("the fixture log lock")
+            .iter()
+            .filter(|record| record.seq >= from_seq)
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    let queue = LinkQueue::new(1);
+    let sender = queue.sender();
+    writer.add("thread", queue.clone());
+
+    log.lock()
+        .expect("the fixture log lock")
+        .extend(records(&[1, 2, 3]));
+    assert!(sender.try_send(1, post("one")));
+    assert!(!sender.try_send(2, post("two")));
+    assert!(!sender.try_send(3, post("three")));
+    sender.close();
+
+    let frames = run_closed(&mut writer).await;
+    assert_eq!(seqs(&frames), [1, 2, 3]);
+}
+
+/// A node session runs on while its link is replaced. The new link is told
+/// what the head applied, reads the rest from the session's log, and the same
+/// events still queued for the old link are not sent twice.
+#[tokio::test]
+async fn each_event_arrives_once_across_a_link_change() {
+    let fan = Arc::new(fixed_fan());
+    let queue = LinkQueue::new(64);
+    let attached = fan.clone().attach(Arc::new(LinkView::new(&queue))).await;
+    let reading = Arc::clone(&fan);
+    let replay = move |_: &str, from_seq: u64| reading.records_from(from_seq);
+
+    for text in ["one", "two", "three"] {
+        fan.send(post(text)).await;
+    }
+    let mut first = LinkWriter::new().with_replay(replay.clone());
+    first.add("thread", queue.clone());
+    let mut sink = Recording::default();
+    for _ in 0..2 {
+        first
+            .serve("thread", &mut sink)
+            .expect("the sink accepts frames");
+    }
+    assert_eq!(
+        seqs(&sink.frames),
+        [1, 2],
+        "the old link went away after two"
+    );
+
+    fan.send(post("four")).await;
+    let mut second = LinkWriter::new().with_replay(replay);
+    second.set_applied_seq("thread", 2);
+    second.add("thread", queue.clone());
+    queue.sender().close();
+    let frames = run_closed(&mut second).await;
+
+    assert_eq!(seqs(&frames), [3, 4]);
+    assert_eq!(
+        frames.iter().map(|item| &item.kind).collect::<Vec<_>>(),
+        [
+            &Kind::Post("three".to_owned()),
+            &Kind::Post("four".to_owned())
+        ]
+    );
+    attached.detach();
 }
 
 /// Delay each frame stands in for on a slow socket.
@@ -413,10 +602,13 @@ impl FrameSink for SleepingSink {
     }
 }
 
-/// A fan-out that stamps the record with a fixed time.
+/// A fan-out with an in-memory log that stamps records with a fixed time.
 fn fixed_fan() -> ViewFanOut {
     let log = Logger::new(LogFields::new(), Arc::new(|_level, _line| {}));
-    ViewFanOut::new(log).with_clock(|| 0)
+    let event_log = EventLog::with_clock(Box::new(MemoryFiles::new()), None, || 0);
+    ViewFanOut::new(log)
+        .with_clock(|| 0)
+        .with_event_log(event_log)
 }
 
 /// A view that waits for the sink, standing in for a link in the fan-out.
@@ -464,9 +656,9 @@ async fn a_sleeping_writer_does_not_change_turn_wall_time() {
         "a view that waits inside the fan-out must show up in the turn: {slow_view:?}"
     );
 
-    let (view, queue) = LinkView::paired(16, usize::MAX);
+    let queue = LinkQueue::new(16);
     let fan = Arc::new(fixed_fan());
-    let attached = fan.clone().attach(Arc::new(view)).await;
+    let attached = fan.clone().attach(Arc::new(LinkView::new(&queue))).await;
     let sender = queue.sender();
     let mut writer = LinkWriter::new();
     writer.add("thread", queue.clone());
@@ -483,7 +675,10 @@ async fn a_sleeping_writer_does_not_change_turn_wall_time() {
     });
 
     let busy = send_turn(&fan, &TURN).await;
-    assert_eq!(queue.len(), TURN.len());
+    assert!(
+        queue.len() >= TURN.len() - 1,
+        "the sleeping writer took more than its first event"
+    );
     assert!(
         busy < quiet + DRAIN_SLEEP,
         "the turn waited for the sleeping writer: {busy:?} versus {quiet:?}"
@@ -527,296 +722,4 @@ impl FrameSink for SlowSink {
         self.frames.push(sent(frame));
         Ok(())
     }
-}
-
-#[tokio::test]
-async fn replay_yields_to_live_events_after_the_first_walk() {
-    let mut writer = LinkWriter::new().with_replay(source_for(BTreeMap::from([(
-        "thread".to_owned(),
-        records(&[1, 2, 3, 4, 5, 6, 7, 8]),
-    )])));
-    let queue = LinkQueue::new(16);
-    let sender = queue.sender();
-    writer.add("thread", queue.clone());
-    assert!(sender.try_send(post("live-1")));
-
-    let driving = async {
-        tokio::task::yield_now().await;
-        for n in 2..=4 {
-            assert!(sender.try_send(post(&format!("live-{n}"))));
-            tokio::task::yield_now().await;
-        }
-        sender.close();
-        let mut sink = Recording::default();
-        writer
-            .run(&mut sink)
-            .await
-            .expect("the sink accepts frames");
-        sink.frames
-    };
-    let frames = tokio::time::timeout(Duration::from_secs(3), driving)
-        .await
-        .expect("the writer must drain the session");
-    let seqs: Vec<u64> = frames.iter().map(|item| item.seq).collect();
-    assert_eq!(seqs, (1..=12).collect::<Vec<u64>>());
-    let replays = frames
-        .iter()
-        .filter(|item| matches!(item.kind, Kind::Thinking(_)))
-        .count();
-    assert_eq!(replays, 8, "every record is sent exactly once");
-    let lives = frames
-        .iter()
-        .filter(|item| matches!(item.kind, Kind::Post(_)))
-        .count();
-    assert_eq!(lives, 4);
-}
-
-#[tokio::test]
-async fn replay_from_applied_seq_precedes_live_events() {
-    let mut writer = LinkWriter::new().with_replay(source_for(BTreeMap::from([(
-        "thread".to_owned(),
-        records(&[1, 2, 3, 4, 5]),
-    )])));
-    writer.set_applied_seq("thread", 3);
-    let (_sender, queue) = queue_with(vec![post("live")]);
-    writer.add("thread", queue.clone());
-    queue.sender().close();
-
-    let mut sink = Recording::default();
-    writer
-        .run(&mut sink)
-        .await
-        .expect("the sink accepts frames");
-    let seqs: Vec<u64> = sink.frames.iter().map(|item| item.seq).collect();
-    assert_eq!(seqs, [4, 5, 6]);
-    let kinds: Vec<&Kind> = sink.frames.iter().map(|item| &item.kind).collect();
-    assert_eq!(
-        kinds,
-        [
-            &Kind::Thinking("replay-4".to_owned()),
-            &Kind::Thinking("replay-5".to_owned()),
-            &Kind::Post("live".to_owned()),
-        ],
-        "records 3..N go out before the live event"
-    );
-}
-
-#[tokio::test]
-async fn replay_from_one_emits_all_records_then_live() {
-    let mut writer = LinkWriter::new().with_replay(source_for(BTreeMap::from([(
-        "thread".to_owned(),
-        records(&[1, 2, 3]),
-    )])));
-    let (_sender, queue) = queue_with(vec![post("live-a"), post("live-b")]);
-    writer.add("thread", queue.clone());
-    queue.sender().close();
-
-    let mut sink = Recording::default();
-    writer
-        .run(&mut sink)
-        .await
-        .expect("the sink accepts frames");
-    let seqs: Vec<u64> = sink.frames.iter().map(|item| item.seq).collect();
-    assert_eq!(seqs, [1, 2, 3, 4, 5]);
-    let kinds: Vec<&Kind> = sink.frames.iter().map(|item| &item.kind).collect();
-    assert_eq!(
-        kinds,
-        [
-            &Kind::Thinking("replay-1".to_owned()),
-            &Kind::Thinking("replay-2".to_owned()),
-            &Kind::Thinking("replay-3".to_owned()),
-            &Kind::Post("live-a".to_owned()),
-            &Kind::Post("live-b".to_owned()),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn a_session_without_replay_sends_only_live_events() {
-    let mut writer = LinkWriter::new().with_replay(source_for(BTreeMap::new()));
-    let (_sender, queue) = queue_with(vec![post("only")]);
-    writer.add("thread", queue.clone());
-    queue.sender().close();
-
-    let mut sink = Recording::default();
-    writer
-        .run(&mut sink)
-        .await
-        .expect("the sink accepts frames");
-    assert_eq!(sink.frames.len(), 1);
-    assert_eq!(sink.frames[0].seq, 1);
-    assert_eq!(sink.frames[0].kind, Kind::Post("only".to_owned()));
-}
-
-#[tokio::test]
-async fn replay_and_live_do_not_interleave_incorrectly() {
-    let mut writer = LinkWriter::new().with_replay(source_for(BTreeMap::from([(
-        "thread".to_owned(),
-        records(&[1, 2, 3, 4, 5, 6, 7, 8]),
-    )])));
-    let queue = LinkQueue::new(16);
-    let sender = queue.sender();
-    writer.add("thread", queue.clone());
-
-    let driving = async {
-        for n in 0..4 {
-            assert!(sender.try_send(post(&format!("live-{n}"))));
-            tokio::task::yield_now().await;
-        }
-        sender.close();
-        let mut sink = Recording::default();
-        writer
-            .run(&mut sink)
-            .await
-            .expect("the sink accepts frames");
-        sink.frames
-    };
-    let frames = tokio::time::timeout(Duration::from_secs(3), driving)
-        .await
-        .expect("the writer must drain the session");
-
-    let seqs: Vec<u64> = frames.iter().map(|item| item.seq).collect();
-    let unique: std::collections::BTreeSet<u64> = seqs.iter().copied().collect();
-    assert_eq!(
-        unique.len(),
-        seqs.len(),
-        "a sequence was sent twice: {seqs:?}"
-    );
-    assert_eq!(
-        seqs,
-        (1..=12).collect::<Vec<u64>>(),
-        "replay and live share one counter"
-    );
-    let replays_first = frames
-        .iter()
-        .take(8)
-        .all(|item| matches!(item.kind, Kind::Thinking(_)));
-    assert!(replays_first, "the initial replay must precede live events");
-    let lives_last = frames
-        .iter()
-        .skip(8)
-        .all(|item| matches!(item.kind, Kind::Post(_)));
-    assert!(lives_last, "live events must follow the replay");
-}
-
-#[tokio::test]
-async fn replay_sends_withdrawals_between_events_in_log_order() {
-    let mut writer = LinkWriter::new().with_replay(source_for(BTreeMap::from([(
-        "thread".to_owned(),
-        post_withdraw_post(),
-    )])));
-    let (_sender, queue) = queue_with(Vec::new());
-    writer.add("thread", queue.clone());
-    queue.sender().close();
-
-    let mut sink = Recording::default();
-    writer
-        .run(&mut sink)
-        .await
-        .expect("the sink accepts frames");
-    assert_eq!(
-        sink.frames,
-        [
-            Sent {
-                thread: "thread".to_owned(),
-                seq: 1,
-                kind: Kind::Post("before".to_owned()),
-            },
-            Sent {
-                thread: "thread".to_owned(),
-                seq: 0,
-                kind: Kind::Withdraw("m-2".to_owned()),
-            },
-            Sent {
-                thread: "thread".to_owned(),
-                seq: 3,
-                kind: Kind::Post("after".to_owned()),
-            },
-        ]
-    );
-}
-
-#[tokio::test]
-async fn a_reused_id_starts_a_new_session_at_seq_one() {
-    let map = BTreeMap::from([("thread".to_owned(), records(&[1, 2]))]);
-    let source = source_for(map.clone());
-    let mut writer = LinkWriter::new().with_replay(source);
-    let (first_sender, first_queue) = queue_with(vec![post("first-live")]);
-    writer.add("thread", first_queue.clone());
-    first_sender.close();
-    let mut first_sink = Recording::default();
-    writer
-        .run(&mut first_sink)
-        .await
-        .expect("the sink accepts frames");
-    assert_eq!(
-        first_sink
-            .frames
-            .iter()
-            .map(|item| item.seq)
-            .collect::<Vec<_>>(),
-        [1, 2, 3]
-    );
-
-    let (second_sender, second_queue) = queue_with(vec![post("second-live")]);
-    writer.add("thread", second_queue.clone());
-    second_sender.close();
-    let mut second_sink = Recording::default();
-    writer
-        .run(&mut second_sink)
-        .await
-        .expect("the sink accepts frames");
-    assert_eq!(
-        second_sink
-            .frames
-            .iter()
-            .map(|item| item.seq)
-            .collect::<Vec<_>>(),
-        [1, 2, 3],
-        "the reused id replays from the start with fresh sequences"
-    );
-    assert_eq!(
-        second_sink
-            .frames
-            .iter()
-            .map(|item| &item.kind)
-            .collect::<Vec<_>>(),
-        [
-            &Kind::Thinking("replay-1".to_owned()),
-            &Kind::Thinking("replay-2".to_owned()),
-            &Kind::Post("second-live".to_owned()),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn replay_frames_keep_record_sequences_across_a_gap() {
-    let mut writer = LinkWriter::new().with_replay(source_for(BTreeMap::from([(
-        "thread".to_owned(),
-        records(&[4, 7, 9]),
-    )])));
-    let (_sender, queue) = queue_with(vec![post("live")]);
-    writer.add("thread", queue.clone());
-    queue.sender().close();
-
-    let mut sink = Recording::default();
-    writer
-        .run(&mut sink)
-        .await
-        .expect("the sink accepts frames");
-    let seqs: Vec<u64> = sink.frames.iter().map(|item| item.seq).collect();
-    assert_eq!(seqs, [4, 7, 9, 10], "replays carry the log's own seqs");
-    assert_eq!(
-        sink.frames
-            .iter()
-            .map(|item| &item.kind)
-            .collect::<Vec<_>>(),
-        [
-            &Kind::Thinking("replay-4".to_owned()),
-            &Kind::Thinking("replay-7".to_owned()),
-            &Kind::Thinking("replay-9".to_owned()),
-            &Kind::Post("live".to_owned()),
-        ],
-        "the live event follows the last replayed sequence"
-    );
 }

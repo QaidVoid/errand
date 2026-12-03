@@ -3474,10 +3474,11 @@ fn an_absent_fleet_is_none_and_an_empty_list_is_refused() {
     );
 }
 
-/// One node is read whole: its name, where to reach it, its key and the limits
-/// it advertises on its own, under the epoch the operator wrote.
+/// One node is read whole: its name, where to reach it, its identity file
+/// and the limits it advertises on its own, under the epoch the operator
+/// wrote.
 #[test]
-fn a_fleet_names_its_nodes_addresses_keys_limits_and_epoch() {
+fn a_fleet_names_its_nodes_addresses_identity_files_limits_and_epoch() {
     let config = validate_config(&valid(json!({
         "fleet": {
             "epoch": 7,
@@ -3485,7 +3486,7 @@ fn a_fleet_names_its_nodes_addresses_keys_limits_and_epoch() {
                 {
                     "name": "node-a",
                     "address": "ssh://node-a.example",
-                    "key": "a-node-key",
+                    "identityFile": "a-node-key",
                     "limits": {
                         "maxConcurrentTurns": 8,
                         "maxLiveSessions": 16,
@@ -3495,7 +3496,7 @@ fn a_fleet_names_its_nodes_addresses_keys_limits_and_epoch() {
                 {
                     "name": "node-b",
                     "address": "ssh://node-b.example",
-                    "key": "b-node-key",
+                    "identityFile": "b-node-key",
                 },
             ],
         },
@@ -3507,7 +3508,7 @@ fn a_fleet_names_its_nodes_addresses_keys_limits_and_epoch() {
     assert_eq!(fleet.nodes.len(), 2);
     assert_eq!(fleet.nodes[0].name, "node-a");
     assert_eq!(fleet.nodes[0].address, "ssh://node-a.example");
-    assert_eq!(fleet.nodes[0].key, "a-node-key");
+    assert_eq!(fleet.nodes[0].identity_file, "a-node-key");
     assert_eq!(fleet.nodes[0].limits.max_concurrent_turns, 8);
     assert_eq!(fleet.nodes[0].limits.max_live_sessions, 16);
     assert_eq!(fleet.nodes[0].limits.max_queue_length, 64);
@@ -3515,6 +3516,24 @@ fn a_fleet_names_its_nodes_addresses_keys_limits_and_epoch() {
         fleet.nodes[1].limits.max_concurrent_turns,
         defaults::MAX_CONCURRENT_TURNS
     );
+}
+
+/// A node address that starts with `-` would reach ssh as an option, so the
+/// file is refused with the URI form to use instead.
+#[test]
+fn a_node_address_that_reads_as_an_option_is_refused() {
+    assert!(problems_contain(
+        &valid(json!({
+            "fleet": {
+                "nodes": [{
+                    "name": "node-a",
+                    "address": "-oProxyCommand=touch /tmp/owned",
+                    "identityFile": "a-key",
+                }],
+            },
+        })),
+        "fleet.nodes[0].address must not start with '-'"
+    ));
 }
 
 /// A fleet with no epoch says it is the first list; an epoch is reported
@@ -3526,7 +3545,7 @@ fn a_fleet_epoch_defaults_to_zero_and_is_reported_as_written() {
             "fleet": {
                 "epoch": epoch,
                 "nodes": [
-                    { "name": "node-a", "address": "ssh://a.example", "key": "a-key" },
+                    { "name": "node-a", "address": "ssh://a.example", "identityFile": "a-key" },
                 ],
             },
         }))
@@ -3536,7 +3555,7 @@ fn a_fleet_epoch_defaults_to_zero_and_is_reported_as_written() {
 
     let config = validate_config(&valid(json!({
         "fleet": {
-            "nodes": [{ "name": "node-a", "address": "ssh://a.example", "key": "a-key" }],
+            "nodes": [{ "name": "node-a", "address": "ssh://a.example", "identityFile": "a-key" }],
         },
     })))
     .expect("an omitted epoch resolves");
@@ -3565,7 +3584,7 @@ fn a_fleet_epoch_must_be_a_finite_whole_count() {
         let raw = valid(json!({
             "fleet": {
                 "epoch": bad,
-                "nodes": [{ "name": "node-a", "address": "ssh://a.example", "key": "a-key" }],
+                "nodes": [{ "name": "node-a", "address": "ssh://a.example", "identityFile": "a-key" }],
             },
         }));
         let problems = problems_of(&raw);
@@ -3584,8 +3603,8 @@ fn duplicate_node_names_are_refused() {
     let problems = problems_of(&valid(json!({
         "fleet": {
             "nodes": [
-                { "name": "node-a", "address": "ssh://a.example", "key": "a-key" },
-                { "name": "node-a", "address": "ssh://b.example", "key": "b-key" },
+                { "name": "node-a", "address": "ssh://a.example", "identityFile": "a-key" },
+                { "name": "node-a", "address": "ssh://b.example", "identityFile": "b-key" },
             ],
         },
     })));
@@ -3597,16 +3616,16 @@ fn duplicate_node_names_are_refused() {
     );
 }
 
-/// A node without a usable name, address or key cannot be reached or told
+/// A node without a usable name, address or identity file cannot be reached or told
 /// apart, so the whole section is refused rather than half loaded.
 #[test]
 fn empty_node_fields_are_refused() {
-    for field in ["name", "address", "key"] {
+    for field in ["name", "address", "identityFile"] {
         for bad in [json!(""), json!("   "), json!(7), json!(null)] {
             let mut node = json!({
                 "name": "node-a",
                 "address": "ssh://a.example",
-                "key": "a-key",
+                "identityFile": "a-key",
             });
             node[field] = bad.clone();
             let problems = problems_of(&valid(json!({
@@ -3631,7 +3650,7 @@ fn unknown_fleet_keys_are_refused() {
             "epch": 1,
             "nodes": [
                 {
-                    "name": "node-a", "address": "ssh://a.example", "key": "a-key",
+                    "name": "node-a", "address": "ssh://a.example", "identityFile": "a-key",
                     "adress": "ssh://typo.example",
                     "limits": { "maxLiveSessionss": 4 },
                 },
@@ -3660,7 +3679,7 @@ fn malformed_fleet_shapes_are_refused() {
         (json!({ "nodes": "node-a" }), "fleet.nodes must be a list"),
         (json!({ "nodes": [3] }), "fleet.nodes[0] must be an object"),
         (
-            json!({ "nodes": [{ "name": "n", "address": "a", "key": "k", "limits": 3 }] }),
+            json!({ "nodes": [{ "name": "n", "address": "a", "identityFile": "k", "limits": 3 }] }),
             "fleet.nodes[0].limits must be an object",
         ),
     ] {
@@ -3680,7 +3699,7 @@ fn a_node_limit_that_cannot_be_trusted_is_refused_by_node() {
         "fleet": {
             "nodes": [
                 {
-                    "name": "node-a", "address": "ssh://a.example", "key": "a-key",
+                    "name": "node-a", "address": "ssh://a.example", "identityFile": "a-key",
                     "limits": { "maxConcurrentTurns": 0, "allowedAttachmentHosts": ["not-a-host"] },
                 },
             ],

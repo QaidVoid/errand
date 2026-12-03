@@ -47,7 +47,7 @@ One node in the fleet, with how a head reaches and identifies it.
 | --- | --- | --- | --- |
 | `name` | `string` | required | The node's name, which identifies it in placement and fleet status.  Must be non-empty and unique within the fleet. |
 | `address` | `string` | required | Where the head reaches this node, such as `ssh://node.example`.  Must be non-empty: without an address the head cannot open the link. |
-| `key` | `string` | required | The key authenticating this node to the head. Must be non-empty. |
+| `identityFile` | `string` | required | The head's private key for this node, passed to `ssh -i`.  Must be non-empty, must exist at startup, and must not be readable by group or others. |
 
 ## chat
 

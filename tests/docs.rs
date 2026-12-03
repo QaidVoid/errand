@@ -617,10 +617,9 @@ fn event_log_documents_segments_caps_and_replay() {
         "writes a `Gap` to `gaps.jsonl` before the segments go",
         "a `withdraw` record naming the message id",
         "from a sequence number rather than a byte offset",
-        "applied sequence before it posts each frame",
-        "Recording the applied sequence before the post gives at-most-once delivery",
-        "recorded but unposted range as a gap",
-        "the missing event becomes a hole in the stream rather than a frame posted twice",
+        "records a sequence as sent once its frame is written",
+        "the node sends a `Gap` frame for the missing range",
+        "the cost is a short repeat, never a silent hole",
     ] {
         assert!(
             prose.contains(fact),

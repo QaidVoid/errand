@@ -2746,6 +2746,30 @@ async fn a_known_provider_in_front_of_the_model_switches_provider_too() {
     .await;
 }
 
+/// A node starts on the model its head chose, unless the opening message
+/// names one, which wins as it does in a combined daemon.
+#[tokio::test(start_paused = true)]
+async fn a_given_model_is_used_unless_the_message_names_one() {
+    with_manager(|harness| {
+        Box::pin(async move {
+            let given = Some("anthropic/glm-5.3-air".to_owned());
+            harness
+                .manager
+                .start_on(message("look at this", "m1"), given.clone())
+                .await;
+            harness
+                .manager
+                .start_on(message("--model glm-5.3 look at that", "m2"), given)
+                .await;
+
+            let launched = harness.sandbox.launched.lock().unwrap();
+            assert_eq!(launched[0].model, Some("glm-5.3-air".to_owned()));
+            assert_eq!(launched[1].model, Some("glm-5.3".to_owned()));
+        })
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_flag_is_taken_off_the_prompt_the_agent_is_given() {
     with_manager(|harness| {
@@ -3374,6 +3398,33 @@ async fn an_ended_session_is_not_restarted_for_a_withdrawal() {
                 std::fs::read_to_string(std::path::Path::new(&record).join("transcript.jsonl"))
                     .unwrap();
             assert!(transcript.contains(r#""withdrawn":true"#));
+        })
+    })
+    .await;
+}
+
+/// A session that ended can still be replayed from its log, so a head that
+/// was away when it ended sees how it ended.
+#[tokio::test(start_paused = true)]
+async fn an_ended_session_still_replays_from_its_log() {
+    with_manager(|harness| {
+        Box::pin(async move {
+            harness.manager.start(message("go", "m1")).await;
+            settle().await;
+            let live = harness.manager.records_from("thread-1", 1);
+            harness
+                .manager
+                .end_thread("thread-1", EndReason::Idle)
+                .await;
+            settle().await;
+            assert!(harness.manager.sessions().is_empty());
+
+            let ended = harness.manager.records_from("thread-1", 1);
+
+            assert!(!live.is_empty());
+            assert!(ended.len() > live.len(), "{ended:?}");
+            assert_eq!(ended[..live.len()], live[..]);
+            assert!(harness.manager.records_from("thread-404", 1).is_empty());
         })
     })
     .await;

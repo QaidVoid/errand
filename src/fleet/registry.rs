@@ -8,7 +8,9 @@
 //!
 //! The deployment id is generated here and kept in the same state directory,
 //! so every process that reads this state knows which deployment its sandboxes
-//! belong to. Both files use the owner-only temp-and-rename write the thread
+//! belong to. The node each thread runs on is kept here too, with the last
+//! sequence the head showed for it, so a restarted head picks its threads up
+//! where it left them. Every file uses the owner-only temp-and-rename write the thread
 //! index uses, and both the filesystem and the clock are injected so the
 //! registry's tests need neither a real disk nor a real clock.
 
@@ -28,6 +30,19 @@ pub const REGISTRY_FILENAME: &str = "nodes.json";
 
 /// Filename of the durable deployment id inside the state directory.
 pub const DEPLOYMENT_FILENAME: &str = "deployment.json";
+
+/// Filename of the head's thread placements inside the state directory.
+pub const PLACEMENTS_FILENAME: &str = "placements.json";
+
+/// Where one thread's session runs, and how far the head has shown it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Placement {
+    /// The node the session runs on.
+    pub node: String,
+    /// The last event sequence the head showed in the thread.
+    pub applied: u64,
+}
 
 /// Reads and writes bytes where the fleet state is kept.
 ///
@@ -156,23 +171,34 @@ pub struct NodeStatus {
     /// Prompts waiting on the node.
     #[serde(default)]
     pub queue: u32,
-    /// Event log bytes the head has not yet applied.
+    /// Logged events the node has not yet sent the head.
     #[serde(default)]
-    pub bytes_behind: u64,
-    /// Invalid chat responses counted on the head.
-    #[serde(default)]
-    pub chat429: u64,
+    pub events_behind: u64,
     /// Provider rate-limit responses counted on the node.
     #[serde(default)]
     pub provider429: u64,
-    /// Gateway identifies counted on the head.
-    #[serde(default)]
-    pub identifies: u64,
-    /// What the forge poll has done, counted on the head.
-    #[serde(default = "poll_counts::empty", with = "poll_counts")]
-    pub poll: PollCounters,
     /// The admission bounds the node advertises.
     pub limits: Limits,
+    /// Whether the head's link to the node dropped and has not come back.
+    #[serde(default)]
+    pub lost: bool,
+}
+
+/// What the head itself has counted: chat 429s, gateway identifies, and the
+/// forge poll. These belong to the head, not to any node, so they are kept
+/// once beside the nodes rather than in each node's report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeadCounters {
+    /// Chat 429 responses the head's budget observed.
+    #[serde(default)]
+    pub chat429: u64,
+    /// Gateway identifies the head made.
+    #[serde(default)]
+    pub identifies: u64,
+    /// What the forge poll has done.
+    #[serde(default = "poll_counts::empty", with = "poll_counts")]
+    pub poll: PollCounters,
 }
 
 impl NodeStatus {
@@ -185,16 +211,14 @@ impl NodeStatus {
             heartbeat_at: None,
             sessions: 0,
             queue: 0,
-            bytes_behind: 0,
-            chat429: 0,
+            events_behind: 0,
             provider429: 0,
-            identifies: 0,
-            poll: PollCounters::default(),
             limits: Limits {
                 max_concurrent_turns: limits.max_concurrent_turns,
                 max_live_sessions: limits.max_live_sessions,
                 max_queue_length: limits.max_queue_length,
             },
+            lost: false,
         }
     }
 
@@ -281,12 +305,15 @@ struct StoredRegistry {
     epoch: u64,
     #[serde(default)]
     nodes: Vec<NodeStatus>,
+    #[serde(default)]
+    head: HeadCounters,
 }
 
 /// A head's local view of the fleet and its deployment identity.
 pub struct NodeRegistry {
     path: PathBuf,
     deployment_path: PathBuf,
+    placements_path: PathBuf,
     fs: Box<dyn Filesystem>,
     clock: Arc<dyn Clock>,
     log: Logger,
@@ -295,9 +322,11 @@ pub struct NodeRegistry {
     /// Every configured node as it stands before it has reported, so a node
     /// never heard from is still listed.
     configured: Vec<NodeStatus>,
+    head: HeadCounters,
     /// The id this deployment's sandboxes carry, or why it could not be
     /// read.
     deployment: Result<Deployment, String>,
+    placements: BTreeMap<String, Placement>,
 }
 
 impl NodeRegistry {
@@ -315,6 +344,7 @@ impl NodeRegistry {
         Self {
             path: Path::new(state_dir).join(REGISTRY_FILENAME),
             deployment_path: Path::new(state_dir).join(DEPLOYMENT_FILENAME),
+            placements_path: Path::new(state_dir).join(PLACEMENTS_FILENAME),
             fs,
             clock,
             log,
@@ -329,11 +359,17 @@ impl NodeRegistry {
                     .map(|node| NodeStatus::unheard(&node.name, &node.limits))
                     .collect()
             }),
+            head: HeadCounters::default(),
             deployment: Err("the deployment id has not been read yet".to_owned()),
+            placements: BTreeMap::new(),
         }
     }
 
     /// The path of the node registry inside a state directory.
+    #[allow(
+        dead_code,
+        reason = "reported by fleet status and read by this module's tests"
+    )]
     #[must_use]
     pub fn path_for(state_dir: &str) -> PathBuf {
         Path::new(state_dir).join(REGISTRY_FILENAME)
@@ -388,6 +424,8 @@ impl NodeRegistry {
     /// absent or unreadable registry leaves an empty node list.
     pub fn load(&mut self) {
         self.nodes.clear();
+        self.head = HeadCounters::default();
+        self.load_placements();
         self.read_deployment(true);
 
         let text = match self.fs.read(&self.path) {
@@ -400,6 +438,7 @@ impl NodeRegistry {
         };
         match serde_json::from_str::<StoredRegistry>(&text) {
             Ok(stored) => {
+                self.head = stored.head;
                 for status in stored.nodes {
                     self.nodes.insert(status.name.clone(), status);
                 }
@@ -438,6 +477,54 @@ impl NodeRegistry {
         }
     }
 
+    /// The node each thread runs on, as last kept.
+    #[must_use]
+    pub fn placements(&self) -> &BTreeMap<String, Placement> {
+        &self.placements
+    }
+
+    /// Keeps the head's placements, writing them only when they changed.
+    pub fn keep_placements(&mut self, placements: BTreeMap<String, Placement>) {
+        if placements == self.placements {
+            return;
+        }
+        self.placements = placements;
+        let body = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&self.placements).unwrap_or_default()
+        );
+        self.write(&self.placements_path, body.as_bytes());
+    }
+
+    /// Reads the placements file, leaving none when it is absent.
+    ///
+    /// A file that cannot be read or parsed is reported and left in place,
+    /// and the head starts with no threads: the sessions keep running on
+    /// their nodes, but their threads are not answered until it is fixed.
+    fn load_placements(&mut self) {
+        self.placements.clear();
+        let text = match self.fs.read(&self.placements_path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                self.error(
+                    "the thread placements could not be read",
+                    &error.to_string(),
+                );
+                return;
+            }
+        };
+        match serde_json::from_str(&text) {
+            Ok(placements) => self.placements = placements,
+            Err(error) => {
+                self.error(
+                    "the thread placements could not be parsed",
+                    &error.to_string(),
+                );
+            }
+        }
+    }
+
     /// Writes both files under temporary names and renames them into place.
     ///
     /// A deployment id that could not be read is not written, so the file
@@ -449,13 +536,28 @@ impl NodeRegistry {
         }
     }
 
+    /// What the head last recorded of its own counters.
+    #[must_use]
+    pub fn head(&self) -> HeadCounters {
+        self.head
+    }
+
+    /// Keeps the head's own counters, writing them only when they changed.
+    pub fn record_head(&mut self, counters: HeadCounters) {
+        if counters == self.head {
+            return;
+        }
+        self.head = counters;
+        self.save_nodes();
+    }
+
     /// Records the status a node reported in a heartbeat.
     ///
-    /// Every admission field comes from the frame, so each has a named
-    /// producer: the node counts sessions and queue, the sequenced log gives
-    /// the bytes behind, the chat budget and provider counter give the two
-    /// 429 counts, the gateway gives identifies, and the head's poller gives
-    /// the poll counters. The heartbeat time comes from the injected clock,
+    /// Every field comes from the frame, so each has a named producer: the
+    /// node counts sessions and queue, the sequenced log gives the bytes
+    /// behind, and the provider counter gives the provider 429s. The head's
+    /// own counters are not part of a node's report; see
+    /// [`record_head`](Self::record_head). The heartbeat time comes from the injected clock,
     /// because the frame carries no time of its own. A frame from a node the
     /// registry does not know is recorded under its reported name.
     pub fn record_heartbeat(&mut self, frame: &Frame) {
@@ -463,12 +565,8 @@ impl NodeRegistry {
             node,
             sessions,
             queue,
-            bytes_behind,
-            chat_429,
+            events_behind,
             provider_429,
-            identify_count,
-            poll_count,
-            not_modified_count,
             limits,
             ..
         } = frame
@@ -481,19 +579,24 @@ impl NodeRegistry {
             heartbeat_at: Some(self.clock.now_ms()),
             sessions: *sessions,
             queue: *queue,
-            bytes_behind: *bytes_behind,
-            chat429: *chat_429,
+            events_behind: *events_behind,
             provider429: *provider_429,
-            identifies: *identify_count,
-            poll: PollCounters {
-                last_poll_at: None,
-                last_status: None,
-                poll_count: *poll_count,
-                not_modified_count: *not_modified_count,
-            },
             limits: *limits,
+            lost: false,
         };
         self.update(status);
+    }
+
+    /// Records that the head's link to a node dropped.
+    ///
+    /// The node's last report is kept, so status still shows what it was
+    /// carrying. The next heartbeat clears the mark.
+    pub fn mark_lost(&mut self, name: &str) {
+        let Some(status) = self.nodes.get_mut(name) else {
+            return;
+        };
+        status.lost = true;
+        self.save_nodes();
     }
 
     /// Records a node's latest status and writes the registry.
@@ -521,6 +624,7 @@ impl NodeRegistry {
 
     /// The age of a node's last heartbeat in the injected clock, if it has
     /// sent one.
+    #[allow(dead_code, reason = "read by this module's tests")]
     #[must_use]
     pub fn heartbeat_age_ms(&self, name: &str) -> Option<u64> {
         self.nodes
@@ -550,6 +654,7 @@ impl NodeRegistry {
         let stored = StoredRegistry {
             epoch: self.epoch,
             nodes: self.nodes.values().cloned().collect(),
+            head: self.head,
         };
         let body = format!(
             "{}\n",
