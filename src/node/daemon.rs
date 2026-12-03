@@ -9,14 +9,11 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::chat::budget::ResponseCounter;
 use crate::config::schema::{Config, EgressMode, NetworkMode};
-use crate::issues::poll::PollCounters;
 use crate::log::{LogValue, Logger, fields};
 use crate::node::protocol::{
     EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, ServedModel, Spec, UsageWindow,
@@ -156,30 +153,6 @@ pub trait SessionOps: Send + Sync {
     fn queue(&self, thread_id: &str) -> Option<LinkQueue>;
 }
 
-/// Where the daemon reads the head's forge poll counters.
-///
-/// The head owns the polls, so the node only needs a snapshot when it writes
-/// a heartbeat. A closure keeps the poller and the daemon independent.
-pub struct PollSource(Arc<dyn Fn() -> PollCounters + Send + Sync>);
-
-impl PollSource {
-    /// A source that reports the given counters.
-    pub fn new(source: impl Fn() -> PollCounters + Send + Sync + 'static) -> Self {
-        Self(Arc::new(source))
-    }
-
-    /// The counters at this moment.
-    pub fn counters(&self) -> PollCounters {
-        (self.0)()
-    }
-}
-
-impl Default for PollSource {
-    fn default() -> Self {
-        Self::new(PollCounters::default)
-    }
-}
-
 /// What the rest of the program supplies to a node daemon.
 pub struct NodeDaemonOptions {
     /// The configured name this node reports itself under.
@@ -190,12 +163,6 @@ pub struct NodeDaemonOptions {
     pub limits: Limits,
     /// Provider 429s counted by the sessions on this node.
     pub provider429: Provider429Counter,
-    /// Invalid chat responses the head observed, read from its budget.
-    pub chat_429: ResponseCounter,
-    /// Gateway identifies the head counted.
-    pub identifies: Arc<AtomicU64>,
-    /// The head's forge poll counters.
-    pub poll: PollSource,
     /// The provider and egress rules this node admits starts under.
     pub admission: Arc<dyn AdmissionRules>,
     /// The models this node serves, reported on each heartbeat.
@@ -485,11 +452,7 @@ impl NodeDaemon {
             sessions: u32::try_from(live.len()).unwrap_or(u32::MAX),
             queue: u32::try_from(queue).unwrap_or(u32::MAX),
             bytes_behind: behind,
-            chat_429: self.options.chat_429.rate_limited_total(),
             provider_429: self.options.provider429.get(),
-            identify_count: self.options.identifies.load(Ordering::Relaxed),
-            poll_count: self.options.poll.counters().poll_count,
-            not_modified_count: self.options.poll.counters().not_modified_count,
             limits: self.options.limits,
             models: self
                 .options

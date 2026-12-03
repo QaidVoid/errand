@@ -1,14 +1,11 @@
 //! Tests for the node control runtime, driven by an injected session runtime.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use super::{
-    Admission, BoxFuture, Message, NodeDaemon, NodeDaemonOptions, PollSource, RejectReason,
-    SessionOps, Spec,
+    Admission, BoxFuture, Message, NodeDaemon, NodeDaemonOptions, RejectReason, SessionOps, Spec,
 };
-use crate::chat::budget::ResponseCounter;
 use crate::config::schema::EgressMode;
 use crate::log::{LogFields, Logger};
 use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, Limits};
@@ -135,9 +132,6 @@ fn daemon(ops: Arc<FakeOps>) -> NodeDaemon {
         ops,
         limits: limits(),
         provider429: Provider429Counter::default(),
-        chat_429: ResponseCounter::default(),
-        identifies: Arc::new(AtomicU64::new(0)),
-        poll: PollSource::default(),
         admission: Arc::new(Admission::new(["acme"], EgressMode::Proxy)),
         catalog: crate::provider::discover::Catalog::default(),
         usage: Arc::default(),
@@ -424,9 +418,6 @@ async fn a_heartbeat_reports_the_models_served_and_the_usage_read() {
         ops,
         limits: limits(),
         provider429: Provider429Counter::default(),
-        chat_429: ResponseCounter::default(),
-        identifies: Arc::new(AtomicU64::new(0)),
-        poll: PollSource::default(),
         admission: Arc::new(Admission::new(["acme"], EgressMode::Proxy)),
         catalog,
         usage: Arc::new(std::sync::Mutex::new(vec![window.clone()])),

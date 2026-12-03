@@ -1428,11 +1428,7 @@ fn ping(node: &str) -> Frame {
         sessions: 0,
         queue: 0,
         bytes_behind: 0,
-        chat_429: 0,
         provider_429: 0,
-        identify_count: 0,
-        poll_count: 0,
-        not_modified_count: 0,
         limits: Limits {
             max_concurrent_turns: 0,
             max_live_sessions: 0,

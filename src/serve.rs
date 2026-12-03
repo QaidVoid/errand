@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 use futures_util::future::join_all;
 use serenity::client::Context;
@@ -20,6 +19,7 @@ use serenity::model::id::ChannelId;
 
 use crate::agent::protocol::AgentImage;
 use crate::chat::budget::BudgetClass;
+use crate::chat::budget::ResponseCounter;
 use crate::chat::commands::TranslatedCommand;
 use crate::chat::commands::register_commands;
 use crate::chat::gateway::{GIVE_UP_AFTER_MS, GIVE_UP_POLL_MS, Gateway, GatewayHandlers};
@@ -54,11 +54,11 @@ use crate::fleet::head::{
     HEARTBEAT_EVERY, Head, HeadOptions, LINK_TIMEOUT, REDIAL_FIRST, START_ANSWER_TIMEOUT,
 };
 use crate::fleet::placement::Placer;
-use crate::fleet::registry::NodeRegistry;
+use crate::fleet::registry::{HeadCounters, NodeRegistry};
 use crate::forge;
 use crate::issues::cursor::{Cursor, disk::Disk, load as load_cursor, save as save_cursor};
 use crate::issues::poll::timing::{BASE_SECS, SystemClock, SystemRandom};
-use crate::issues::poll::{Poller, decide};
+use crate::issues::poll::{PollCounters, Poller, decide};
 use crate::issues::route::{ByThread, LINKS_FILENAME};
 use crate::issues::thread::issue_of;
 use crate::issues::view::IssueThreads;
@@ -68,7 +68,7 @@ use crate::log::{LogValue, Logger, fields};
 use crate::log::{chained, now_ms};
 use crate::memory::store::MemoryStore;
 use crate::net::public_address::{LOOKUP_TIMEOUT, NoAddress, public_addresses};
-use crate::node::daemon::{Admission, NodeDaemon, NodeDaemonOptions, PollSource, SessionOps};
+use crate::node::daemon::{Admission, NodeDaemon, NodeDaemonOptions, SessionOps};
 use crate::node::protocol::Limits;
 use crate::node::runtime::{NodeThreads, SessionManagerOps};
 use crate::node::server as node_server;
@@ -124,6 +124,30 @@ use crate::web::view::NameLookup;
 /// Filename of the memory database inside the state directory.
 pub const MEMORY_FILENAME: &str = "memory.db";
 
+/// Writes the head's own counters into the fleet registry at every
+/// heartbeat round, so fleet status shows what the head has counted.
+fn keep_head_counters(
+    registry: Arc<std::sync::Mutex<NodeRegistry>>,
+    responses: Arc<ResponseCounter>,
+    gateway: Arc<Gateway>,
+    polled: Arc<std::sync::Mutex<PollCounters>>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let counters = HeadCounters {
+                chat429: responses.rate_limited_total(),
+                identifies: gateway.identify_count(),
+                poll: *polled.lock().expect("the poll counters lock"),
+            };
+            registry
+                .lock()
+                .expect("the registry lock")
+                .record_head(counters);
+            tokio::time::sleep(HEARTBEAT_EVERY).await;
+        }
+    });
+}
+
 /// How long the chat service has to answer a login.
 const READY_TIMEOUT_MS: u64 = 30_000;
 
@@ -142,7 +166,12 @@ type HandleHeard = Arc<
 /// first. A token that cannot say whose it is leaves the forge unheard, and
 /// the log says so, rather than stopping a daemon that still serves the chat.
 /// A combined daemon hands what it hears to its own sessions, and a head to
-/// the nodes it places them on.
+/// the nodes it places them on. After each poll its counters are copied to
+/// `poll_counters`, for whoever reports them.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a separate input the two daemons wire differently"
+)]
 async fn listen_on_forge(
     forge: &ForgeConfig,
     trigger: &ForgeTrigger,
@@ -150,6 +179,7 @@ async fn listen_on_forge(
     answers: Answers,
     handle: HandleHeard,
     router: Arc<ByThread>,
+    poll_counters: Arc<std::sync::Mutex<PollCounters>>,
     log: &Logger,
 ) {
     let name = forge::display(forge.kind);
@@ -217,7 +247,9 @@ async fn listen_on_forge(
     let log = log.clone();
     tokio::spawn(async move {
         loop {
-            match poller.poll().await {
+            let heard = poller.poll().await;
+            *poll_counters.lock().expect("the poll counters lock") = poller.counters();
+            match heard {
                 Ok(heard) => {
                     for heard in heard {
                         let answered_by = router
@@ -1510,6 +1542,7 @@ async fn run_head(
         Some(router) => Arc::clone(router) as Arc<dyn ThreadFactory>,
         None => chat_threads,
     };
+    let responses = budget.responses();
     let (reply_in_channel, _reply_with_file) = reply_callbacks(
         Some(&http),
         budget,
@@ -1533,7 +1566,7 @@ async fn run_head(
         dial: Arc::new(SshDial::new(&config.state_dir, log.clone())),
         threads,
         reply_in_channel,
-        registry,
+        registry: Arc::clone(&registry),
         provider: config.agent.provider.clone(),
         model: config.agent.model.clone().unwrap_or_default(),
         answer_timeout: START_ANSWER_TIMEOUT,
@@ -1544,6 +1577,7 @@ async fn run_head(
     }));
     head.resume().await;
     let _ = holder.set(Arc::clone(&head));
+    let polled = Arc::new(std::sync::Mutex::new(PollCounters::default()));
     let _ = path;
 
     if config.web.is_some() {
@@ -1571,10 +1605,12 @@ async fn run_head(
             answers,
             handle,
             router,
+            Arc::clone(&polled),
             log,
         )
         .await;
     }
+    keep_head_counters(registry, responses, Arc::clone(&gateway), polled);
 
     log.info(
         "accepting messages",
@@ -2222,9 +2258,6 @@ async fn run(
                 max_queue_length: config.limits.max_queue_length,
             },
             provider429: provider429.clone(),
-            chat_429: crate::chat::budget::ResponseCounter::default(),
-            identifies: Arc::new(AtomicU64::new(0)),
-            poll: PollSource::default(),
             admission: Arc::new(Admission::from_config(config)),
             catalog: catalog.clone(),
             usage: keep_usage(&sources),
@@ -2283,6 +2316,7 @@ async fn run(
                 answers,
                 handle,
                 Arc::clone(router),
+                Arc::default(),
                 log,
             )
             .await;

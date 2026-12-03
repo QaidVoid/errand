@@ -14,20 +14,16 @@
 //! all of that in place and runs it.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{FakeThreads, limits, posts, raw};
-use crate::chat::budget::ResponseCounter;
 use crate::chat::inbound::InboundDecision;
 use crate::config::schema::{EgressMode, FleetConfig, NodeConfig};
 use crate::fleet::head::{Head, HeadOptions};
 use crate::fleet::placement::Placer;
 use crate::fleet::registry::NodeRegistry;
-use crate::node::daemon::{
-    Admission, BoxFuture, NodeDaemon, NodeDaemonOptions, PollSource, SessionOps,
-};
+use crate::node::daemon::{Admission, BoxFuture, NodeDaemon, NodeDaemonOptions, SessionOps};
 use crate::node::protocol::{EndCause, Limits, Message, RejectReason, Spec};
 use crate::node::server as node_server;
 use crate::node::socket;
@@ -233,9 +229,6 @@ fn serve_node(node_state: &str) -> Arc<ScriptedSessions> {
             max_queue_length: 2,
         },
         provider429: Provider429Counter::default(),
-        chat_429: ResponseCounter::default(),
-        identifies: Arc::new(AtomicU64::new(0)),
-        poll: PollSource::default(),
         admission: Arc::new(Admission::new(["acme"], EgressMode::Proxy)),
         catalog: crate::provider::discover::Catalog::default(),
         usage: Arc::default(),

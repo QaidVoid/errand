@@ -201,8 +201,10 @@ that has never sent a heartbeat is shown as down with an age of `never` rather
 than left out.
 
 Each row names the node and its state, heartbeat age, sessions, queue, event
-log bytes behind, chat 429 count, provider 429 count, identify count and forge
-poll counters. A closing line names the authoritative epoch from the fleet
+log bytes behind and provider 429 count. A line after the nodes shows what the
+head itself counts: chat 429s, gateway identifies, and the forge poll's last
+time, last answer, polls and unchanged answers. The head writes these at every
+heartbeat round. A closing line names the authoritative epoch from the fleet
 configuration and this deployment's id. The epoch is taken from the
 configuration unchanged, never from a file a previous process wrote.
 

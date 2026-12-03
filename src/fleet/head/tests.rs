@@ -868,11 +868,7 @@ async fn an_unreachable_node_is_retried_and_marked_lost() {
             sessions: 1,
             queue: 0,
             bytes_behind: 0,
-            chat_429: 0,
             provider_429: 0,
-            identify_count: 0,
-            poll_count: 0,
-            not_modified_count: 0,
             limits: crate::node::protocol::Limits {
                 max_concurrent_turns: 2,
                 max_live_sessions: 2,
@@ -1031,11 +1027,7 @@ async fn channel_commands_are_answered_from_node_reports() {
             sessions: 1,
             queue: 3,
             bytes_behind: 0,
-            chat_429: 0,
             provider_429: 0,
-            identify_count: 0,
-            poll_count: 0,
-            not_modified_count: 0,
             limits: crate::node::protocol::Limits {
                 max_concurrent_turns: 2,
                 max_live_sessions: 2,

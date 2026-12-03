@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::schema::FleetConfig;
 use crate::fleet::registry::{
-    Clock, DEPLOYMENT_FILENAME, Filesystem, NodeRegistry, NodeStatus, PLACEMENTS_FILENAME,
-    Placement, REGISTRY_FILENAME,
+    Clock, DEPLOYMENT_FILENAME, Filesystem, HeadCounters, NodeRegistry, NodeStatus,
+    PLACEMENTS_FILENAME, Placement, REGISTRY_FILENAME,
 };
 use crate::issues::poll::{PollCounters, PollStatus};
 use crate::log::{LogFields, LogLevel, Logger};
@@ -166,15 +166,7 @@ fn status() -> NodeStatus {
         sessions: 3,
         queue: 4,
         bytes_behind: 5,
-        chat429: 6,
         provider429: 7,
-        identifies: 8,
-        poll: PollCounters {
-            last_poll_at: Some(9),
-            last_status: Some(PollStatus::NotModified),
-            poll_count: 10,
-            not_modified_count: 11,
-        },
         limits: Limits {
             max_concurrent_turns: 12,
             max_live_sessions: 13,
@@ -197,11 +189,7 @@ fn a_heartbeat_writes_every_field_from_its_producer() {
         sessions: 21,
         queue: 22,
         bytes_behind: crate::node::protocol::bytes_behind(100, 3),
-        chat_429: 23,
         provider_429: 24,
-        identify_count: 25,
-        poll_count: 26,
-        not_modified_count: 27,
         limits: frame_limits(),
         models: Vec::new(),
         usage: Vec::new(),
@@ -217,11 +205,7 @@ fn a_heartbeat_writes_every_field_from_its_producer() {
     assert_eq!(written.sessions, 21);
     assert_eq!(written.queue, 22);
     assert_eq!(written.bytes_behind, 97);
-    assert_eq!(written.chat429, 23);
     assert_eq!(written.provider429, 24);
-    assert_eq!(written.identifies, 25);
-    assert_eq!(written.poll.poll_count, 26);
-    assert_eq!(written.poll.not_modified_count, 27);
     assert_eq!(written.limits, frame_limits());
 }
 
@@ -309,6 +293,34 @@ fn all_admission_fields_round_trip() {
     reopened.load();
 
     assert_eq!(reopened.nodes(), vec![expected]);
+}
+
+/// The head's own counters survive a reload, are left alone by a node's
+/// heartbeat, and are written only when they change.
+#[test]
+fn the_heads_counters_round_trip_and_are_not_a_nodes() {
+    let (mut head, files, clock, lines) = registry(None);
+    head.load();
+    let counters = HeadCounters {
+        chat429: 6,
+        identifies: 8,
+        poll: PollCounters {
+            last_poll_at: Some(9),
+            last_status: Some(PollStatus::NotModified),
+            poll_count: 10,
+            not_modified_count: 11,
+        },
+    };
+    head.record_head(counters);
+    let writes = files.state.lock().unwrap().renames.len();
+    head.record_head(counters);
+    assert_eq!(files.state.lock().unwrap().renames.len(), writes);
+    head.update(status());
+
+    let mut reopened = open(files, clock, None, &lines);
+    reopened.load();
+
+    assert_eq!(reopened.head(), counters);
 }
 
 /// The deployment id is drawn once and read back after a restart.
@@ -548,11 +560,7 @@ fn a_lost_node_keeps_its_report_until_a_heartbeat_clears_it() {
         sessions: 1,
         queue: 0,
         bytes_behind: 0,
-        chat_429: 0,
         provider_429: 0,
-        identify_count: 0,
-        poll_count: 0,
-        not_modified_count: 0,
         limits: frame_limits(),
         models: Vec::new(),
         usage: Vec::new(),

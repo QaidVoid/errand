@@ -3,18 +3,14 @@
 use std::collections::BTreeMap;
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 
 use super::handle;
-use crate::chat::budget::ResponseCounter;
 use crate::config::schema::EgressMode;
 use crate::log::{LogFields, Logger};
-use crate::node::daemon::{
-    Admission, BoxFuture, NodeDaemon, NodeDaemonOptions, PollSource, SessionOps,
-};
+use crate::node::daemon::{Admission, BoxFuture, NodeDaemon, NodeDaemonOptions, SessionOps};
 use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, Spec};
 use crate::node::socket::{listen, socket_path};
 use crate::node::stdio::StdioLink;
@@ -117,9 +113,6 @@ fn node(ops: Arc<FakeOps>) -> NodeDaemon {
             max_queue_length: 2,
         },
         provider429: Provider429Counter::default(),
-        chat_429: ResponseCounter::default(),
-        identifies: Arc::new(AtomicU64::new(0)),
-        poll: PollSource::default(),
         admission: Arc::new(Admission::new(["acme"], EgressMode::Proxy)),
         catalog: crate::provider::discover::Catalog::default(),
         usage: Arc::default(),
@@ -250,11 +243,7 @@ async fn a_session_survives_the_link_that_started_it() {
                     sessions: 0,
                     queue: 0,
                     bytes_behind: 0,
-                    chat_429: 0,
                     provider_429: 0,
-                    identify_count: 0,
-                    poll_count: 0,
-                    not_modified_count: 0,
                     limits: Limits {
                         max_concurrent_turns: 1,
                         max_live_sessions: 2,

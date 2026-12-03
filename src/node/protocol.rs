@@ -310,16 +310,8 @@ pub enum Frame {
         queue: u32,
         /// Sequences the node has that the head has not applied.
         bytes_behind: u64,
-        /// Invalid chat responses counted on the head.
-        chat_429: u64,
         /// Provider rate-limit responses counted on the node.
         provider_429: u64,
-        /// Gateway identifies counted on the head.
-        identify_count: u64,
-        /// Forge polls counted on the head.
-        poll_count: u64,
-        /// Forge polls that found no change, counted on the head.
-        not_modified_count: u64,
         /// The node's own admission bounds.
         limits: Limits,
         /// The models the node serves, for `!model` asked on the head.
