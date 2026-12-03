@@ -135,6 +135,8 @@ pub struct ApiCall {
     pub token: String,
     /// The JSON body, for a call that carries one.
     pub body: Option<Value>,
+    /// Additional headers, such as conditional request validators.
+    pub headers: Vec<(String, String)>,
 }
 
 /// What the API said.
@@ -143,6 +145,8 @@ pub struct ApiReply {
     pub status: u16,
     /// The parsed JSON body, or an empty object when it was not JSON.
     pub body: Value,
+    /// Response headers worth carrying between polls.
+    pub headers: Vec<(String, String)>,
 }
 
 /// Calls the GitHub API. Injected for the same reason.
@@ -678,6 +682,7 @@ async fn look_at(api: &Api, token: &str, repo: &Repo) -> Looked {
     let answer = api(
         format!("/repos/{}/{}", repo.owner, repo.name),
         ApiCall {
+            headers: Vec::new(),
             method: "GET".to_owned(),
             token: token.to_owned(),
             body: None,
@@ -744,6 +749,7 @@ async fn fork_of(
     let made = api(
         format!("/repos/{}/{}/forks", target.owner, target.name),
         ApiCall {
+            headers: Vec::new(),
             method: "POST".to_owned(),
             token: token.to_owned(),
             body: None,
@@ -779,6 +785,7 @@ async fn fork_of(
         let there = api(
             format!("/repos/{}/{}", fork.owner, fork.name),
             ApiCall {
+                headers: Vec::new(),
                 method: "GET".to_owned(),
                 token: token.to_owned(),
                 body: None,
@@ -823,6 +830,7 @@ async fn existing_fork(
     let there = api(
         format!("/repos/{login}/{}", target.name),
         ApiCall {
+            headers: Vec::new(),
             method: "GET".to_owned(),
             token: token.to_owned(),
             body: None,
@@ -856,6 +864,7 @@ async fn bot_login(api: &Api, token: &str) -> Option<String> {
     let answer = api(
         "/user".to_owned(),
         ApiCall {
+            headers: Vec::new(),
             method: "GET".to_owned(),
             token: token.to_owned(),
             body: None,
@@ -877,6 +886,7 @@ async fn default_branch(api: &Api, token: &str, repo: &Repo) -> String {
     let answer = api(
         format!("/repos/{}/{}", repo.owner, repo.name),
         ApiCall {
+            headers: Vec::new(),
             method: "GET".to_owned(),
             token: token.to_owned(),
             body: None,
@@ -1039,6 +1049,7 @@ pub async fn open_pull_request(
     let created = api(
         format!("/repos/{}/{}/pulls", base.owner, base.name),
         ApiCall {
+            headers: Vec::new(),
             method: "POST".to_owned(),
             token: request.forge.token.clone(),
             body: Some(make_pull(
@@ -1193,7 +1204,7 @@ pub fn api_for(forge: &ForgeConfig) -> Api {
             let mut request = client
                 .request(method, format!("{base}{path}"))
                 .header("Authorization", forge::auth_header(kind, &init.token));
-            request = forge::api_headers(kind, request);
+            request = forge::api_headers(kind, request, &init.headers);
             if let Some(body) = &init.body {
                 request = request
                     .header("Content-Type", "application/json")
@@ -1202,12 +1213,18 @@ pub fn api_for(forge: &ForgeConfig) -> Api {
             match request.send().await {
                 Ok(response) => {
                     let status = response.status().as_u16();
+                    let headers = forge::watched_headers(response.headers());
                     let body = response.json::<Value>().await.unwrap_or_else(|_| json!({}));
-                    ApiReply { status, body }
+                    ApiReply {
+                        status,
+                        body,
+                        headers,
+                    }
                 }
                 Err(error) => ApiReply {
                     status: 0,
                     body: json!({ "message": error.to_string() }),
+                    headers: Vec::new(),
                 },
             }
         })

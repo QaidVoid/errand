@@ -5,6 +5,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 
 use super::{MAX_REMEMBERED, ThreadRecord, ThreadRegistry, is_record};
+use crate::issues::cursor::{
+    CURSOR_FILENAME, Cursor, disk::Disk, load as load_cursor, save as save_cursor,
+};
 use crate::log::{LogFields, LogLevel, Logger};
 use tempfile::TempDir;
 
@@ -141,6 +144,64 @@ fn invalid_stopped_flags_are_dropped_without_losing_valid_records() {
     assert_eq!(taken.len(), 1);
     assert_eq!(taken[0].0, LogLevel::Warn);
     assert!(taken[0].1.contains("skipped=5"));
+}
+
+/// The cursor lives beside the thread index and carries the window across a
+/// restart, with the same owner-only permissions as the index.
+#[test]
+fn a_restart_resumes_the_poll_cursor_beside_the_thread_index() {
+    let root = TempDir::with_prefix("errand-registry-cursor-").expect("a temporary directory");
+    let state = root.path().to_string_lossy().into_owned();
+    let path = std::path::Path::new(&state).join(CURSOR_FILENAME);
+    let (_lines, log) = collected();
+    let mut cursor = Cursor::first("2026-09-24T12:00:00Z".parse().unwrap());
+    cursor.since = "2026-09-24T11:05:00Z".parse().unwrap();
+    cursor.etag = Some("\"v3\"".to_owned());
+    cursor.floors.insert(
+        "Acme/widgets#7".to_owned(),
+        "2026-09-24T11:30:00Z".parse().unwrap(),
+    );
+    cursor.remember("github-comment:7");
+
+    save_cursor(&Disk, &path, &cursor, &log);
+    let mut registry = ThreadRegistry::new(ThreadRegistry::path_for(&state), log.clone());
+    registry.remember(record(|_| {}));
+
+    let reopened = load_cursor(&Disk, &path, "2026-09-25T09:00:00Z".parse().unwrap(), &log);
+    assert_eq!(reopened, cursor);
+    assert_eq!(
+        reopened.since,
+        "2026-09-24T11:05:00Z".parse::<jiff::Timestamp>().unwrap()
+    );
+    let mut again = ThreadRegistry::new(ThreadRegistry::path_for(&state), log);
+    again.load();
+    assert_eq!(again.size(), 1);
+
+    let mut left: Vec<String> = std::fs::read_dir(root.path())
+        .expect("readable")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        vec!["poll-cursor.json".to_owned(), "threads.json".to_owned()]
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path)
+            .expect("a file")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 }
 
 #[test]

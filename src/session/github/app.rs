@@ -63,6 +63,7 @@ pub async fn mint(app: &ForgeAppConfig, api: &Api, now_ms: i64) -> Result<Sessio
     let reply = api(
         format!("/app/installations/{}/access_tokens", app.installation_id),
         ApiCall {
+            headers: Vec::new(),
             method: "POST".to_owned(),
             token: jwt,
             body: Some(Value::Object(body)),

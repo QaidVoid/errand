@@ -305,6 +305,57 @@ fn configuration_names_the_no_redirect_rule_and_the_streaming_cap() {
 }
 
 #[test]
+fn configuration_documents_the_forge_poll_guarantee() {
+    let text = std::fs::read_to_string(repo_root().join("docs/operations/configuration.md"))
+        .expect("the configuration page is readable");
+    let section = text
+        .split_once("## How the forge poll remembers its place\n")
+        .map(|(_, rest)| rest)
+        .expect("the forge poll section is present");
+
+    assert!(section.is_ascii(), "the poll text must be ASCII only");
+    assert!(
+        !section.contains('\u{2014}'),
+        "the poll text must not use em-dashes"
+    );
+
+    let lower = section.to_ascii_lowercase();
+    for word in lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        assert!(
+            !looks_like_identifier(word),
+            "the poll text must not carry identifier {word:?}"
+        );
+    }
+
+    let prose = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    for fact in [
+        "keeps a cursor in `poll-cursor.json` beside the thread index",
+        "written under a temporary name and renamed into place",
+        "the window looks back 24 hours rather than starting at the current time",
+        "the saved window is resumed instead of being pushed forward",
+        "sends the last validators back as conditional headers",
+        "A 304 answer means the list has not changed",
+        "nothing is read and nothing is handed on",
+        "The change of state is logged once, not on every poll",
+        "fetched at least once and acted on at most once",
+        "ids already acted on keep an old comment from being handed on twice",
+        "bounded to the thousand most recent ids",
+        "floor of 60 seconds",
+        "`X-Poll-Interval` or `Retry-After` is honoured, up to a cap of 300 seconds",
+        "shifted by up to ten percent with a fresh random draw",
+        "do not poll in the same second",
+    ] {
+        assert!(
+            prose.contains(fact),
+            "the poll text must state {fact:?}, got: {section}"
+        );
+    }
+}
+
+#[test]
 fn service_documents_the_failed_probe_refusal() {
     let text = std::fs::read_to_string(repo_root().join("docs/operations/service.md"))
         .expect("the service page is readable");

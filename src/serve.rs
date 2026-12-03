@@ -48,6 +48,8 @@ use crate::daemon::maintenance::Restarter;
 use crate::daemon::{Daemon, DaemonOptions};
 use crate::daemon::{create_sandbox, probe_sandbox};
 use crate::forge;
+use crate::issues::cursor::{Cursor, disk::Disk, load as load_cursor, save as save_cursor};
+use crate::issues::poll::timing::{BASE_SECS, SystemClock, SystemRandom};
 use crate::issues::poll::{Poller, decide};
 use crate::issues::route::{ByThread, LINKS_FILENAME};
 use crate::issues::thread::issue_of;
@@ -111,11 +113,6 @@ pub const MEMORY_FILENAME: &str = "memory.db";
 /// How long the chat service has to answer a login.
 const READY_TIMEOUT_MS: u64 = 30_000;
 
-/// How often the forge is asked what was said to the bot. GitHub asks for no
-/// more than once a minute, and there is nothing to gain from asking a
-/// Forgejo instance faster.
-const FORGE_POLL: std::time::Duration = std::time::Duration::from_secs(60);
-
 /// Starts hearing what is said to the bot on the forge, for as long as the
 /// daemon runs.
 ///
@@ -125,6 +122,7 @@ const FORGE_POLL: std::time::Duration = std::time::Duration::from_secs(60);
 async fn listen_on_forge(
     forge: &ForgeConfig,
     trigger: &ForgeTrigger,
+    state_dir: &str,
     daemon: Arc<Daemon>,
     router: Arc<ByThread>,
     log: &Logger,
@@ -134,6 +132,7 @@ async fn listen_on_forge(
     let me = api(
         "/user".to_owned(),
         ApiCall {
+            headers: Vec::new(),
             method: "GET".to_owned(),
             token: forge.token.clone(),
             body: None,
@@ -154,6 +153,8 @@ async fn listen_on_forge(
             ("allowed", LogValue::from(trigger.allowed_users.join(", "))),
         ]),
     );
+    let cursor_path = std::path::Path::new(state_dir).join(crate::issues::cursor::CURSOR_FILENAME);
+    let cursor = load_cursor(&Disk, &cursor_path, jiff::Timestamp::now(), log);
     let mut poller = Poller {
         api,
         kind: forge.kind,
@@ -163,9 +164,30 @@ async fn listen_on_forge(
         repositories: trigger.repositories.clone(),
         on_mention: trigger.on_mention,
         on_assign: trigger.on_assign,
-        since: jiff::Timestamp::now(),
-        floors: BTreeMap::new(),
+        since: cursor.since,
+        floors: cursor.floors.clone(),
         log: log.clone(),
+        etag: cursor.etag.clone(),
+        last_modified: cursor.last_modified.clone(),
+        poll_interval: None,
+        retry_after: None,
+        save: {
+            let path = cursor_path.clone();
+            let log = log.clone();
+            Arc::new(move |cursor: Cursor| {
+                let path = path.clone();
+                let log = log.clone();
+                Box::pin(async move { save_cursor(&Disk, &path, &cursor, &log) })
+            })
+        },
+        cursor,
+        last_status: None,
+        last_poll_at: None,
+        poll_count: 0,
+        not_modified_count: 0,
+        base_interval: BASE_SECS,
+        clock: Arc::new(SystemClock),
+        random: Arc::new(SystemRandom),
     };
     let log = log.clone();
     tokio::spawn(async move {
@@ -189,7 +211,7 @@ async fn listen_on_forge(
                     &fields([("detail", LogValue::from(why))]),
                 ),
             }
-            tokio::time::sleep(FORGE_POLL).await;
+            tokio::time::sleep(poller.poll_delay().wait).await;
         }
     });
 }
@@ -1720,7 +1742,15 @@ async fn run(
             );
         }
         if let (Some(router), Some(trigger)) = (&issue_router, &forge.trigger) {
-            listen_on_forge(forge, trigger, Arc::clone(&daemon), Arc::clone(router), log).await;
+            listen_on_forge(
+                forge,
+                trigger,
+                &config.state_dir,
+                Arc::clone(&daemon),
+                Arc::clone(router),
+                log,
+            )
+            .await;
         }
     }
 

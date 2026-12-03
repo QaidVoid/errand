@@ -44,13 +44,34 @@ pub fn auth_header(kind: ForgeKind, token: &str) -> String {
 }
 
 /// Adds the response format and API version headers required by a forge.
-pub fn api_headers(kind: ForgeKind, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    match kind {
+///
+/// Extra headers are added after the forge's own, so a caller's conditional
+/// validators ride along without changing what each forge already needs.
+pub fn api_headers(
+    kind: ForgeKind,
+    request: reqwest::RequestBuilder,
+    extra: &[(String, String)],
+) -> reqwest::RequestBuilder {
+    let request = match kind {
         ForgeKind::Github => request
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28"),
         ForgeKind::Forgejo => request.header("Accept", "application/json"),
-    }
+    };
+    extra.iter().fold(request, |request, (name, value)| {
+        request.header(name, value)
+    })
+}
+
+/// The response headers a poll remembers between calls.
+pub fn watched_headers(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
+    ["etag", "last-modified", "x-poll-interval", "retry-after"]
+        .into_iter()
+        .filter_map(|name| {
+            let value = headers.get(name)?.to_str().ok()?;
+            Some((name.to_owned(), value.to_owned()))
+        })
+        .collect()
 }
 
 /// Whether a byte can occur within a login on this forge.
@@ -100,21 +121,57 @@ fn instance_of(forge: &ForgeConfig) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{ForgeKind, api_headers};
+    use super::{ForgeKind, api_headers, watched_headers};
 
     #[test]
     fn api_headers_follow_the_forges_protocol() {
         let client = reqwest::Client::new();
-        let github = api_headers(ForgeKind::Github, client.get("https://example.com"))
+        let github = api_headers(ForgeKind::Github, client.get("https://example.com"), &[])
             .build()
             .unwrap();
         assert_eq!(github.headers()["accept"], "application/vnd.github+json");
         assert_eq!(github.headers()["x-github-api-version"], "2022-11-28");
 
-        let forgejo = api_headers(ForgeKind::Forgejo, client.get("https://example.com"))
+        let forgejo = api_headers(ForgeKind::Forgejo, client.get("https://example.com"), &[])
             .build()
             .unwrap();
         assert_eq!(forgejo.headers()["accept"], "application/json");
         assert!(!forgejo.headers().contains_key("x-github-api-version"));
+    }
+
+    #[test]
+    fn extra_headers_are_merged_and_watched_ones_are_read() {
+        let client = reqwest::Client::new();
+        let request = api_headers(
+            ForgeKind::Github,
+            client.get("https://example.com"),
+            &[
+                ("If-None-Match".to_owned(), "\"v1\"".to_owned()),
+                (
+                    "If-Modified-Since".to_owned(),
+                    "Tue, 01 Jan 2026 00:00:00 GMT".to_owned(),
+                ),
+            ],
+        )
+        .build()
+        .unwrap();
+        assert_eq!(request.headers()["if-none-match"], "\"v1\"");
+        assert_eq!(
+            request.headers()["if-modified-since"],
+            "Tue, 01 Jan 2026 00:00:00 GMT"
+        );
+        assert_eq!(request.headers()["accept"], "application/vnd.github+json");
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("etag", "\"v2\"".parse().unwrap());
+        headers.insert("x-poll-interval", "60".parse().unwrap());
+        headers.insert("content-type", "application/json".parse().unwrap());
+        assert_eq!(
+            watched_headers(&headers),
+            vec![
+                ("etag".to_owned(), "\"v2\"".to_owned()),
+                ("x-poll-interval".to_owned(), "60".to_owned()),
+            ]
+        );
     }
 }
