@@ -351,8 +351,13 @@ impl Head {
             return self.shared.answer_in_channel(&command.content);
         };
         if word == "!stop" {
-            self.shared.end_thread(thread_id, EndCause::Stopped).await;
-            return "the session was stopped".to_owned();
+            return match self.shared.end_thread(thread_id, EndCause::Stopped).await {
+                Ok(()) => "the session was stopped".to_owned(),
+                Err(error) => format!(
+                    "the stop did not reach the node, so the session is still running: \
+                     {error}; ask again once the node is back"
+                ),
+            };
         }
         let message = Message {
             id: format!("slash-{}", command.user_id),
@@ -373,10 +378,25 @@ impl Head {
     }
 
     /// Ends a thread's session because its thread is gone.
+    ///
+    /// The thread is forgotten even when the node cannot be told, since
+    /// nothing is left to show its session in. The node ends it when it
+    /// goes idle.
     pub async fn thread_closed(&self, thread_id: &str) {
-        self.shared
+        if let Err(error) = self
+            .shared
             .end_thread(thread_id, EndCause::ThreadArchived)
-            .await;
+            .await
+        {
+            self.shared.options.log.warn(
+                "a closed thread's end did not reach its node; the session runs until it is idle",
+                &fields([
+                    ("thread", LogValue::from(thread_id)),
+                    ("detail", LogValue::from(error)),
+                ]),
+            );
+            self.shared.abandon(thread_id);
+        }
     }
 
     /// Takes back a message from the thread it was sent in.
@@ -849,22 +869,18 @@ impl Shared {
         }
     }
 
-    async fn end_thread(self: &Arc<Self>, thread_id: &str, cause: EndCause) {
+    /// Asks a thread's node to end its session, and forgets the thread once
+    /// the node has been told. A thread whose node cannot be told is kept,
+    /// since its session is still running there.
+    async fn end_thread(self: &Arc<Self>, thread_id: &str, cause: EndCause) -> Result<(), String> {
         let frame = Frame::End {
             version: FRAME_VERSION,
             thread_id: thread_id.to_owned(),
             reason: cause,
         };
-        if let Err(error) = self.send(thread_id, frame).await {
-            self.options.log.warn(
-                "an end did not reach the node",
-                &fields([
-                    ("thread", LogValue::from(thread_id)),
-                    ("detail", LogValue::from(error)),
-                ]),
-            );
-        }
+        self.send(thread_id, frame).await?;
         self.abandon(thread_id);
+        Ok(())
     }
 
     /// Sends a frame to the node a thread runs on, dialling it if needed.

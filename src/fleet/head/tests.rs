@@ -1114,6 +1114,36 @@ async fn a_stop_command_ends_the_threads_session() {
     );
 }
 
+/// A stop that cannot reach the node says so, and the thread is kept,
+/// since its session is still running there.
+#[tokio::test]
+async fn a_stop_that_cannot_reach_the_node_says_so() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    harness.start("m-1").await;
+    harness
+        .nodes
+        .scripts
+        .lock()
+        .expect("the script lock")
+        .insert("build-1".to_owned(), Script::Unreachable);
+    harness.nodes.cut("build-1");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let answer = harness
+        .head
+        .run_command(&SlashCommand {
+            thread_id: Some("thread-m-1".to_owned()),
+            user_id: "owner".to_owned(),
+            user_name: "OctoCat".to_owned(),
+            content: "!stop".to_owned(),
+        })
+        .await;
+
+    assert!(answer.contains("still running"), "{answer}");
+    assert!(harness.head.places("thread-m-1"));
+}
+
 /// A head that stops closes its links and ends nothing: the node's
 /// sessions keep running for the next head.
 #[tokio::test]
