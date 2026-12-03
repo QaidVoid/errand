@@ -1003,6 +1003,45 @@ async fn a_stopping_head_shows_nothing_it_did_not_keep() {
     assert_eq!(applied, 1);
 }
 
+/// A command, an aside or another bot's command in the channel opens no
+/// session: only work does.
+#[tokio::test]
+async fn only_work_in_the_channel_starts_a_session() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+
+    for content in [
+        "!usage",
+        "!status",
+        "!help",
+        "!gen-image a cat",
+        "!play song",
+        "!!! aside",
+    ] {
+        harness
+            .head
+            .handle(raw("m-1", content), InboundDecision::Start)
+            .await;
+    }
+
+    assert!(
+        harness.nodes.dialed().is_empty(),
+        "{:?}",
+        harness.nodes.dialed()
+    );
+    let replies = harness.replies();
+    assert_eq!(
+        replies.len(),
+        4,
+        "only this system's commands are answered: {replies:?}"
+    );
+    assert!(replies[0].contains("usage window"), "{replies:?}");
+    assert!(
+        replies[3].contains("inside a session thread"),
+        "{replies:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_fleet_with_no_nodes_refuses_a_start() {
     let fleet = fleet(&[]);

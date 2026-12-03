@@ -39,7 +39,9 @@ use crate::node::protocol::{
 use crate::provider::models::AvailableModel;
 use crate::provider::usage::Quota;
 use crate::session::attachments::RawAttachment;
-use crate::session::commands::{answer_without_session, argument_of, first_word};
+use crate::session::commands::{
+    answer_without_session, argument_of, first_word, is_addressed_to_bot, is_aside, is_command,
+};
 use crate::session::event::{Answer, Card, CardColor, NoticeLevel, SessionEvent};
 use crate::session::manager::ThreadFactory;
 use crate::session::session::IncomingMessage;
@@ -212,6 +214,10 @@ impl Head {
     }
 
     /// Handles one message the gateway admitted.
+    ///
+    /// A message in the channel starts a session only when it is work. An
+    /// aside is left alone. A command for this system is answered here, and
+    /// another bot's command is left alone, as a combined daemon does.
     pub async fn handle(&self, raw: RawMessage, decision: InboundDecision) {
         if let InboundDecision::Ignore { .. } = decision {
             return;
@@ -222,6 +228,16 @@ impl Head {
                 self.shared.deliver(thread_id, message).await;
             }
             InboundDecision::Start | InboundDecision::Ignore { .. } => {
+                if is_aside(&message.content) {
+                    return;
+                }
+                if is_addressed_to_bot(&message.content) {
+                    if is_command(&message.content) {
+                        let answer = self.shared.answer_in_channel(&message.content);
+                        self.shared.reply(message, answer).await;
+                    }
+                    return;
+                }
                 self.shared.start(message).await;
             }
         }
