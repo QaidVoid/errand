@@ -34,10 +34,12 @@ Restart=on-failure
 RestartSec=5
 
 # Startup refuses on bad configuration (exit 2), an unenforceable isolation
-# guarantee (exit 3), or another daemon already running (exit 4). Restarting
-# would only repeat the refusal, and in the last case would fight the daemon
-# that is already serving.
-RestartPreventExitStatus=2 3 4
+# guarantee (exit 3), another daemon already running (exit 4), or a gateway
+# identify budget below the configured floor (exit 5). Restarting would only
+# repeat the refusal. In the third case it would fight the daemon already
+# serving. In the fourth the identify window has to reset or the floor be
+# lowered first.
+RestartPreventExitStatus=2 3 4 5
 
 # The daemon holds the bot token and must be able to start sandboxes, so it is
 # not confined further here. The isolation that matters is applied per session

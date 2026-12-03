@@ -315,7 +315,7 @@ fn service_documents_the_failed_probe_refusal() {
     );
 
     let after_table = text
-        .split_once("| 4 | Another daemon already holds this state directory. | No |")
+        .split_once("| 5 | The chat gateway has too few session starts left to start. | No |")
         .map(|(_, rest)| rest)
         .expect("the last exit row is present");
     let probe_sentence = after_table
@@ -331,6 +331,61 @@ fn service_documents_the_failed_probe_refusal() {
         assert!(
             probe_sentence.contains(expected),
             "the failed startup probe sentence must name {expected:?}, got: {probe_sentence}"
+        );
+    }
+}
+
+#[test]
+fn service_names_the_gateway_budget_exit_and_floor() {
+    let text = std::fs::read_to_string(repo_root().join("docs/operations/service.md"))
+        .expect("the service page is readable");
+    let exit_row = "| 5 | The chat gateway has too few session starts left to start. | No |";
+    assert!(
+        text.contains(exit_row),
+        "the exit table must name exit 5 as a refusal"
+    );
+
+    let section = text
+        .split_once("Before opening the gateway connection")
+        .map(|(_, rest)| rest)
+        .expect("the gateway budget paragraph is present")
+        .split_once("\n\nBoth definitions restart on 1")
+        .map(|(body, _)| body)
+        .expect("the gateway budget paragraph ends before the next paragraph");
+
+    assert!(
+        section.is_ascii(),
+        "the gateway budget text must be ASCII only"
+    );
+    assert!(
+        !section.contains('\u{2014}'),
+        "the gateway budget text must not use em-dashes"
+    );
+
+    let lower = section.to_ascii_lowercase();
+    for word in lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        assert!(
+            !looks_like_identifier(word),
+            "the gateway budget text must not carry identifier {word:?}"
+        );
+    }
+
+    let prose = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    for fact in [
+        "`chat.identifyFloor`",
+        "refuses with exit 5",
+        "names both the remaining count and the reset time",
+        "A floor of zero turns the refusal off, while the budget is still read and logged",
+        "produces a warning, not a refusal",
+        "suppresses restarts for exit 5",
+        "OpenRC unit cannot key on exit status",
+    ] {
+        assert!(
+            prose.contains(fact),
+            "the gateway budget text must state {fact:?}, got: {section}"
         );
     }
 }

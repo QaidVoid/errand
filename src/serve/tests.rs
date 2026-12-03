@@ -13,14 +13,52 @@ use serenity::model::id::ChannelId;
 use super::{
     BoxedGateRead, addressed, answer_in, brokerable_providers, brokering_credential_names,
     check_provider_names, due_providers, fixed_until_restart, host_of, next_wake,
-    provider_upstreams, read_usage, rebuild_catalog, refusal, reload_launch_settings, reply_to,
-    usage_sources,
+    provider_upstreams, read_usage, rebuild_catalog, refusal, refuse_gateway_budget,
+    reload_launch_settings, reply_to, usage_sources,
 };
+use crate::chat::gateway_budget::Refusal;
 use crate::config::validate::validate_config;
-use crate::log::{LogFields, Logger};
+use crate::log::{LogFields, LogLevel, Logger};
 use crate::provider::discover::Catalog;
 use crate::provider::models::STORE_FILENAME;
 use crate::provider::usage::{Quota, QuotaGate, UsageSource};
+
+/// A gateway budget under the floor exits with its own status, so the service
+/// can suppress the restart that would only repeat the refusal.
+#[test]
+fn budget_refusal_uses_exit_five() {
+    let refusal = Refusal {
+        remaining: 2,
+        reset_after: 45_000,
+    };
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink_lines = Arc::clone(&lines);
+    let sink: crate::log::Sink = Arc::new(move |level: LogLevel, line: &str| {
+        sink_lines
+            .lock()
+            .expect("the lines lock")
+            .push((level, line.to_owned()));
+    });
+    let log = Logger::new(LogFields::new(), sink);
+
+    let exit = refuse_gateway_budget(&refusal, &log);
+
+    assert_eq!(exit, super::Exit::GatewayBudget);
+    assert_eq!(exit.code(), 5);
+    let taken = lines.lock().expect("the lines lock");
+    assert_eq!(
+        taken
+            .iter()
+            .filter(|(level, _)| *level == LogLevel::Error)
+            .count(),
+        1,
+        "the refusal is logged once"
+    );
+    let line = &taken[0].1;
+    assert!(line.contains("remaining=2"), "{line}");
+    assert!(line.contains("resetAfterMs=45000"), "{line}");
+    assert!(line.contains("identifyFloor"), "{line}");
+}
 
 /// A question asked in a thread is answered in that thread. Answering in the
 /// channel put `!usage` and "this session has ended" in front of everybody

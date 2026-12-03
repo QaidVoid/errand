@@ -350,6 +350,7 @@ fn defaults_table() -> BTreeMap<&'static str, Value> {
             "chat/startonmention",
             Value::Bool(defaults::START_ON_MENTION),
         ),
+        ("chat/identifyfloor", Value::from(defaults::IDENTIFY_FLOOR)),
         (
             "requestbudget/rate",
             serde_json::json!(defaults::CHAT_REQUEST_BUDGET_RATE),

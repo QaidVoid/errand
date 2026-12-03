@@ -14,7 +14,8 @@
       "burst": 80,
       "startRate": 5,
       "invalidRequestThreshold": 200
-    }
+    },
+    "identifyFloor": 5
   },
   "agent": {
     "provider": "zai-coding-cn",

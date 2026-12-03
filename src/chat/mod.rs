@@ -11,6 +11,8 @@ pub mod commands;
 pub mod diff;
 /// The connection to the chat service, and what it reports.
 pub mod gateway;
+/// The session start budget the service reports before a connection opens.
+pub mod gateway_budget;
 /// Decides whether an arriving message is for this daemon.
 pub mod inbound;
 /// One ordered, buffered work queue per thread.

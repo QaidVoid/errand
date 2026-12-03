@@ -22,6 +22,9 @@ use crate::chat::budget::BudgetClass;
 use crate::chat::commands::TranslatedCommand;
 use crate::chat::commands::register_commands;
 use crate::chat::gateway::{GIVE_UP_AFTER_MS, GIVE_UP_POLL_MS, Gateway, GatewayHandlers};
+use crate::chat::gateway_budget::{
+    HttpGatewayFetch, Refusal as BudgetRefusal, check as check_gateway_budget,
+};
 use crate::chat::pager::Pager;
 use crate::chat::render::{
     MESSAGE_LIMIT, models_refreshed, split_message, usage_card, when_relative, when_relative_plain,
@@ -762,6 +765,22 @@ fn url_host(url: &reqwest::Url) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
+/// Refuses to start when the gateway has too few session starts left.
+///
+/// Names the service's own numbers, so the operator can tell whether to wait
+/// for the window to reset or to raise the configured floor.
+fn refuse_gateway_budget(refusal: &BudgetRefusal, log: &Logger) -> Exit {
+    log.error(
+        "the chat gateway has too few session starts left to start; wait for the window to \
+         reset or lower chat.identifyFloor",
+        &fields([
+            ("remaining", LogValue::from(refusal.remaining)),
+            ("resetAfterMs", LogValue::from(refusal.reset_after)),
+        ]),
+    );
+    Exit::GatewayBudget
+}
+
 /// What the daemon reports when it stops.
 ///
 /// These are a contract with whoever runs the daemon: the table in
@@ -780,6 +799,8 @@ pub enum Exit {
     EnforcementGap = 3,
     /// Another daemon already holds this state directory.
     AlreadyRunning = 4,
+    /// The chat gateway has too few session starts left to start safely.
+    GatewayBudget = 5,
 }
 
 impl Exit {
@@ -1246,6 +1267,18 @@ async fn run(
         }
     };
     let http = Arc::clone(&client.http);
+    // Asked before the socket opens, so the budget is logged once while the
+    // daemon can still act on it. A failed reading is a warning and does not
+    // keep the library from connecting; a budget under the floor is a refusal.
+    if let Some(refusal) = check_gateway_budget(
+        &HttpGatewayFetch(Arc::clone(&http)),
+        config.chat.identify_floor,
+        log,
+    )
+    .await
+    {
+        return refuse_gateway_budget(&refusal, log);
+    }
     let stopped_for_connection = stopped_tx.clone();
     let connection_log = log.clone();
     tokio::spawn(async move {
@@ -1861,6 +1894,7 @@ async fn run(
         "shutting down",
         &fields([("reason", LogValue::from(stopped.reason()))]),
     );
+    gateway.log_identify_count();
     if let Some(web) = &web {
         web.stop();
     }
