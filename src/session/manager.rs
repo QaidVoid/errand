@@ -26,6 +26,7 @@ use crate::sandbox::backend::{
     CapabilityReport, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
 };
 use crate::session::event::{EndReason, NoticeLevel, SessionEvent};
+use crate::session::event_log::{EventLog, RealFiles};
 use crate::session::github::transcript_link;
 use crate::session::ids::{TOKEN_LENGTH, session_token};
 use crate::session::model::{
@@ -842,11 +843,18 @@ impl SessionManager {
             std::path::Path::new(&prepare_record_dir(&state_dir)).join(TRANSCRIPT_FILENAME),
             Some(self.shared.log.clone()),
         );
-        let fan_out = Arc::new(ViewFanOut::with_recorder(
-            self.shared.log.clone(),
-            DEFAULT_TRANSCRIPT_LIMIT,
-            Some(Arc::new(transcript)),
-        ));
+        let event_log = EventLog::new(
+            Box::new(RealFiles::new(record_dir(&state_dir))),
+            Some(self.shared.log.clone()),
+        );
+        let fan_out = Arc::new(
+            ViewFanOut::with_recorder(
+                self.shared.log.clone(),
+                DEFAULT_TRANSCRIPT_LIMIT,
+                Some(Arc::new(transcript)),
+            )
+            .with_event_log(event_log),
+        );
         fan_out
             .clone()
             .attach(Arc::clone(&thread.view) as Arc<dyn SessionView>)
@@ -1150,11 +1158,18 @@ impl SessionManager {
             Some(self.shared.log.clone()),
         );
         let stored = transcript.read();
-        let fan_out = Arc::new(ViewFanOut::with_recorder(
-            self.shared.log.clone(),
-            DEFAULT_TRANSCRIPT_LIMIT,
-            Some(Arc::new(transcript)),
-        ));
+        let event_log = EventLog::new(
+            Box::new(RealFiles::new(record_dir(&record.state_dir))),
+            Some(self.shared.log.clone()),
+        );
+        let fan_out = Arc::new(
+            ViewFanOut::with_recorder(
+                self.shared.log.clone(),
+                DEFAULT_TRANSCRIPT_LIMIT,
+                Some(Arc::new(transcript)),
+            )
+            .with_event_log(event_log),
+        );
 
         // The thread is attached while the record is still empty, because it
         // is the surface that produced this history and already shows it.
@@ -1391,7 +1406,26 @@ impl SessionManager {
             .filter(|record| !record.stopped)
             .cloned();
         let Some(record) = record else { return false };
-        match withdraw_from_record(&record.state_dir, message_id) {
+        let fan_out = self
+            .state
+            .views
+            .lock()
+            .expect("the views map lock")
+            .get(&record.session_id)
+            .cloned();
+        let state_dir = record.state_dir.clone();
+        let record_dir = record_dir(&state_dir);
+        let result = match fan_out {
+            Some(fan_out) => {
+                fan_out.withdraw(message_id, || withdraw_from_record(&state_dir, message_id))
+            }
+            None => EventLog::new(
+                Box::new(RealFiles::new(&record_dir)),
+                Some(self.shared.log.clone()),
+            )
+            .withdraw(message_id, || withdraw_from_record(&state_dir, message_id)),
+        };
+        match result {
             Ok(said) => said.is_some(),
             Err(error) => {
                 self.options.log.warn(

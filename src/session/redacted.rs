@@ -17,6 +17,7 @@
 //! it, which is why this is damage control on an unavoidable exposure
 //! rather than a boundary.
 
+use std::io;
 use std::sync::Arc;
 
 use crate::config::redact::{contains_secret, redact_text};
@@ -222,6 +223,15 @@ impl Redacting {
     pub async fn send(&self, event: SessionEvent) {
         let redacted = redact_event(event, &self.secrets.read().expect("the secrets lock"));
         self.fan.send(redacted).await;
+    }
+
+    /// Records a withdrawal and patches the transcript through the log owner.
+    pub fn withdraw(
+        &self,
+        message_id: &str,
+        patch_transcript: impl FnOnce() -> io::Result<Option<String>>,
+    ) -> io::Result<Option<String>> {
+        self.fan.withdraw(message_id, patch_transcript)
     }
 }
 

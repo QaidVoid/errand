@@ -3552,3 +3552,52 @@ async fn a_burst_of_resumes_is_spaced_without_holding_an_admission_slot() {
     })
     .await;
 }
+
+/// A live withdrawal is an operation on the session's log, not a silent
+/// rewrite. The transcript is patched through the same owner, and a line
+/// appended after the withdrawal still has its place in the stream.
+#[tokio::test(start_paused = true)]
+async fn a_live_withdrawal_is_a_log_operation() {
+    with_manager(|harness| {
+        Box::pin(async move {
+            harness.manager.start(message("go", "m1")).await;
+            settle().await;
+
+            assert!(harness.manager.withdraw("m1", "thread-1").await);
+            settle().await;
+
+            let record = record_dir(
+                &harness
+                    .root
+                    .path()
+                    .join("state")
+                    .join("s1")
+                    .display()
+                    .to_string(),
+            );
+            let records = crate::session::event_log::EventLog::new(
+                Box::new(crate::session::event_log::RealFiles::new(&record)),
+                None,
+            )
+            .from_seq(1);
+            let withdrawals = records
+                .iter()
+                .filter(|record| {
+                    matches!(
+                        &record.entry,
+                        crate::session::event_log::Recorded::Withdraw { message_id }
+                            if message_id == "m1"
+                    )
+                })
+                .count();
+            assert_eq!(withdrawals, 1, "the withdrawal is in the log");
+
+            let transcript =
+                std::fs::read_to_string(std::path::Path::new(&record).join("transcript.jsonl"))
+                    .expect("the transcript");
+            assert!(transcript.contains(r#""withdrawn":true"#));
+            assert!(!transcript.contains("\"text\":\"go\""));
+        })
+    })
+    .await;
+}
