@@ -8,6 +8,13 @@
 /// The persistent session runtime a node keeps across link changes.
 pub mod daemon;
 
+/// The node-level writer that drains session queues onto the link.
+#[expect(
+    dead_code,
+    reason = "the node that owns this writer is wired in later work"
+)]
+pub mod link;
+
 /// The versioned message stream a head and a node exchange.
 #[expect(
     dead_code,

@@ -393,6 +393,12 @@ impl ViewFanOut {
     }
 
     /// Sends one event to every attached view, and keeps what replay needs.
+    ///
+    /// An upload is kept by calling [`Recorder::keep`] synchronously, before
+    /// the lock and before delivery. That write is on the session path: for a
+    /// large upload it copies every byte to local storage before `send`
+    /// returns, and local I/O is not free. It runs outside the fan-out lock so
+    /// no other view waits on it.
     pub async fn send(&self, event: SessionEvent) {
         // An upload is recorded as what it was kept as, and that is shown
         // after it, to the surfaces that read files from the record rather
