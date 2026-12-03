@@ -254,6 +254,28 @@ async fn a_link_that_is_replaced_keeps_its_sessions() {
     assert!(matches!(frames[0], Frame::Hello { .. }));
 }
 
+/// A thread the head names that is no longer running still gets a queue,
+/// already closed, so the writer replays what the head missed of it.
+#[tokio::test]
+async fn a_thread_that_ended_while_away_is_still_replayed() {
+    let ops = Arc::new(FakeOps::default());
+    let node = daemon(Arc::clone(&ops));
+    node.attach(BTreeMap::new());
+    node.handle(start("thread-1"))
+        .await
+        .expect("the session starts");
+
+    let (_, queues, _) = node.attach(BTreeMap::from([
+        ("thread-1".to_owned(), 3),
+        ("thread-gone".to_owned(), 5),
+    ]));
+
+    let names: Vec<&str> = queues.iter().map(|(thread, _)| thread.as_str()).collect();
+    assert_eq!(names, ["thread-1", "thread-gone"]);
+    assert!(!queues[0].1.is_closed());
+    assert!(queues[1].1.is_closed());
+}
+
 #[tokio::test]
 async fn a_message_to_a_thread_that_cannot_resume_is_refused() {
     let ops = Arc::new(FakeOps::default());

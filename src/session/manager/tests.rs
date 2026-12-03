@@ -3403,6 +3403,33 @@ async fn an_ended_session_is_not_restarted_for_a_withdrawal() {
     .await;
 }
 
+/// A session that ended can still be replayed from its log, so a head that
+/// was away when it ended sees how it ended.
+#[tokio::test(start_paused = true)]
+async fn an_ended_session_still_replays_from_its_log() {
+    with_manager(|harness| {
+        Box::pin(async move {
+            harness.manager.start(message("go", "m1")).await;
+            settle().await;
+            let live = harness.manager.records_from("thread-1", 1);
+            harness
+                .manager
+                .end_thread("thread-1", EndReason::Idle)
+                .await;
+            settle().await;
+            assert!(harness.manager.sessions().is_empty());
+
+            let ended = harness.manager.records_from("thread-1", 1);
+
+            assert!(!live.is_empty());
+            assert!(ended.len() > live.len(), "{ended:?}");
+            assert_eq!(ended[..live.len()], live[..]);
+            assert!(harness.manager.records_from("thread-404", 1).is_empty());
+        })
+    })
+    .await;
+}
+
 /// A message nobody here sent withdraws nothing anywhere.
 #[tokio::test(start_paused = true)]
 async fn a_withdrawal_nobody_holds_reports_nothing() {

@@ -473,15 +473,32 @@ impl SessionManager {
             .find(|session| session.id() == session_id)
     }
 
-    /// The recorded events at or after `from_seq` for one live thread.
+    /// The recorded events at or after `from_seq` for one thread.
     ///
-    /// The sequenced log is the durable record a node replays from. A thread
-    /// with no live session has no log in memory; it is read after the
-    /// session is resumed.
+    /// The sequenced log is the durable record a node replays from. A live
+    /// thread's log is read through its fan-out. One whose session has ended
+    /// is read from the log its record names, so a head that was away when
+    /// it ended still sees how it ended.
     #[must_use]
     pub fn records_from(&self, thread_id: &str, from_seq: u64) -> Vec<EventRecord> {
-        self.fan_out_for(thread_id)
-            .map_or_else(Vec::new, |fan_out| fan_out.records_from(from_seq))
+        if let Some(fan_out) = self.fan_out_for(thread_id) {
+            return fan_out.records_from(from_seq);
+        }
+        let state_dir = self
+            .options
+            .registry
+            .lock()
+            .expect("the registry lock")
+            .get(thread_id)
+            .map(|record| record.state_dir.clone());
+        let Some(state_dir) = state_dir else {
+            return Vec::new();
+        };
+        EventLog::new(
+            Box::new(RealFiles::new(record_dir(&state_dir))),
+            Some(self.shared.log.clone()),
+        )
+        .from_seq(from_seq)
     }
 
     /// The highest sequence recorded for a live thread, or zero.

@@ -214,7 +214,10 @@ impl NodeDaemon {
     ///
     /// The returned frames are the node's `Hello`. The returned queues are
     /// the sessions already running, which the caller hands to its writer
-    /// before live events arrive. The returned number names this link, so
+    /// before live events arrive. A thread the head names that is no longer
+    /// running gets a closed queue, so its writer still replays what the
+    /// head missed of it, such as the end of a session that stopped while
+    /// the link was down. The returned number names this link, so
     /// its handler can register and later clear its writer without touching
     /// a newer link's. A previously attached link is replaced: the caller
     /// closes it before this call.
@@ -225,13 +228,21 @@ impl NodeDaemon {
         let mut state = self.state.lock().expect("the daemon state lock");
         state.applied_seq = applied_seq;
         state.generation += 1;
-        let queues: Vec<(String, LinkQueue)> = self
+        let mut queues: BTreeMap<String, LinkQueue> = self
             .options
             .ops
             .sessions()
             .into_iter()
             .filter_map(|thread| self.options.ops.queue(&thread).map(|queue| (thread, queue)))
             .collect();
+        for thread in state.applied_seq.keys() {
+            queues.entry(thread.clone()).or_insert_with(|| {
+                let ended = LinkQueue::with_default_limit();
+                ended.sender().close();
+                ended
+            });
+        }
+        let queues = queues.into_iter().collect();
         let frames = vec![Self::hello(&state.applied_seq)];
         (frames, queues, state.generation)
     }
