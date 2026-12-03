@@ -284,6 +284,21 @@ fn first_line(text: &str) -> String {
     }
 }
 
+/// The one line a thread is told when a provider's spend cap is exhausted.
+///
+/// The detail is the provider's own words, which may carry a reset time. It
+/// is trimmed to one line so a provider that answers with a long body cannot
+/// flood the thread. The action tells the reader what to do, since retrying
+/// this prompt cannot help.
+fn quota_spent_line(provider: &str, detail: &str) -> String {
+    let reset = detail
+        .to_ascii_lowercase()
+        .find("reset")
+        .map(|at| format!(" {}", first_line(&detail[at..])))
+        .unwrap_or_default();
+    format!("{provider} has spent its budget, so this prompt cannot run; check billing.{reset}")
+}
+
 /// The signal a shell's `128 + n` exit code stands for, when it is one.
 ///
 /// A shell reports a signal death this way, and so does the sandbox, so a
@@ -514,6 +529,9 @@ pub struct SessionOptions {
     pub delegate_base_url: Option<String>,
     /// Why nothing can run yet, or none when it can.
     pub unavailable: Option<Unavailable>,
+    /// Records a provider as spent when its agent reports a permanent quota
+    /// failure, so later starts on it are refused before a sandbox opens.
+    pub spent_accounts: crate::provider::usage::SpentAccounts,
     /// Accounts that may control any session, not only their own.
     pub operator_ids: Vec<String>,
     /// Accounts the owner has invited to take part in this thread.
@@ -681,6 +699,8 @@ enum Signal {
         detail: String,
     },
     Retry(String),
+    /// The provider spent its budget, with the agent's detail.
+    QuotaSpent(String),
     Dialog(DialogRequest),
     DialogTimeout,
     UnsupportedDialog,
@@ -1258,6 +1278,21 @@ impl Running {
                             card: None,
                         })
                         .await;
+                }
+                Signal::QuotaSpent(detail) => {
+                    let provider = self.provider();
+                    let message = quota_spent_line(&provider, &detail);
+                    self.options.spent_accounts.mark(&provider, message.clone());
+                    self.log.warn(
+                        "the provider's spend cap is exhausted",
+                        &fields([
+                            ("provider", LogValue::from(provider.as_str())),
+                            ("detail", LogValue::from(detail.as_str())),
+                        ]),
+                    );
+                    self.say(&message).await;
+                    self.settle_turn(ReactionOutcome::Failed).await;
+                    self.start_pending_turn().await;
                 }
                 Signal::Dialog(request) => {
                     self.reset_idle_timer();
@@ -2332,6 +2367,7 @@ impl Running {
             Signal::CommandRejected { command, detail }
         });
         on!(on_retry, String, Signal::Retry);
+        on!(on_quota_spent, String, Signal::QuotaSpent);
         on!(on_dialog, DialogRequest, Signal::Dialog);
         on!(on_dialog_timeout, DialogRequest, |_| Signal::DialogTimeout);
         on!(on_unsupported_dialog, String, |_| Signal::UnsupportedDialog);

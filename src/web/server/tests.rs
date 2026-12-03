@@ -16,6 +16,7 @@ use crate::config::schema::{WebConfig, WebLoginConfig};
 use crate::config::validate::validate_config;
 use crate::log::{LogFields, Logger};
 use crate::provider::discover::Catalog;
+use crate::provider::usage::SpentAccounts;
 use crate::sandbox::backend::{
     CapabilityReport, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
 };
@@ -407,6 +408,7 @@ async fn with_server_using(
             format!("s{id}")
         })),
         unavailable: None,
+        spent_accounts: SpentAccounts::default(),
         operator_ids: None,
         memory: None,
         describe_images: None,
@@ -1045,6 +1047,7 @@ async fn an_interface_asked_to_bind_publicly_refuses_to_start() {
         log: silent(),
         make_id: None,
         unavailable: None,
+        spent_accounts: SpentAccounts::default(),
         operator_ids: None,
         memory: None,
         describe_images: None,

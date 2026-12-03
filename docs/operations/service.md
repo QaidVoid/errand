@@ -104,6 +104,18 @@ level:
 | `-vv` | Each step: every command sent to the agent and every event it answers with, by type. |
 | `-vvv` | Every line exchanged with the agent, verbatim, including prompts and tool output. Use it only while diagnosing a problem. |
 
+At `-v` the daemon logs a provider's spend-cap refusal with its name and the
+provider's own detail. A spent provider quota is not a chat rate limit and is
+not a provider integration. The proactive usage gate already reads each
+provider's window before a session starts. A permanent 429 changes that gate
+in one way only: it records a spent override for the named provider. For the
+next hour a new session there goes to the configured `fallback`, or is refused
+before a sandbox opens when there is none, while other providers still start.
+A resumed session stays on its own provider and is refused. After the hour the
+provider is tried again, so an account whose billing was fixed needs no
+restart. The classifier covers the window before the proactive gate fires, when
+the first spent-cap 429 arrives during a turn and no override exists yet.
+
 Under systemd, add the flag to `ExecStart` and restart the service.
 
 ## Resource limits

@@ -21,6 +21,7 @@ use crate::log::{LogValue, Logger, fields};
 use crate::memory::store::MemoryStore;
 use crate::provider::discover::Catalog;
 use crate::provider::models::{Matched, match_model};
+use crate::provider::usage::SpentAccounts;
 use crate::sandbox::backend::{
     CapabilityReport, SandboxLaunch, SandboxLaunchError, SandboxUnavailableError,
 };
@@ -185,6 +186,11 @@ pub struct ManagerOptions {
     /// Held here rather than by a session so one answer serves every
     /// session, and so a refusal happens before a thread is opened.
     pub unavailable: Option<Unavailable>,
+    /// Providers recorded as spent by a permanent quota failure.
+    ///
+    /// Checked before a fallback is chosen so a fallback cannot start on a
+    /// provider that has already refused a turn.
+    pub spent_accounts: SpentAccounts,
     /// Who may control any session, when it is not the configured list.
     pub operator_ids: Option<Vec<String>>,
     /// Memory, or none when it is switched off.
@@ -225,6 +231,7 @@ struct Shared {
     catalog: Catalog,
     delegate_base_url: Option<String>,
     unavailable: Option<Unavailable>,
+    spent_accounts: SpentAccounts,
     launcher: Launcher,
     guild_id: Arc<Mutex<Option<String>>>,
     registry: Arc<Mutex<ThreadRegistry>>,
@@ -300,6 +307,7 @@ impl SessionManager {
             catalog: options.catalog.clone(),
             delegate_base_url: options.delegate_base_url.clone(),
             unavailable: options.unavailable.clone(),
+            spent_accounts: options.spent_accounts.clone(),
             launcher: {
                 let sandbox = Arc::clone(&options.sandbox);
                 let log = options.log.clone();
@@ -360,7 +368,13 @@ impl SessionManager {
     }
 
     /// Why a prompt on `provider` cannot run yet, or none when it can.
+    ///
+    /// A permanent quota failure leaves the provider spent, which refuses it
+    /// without asking the proactive gate and without a timed backoff.
     pub async fn unavailable(&self, provider: &str) -> Option<String> {
+        if let Some(spent) = self.options.spent_accounts.is_spent(provider) {
+            return Some(spent);
+        }
         match &self.options.unavailable {
             Some(unavailable) => unavailable(provider).await,
             None => None,
@@ -843,6 +857,7 @@ impl SessionManager {
             catalog: self.shared.catalog.clone(),
             delegate_base_url: self.shared.delegate_base_url.clone(),
             unavailable: self.shared.unavailable.clone(),
+            spent_accounts: self.shared.spent_accounts.clone(),
             operator_ids: self.shared.operator_ids.clone(),
             guest_ids: Vec::new(),
             on_guests_changed: Some(on_guests_changed(&self.shared.registry, &thread.id)),
@@ -1066,6 +1081,14 @@ impl SessionManager {
             }
         }
 
+        let provider_for_window = record
+            .provider
+            .clone()
+            .unwrap_or_else(|| self.options.config.get().agent.provider.clone());
+        if let Some(spent) = self.options.spent_accounts.is_spent(&provider_for_window) {
+            return self.refused(spent);
+        }
+
         if self.options.scheduler.reserve_session().is_none() {
             return self.refused(self.options.scheduler.session_refused_reason());
         }
@@ -1179,6 +1202,7 @@ impl SessionManager {
             catalog: self.shared.catalog.clone(),
             delegate_base_url: self.shared.delegate_base_url.clone(),
             unavailable: self.shared.unavailable.clone(),
+            spent_accounts: self.shared.spent_accounts.clone(),
             operator_ids: self.shared.operator_ids.clone(),
             guest_ids: record.guests.clone(),
             on_guests_changed: Some(on_guests_changed(&self.shared.registry, thread_id)),

@@ -6,8 +6,50 @@ use std::future::Future;
 use tokio::sync::mpsc;
 
 use super::{
-    QUOTA_TTL_MS, Quota, QuotaGate, STATUS_LIMIT, Window, is_spent, spent_message, usage_status,
+    QUOTA_TTL_MS, Quota, QuotaGate, STATUS_LIMIT, SpentAccounts, Window, is_spent, spent_message,
+    usage_status,
 };
+
+/// A spent account holds its message, and a clone sees the same record.
+#[test]
+fn a_spent_account_holds_its_message_for_every_handle() {
+    let accounts = SpentAccounts::default();
+    let other = accounts.clone();
+    assert_eq!(accounts.is_spent("anthropic"), None);
+
+    accounts.mark("anthropic", "anthropic has spent its budget".to_owned());
+    assert_eq!(
+        other.is_spent("anthropic"),
+        Some("anthropic has spent its budget".to_owned())
+    );
+    assert_eq!(accounts.is_spent("meta"), None);
+}
+
+/// The provider name is the account identity, so one name does not spend
+/// another, and a later message replaces the earlier one.
+#[test]
+fn each_provider_is_spent_on_its_own_and_the_latest_message_wins() {
+    let accounts = SpentAccounts::default();
+    accounts.mark("anthropic", "first".to_owned());
+    accounts.mark("meta", "meta is spent".to_owned());
+    accounts.mark("anthropic", "second".to_owned());
+
+    assert_eq!(accounts.is_spent("anthropic"), Some("second".to_owned()));
+    assert_eq!(accounts.is_spent("meta"), Some("meta is spent".to_owned()));
+}
+
+/// A spent provider is tried again once the hold has passed, so an account
+/// whose billing was fixed does not wait for a restart.
+#[tokio::test(start_paused = true)]
+async fn a_spent_account_is_tried_again_after_the_hold() {
+    let accounts = SpentAccounts::default();
+    accounts.mark("anthropic", "spent".to_owned());
+
+    tokio::time::advance(super::SPENT_HOLD.saturating_sub(std::time::Duration::from_secs(1))).await;
+    assert_eq!(accounts.is_spent("anthropic"), Some("spent".to_owned()));
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    assert_eq!(accounts.is_spent("anthropic"), None);
+}
 
 fn window(provider: &str, percentage: f64, relative: Option<&str>) -> Window {
     Window {

@@ -10,7 +10,62 @@
 //! itself, how long an answer is worth holding, and what a spent one is
 //! called.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::time::Instant;
+
 use serde_json::Value;
+
+/// How long a spent provider is passed over before it is tried again.
+///
+/// The provider's refusal names its reset in free text, which cannot be read
+/// reliably, and an operator may fix billing at any time. An hour spares
+/// every start in between from failing on its first turn, and costs one
+/// failed turn an hour while the account stays spent.
+pub const SPENT_HOLD: Duration = Duration::from_hours(1);
+
+/// Providers known to have spent their budget, with the message to show.
+///
+/// A provider's own refusal carries a one-line message naming the reset and
+/// the action to take. Once it has been seen, further starts on that provider
+/// are refused or sent to a fallback before a sandbox opens, for
+/// [`SPENT_HOLD`]. The provider name is the account identity: a name covers
+/// every model served through it.
+///
+/// The handle is cloneable so the daemon can both record a refusal from a
+/// session and read it when the next start is considered.
+#[derive(Clone, Default)]
+pub struct SpentAccounts {
+    /// By provider name, the refusal to repeat and when it was seen.
+    spent: Arc<Mutex<HashMap<String, (String, Instant)>>>,
+}
+
+impl SpentAccounts {
+    /// Records `provider` as spent, with `message` as the refusal to repeat.
+    ///
+    /// A later record replaces the earlier, so a refreshed refusal carries
+    /// the newest reset the provider named.
+    pub fn mark(&self, provider: &str, message: String) {
+        self.spent
+            .lock()
+            .expect("the spent accounts lock")
+            .insert(provider.to_owned(), (message, Instant::now()));
+    }
+
+    /// The refusal recorded for `provider`, or nothing when it is not spent
+    /// or was recorded longer than [`SPENT_HOLD`] ago.
+    pub fn is_spent(&self, provider: &str) -> Option<String> {
+        let mut spent = self.spent.lock().expect("the spent accounts lock");
+        let (message, at) = spent.get(provider)?;
+        if at.elapsed() < SPENT_HOLD {
+            return Some(message.clone());
+        }
+        spent.remove(provider);
+        None
+    }
+}
 
 /// What the provider says about the window a prompt would be charged to.
 #[derive(Debug, Clone, PartialEq)]

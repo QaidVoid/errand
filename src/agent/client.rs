@@ -19,11 +19,12 @@ use tokio::sync::oneshot;
 
 use crate::agent::framing::LineFramer;
 use crate::agent::protocol::{
-    AcpUpdate, AgentRecord, DialogMethod, DialogRequest, FrameKind, ProducedMedia,
+    AcpUpdate, AgentRecord, DialogMethod, DialogRequest, FailureClass, FrameKind, ProducedMedia,
     StreamingBehavior, Usage, as_permission_ask, ask_option_ids, cancel_ask_frame, cancel_frame,
-    classify_frame, classify_update, compact_frame, detail_of, image_block, initialize_frame,
-    is_retryable, method_not_found_frame, new_session_frame, prompt_frame, resume_session_frame,
-    select_option_frame, set_config_option_frame, stop_failure, text_block, tool_target,
+    classify_failure, classify_frame, classify_update, compact_frame, detail_of, image_block,
+    initialize_frame, is_retryable, method_not_found_frame, new_session_frame, prompt_frame,
+    resume_session_frame, select_option_frame, set_config_option_frame, stop_failure, text_block,
+    tool_target,
 };
 use crate::log::Logger;
 use crate::log::fields;
@@ -116,6 +117,9 @@ pub struct AgentHandlers {
     pub on_command_rejected: Callback<(String, String)>,
     /// The agent began an automatic retry, which is the rate limit signal.
     pub on_retry: Callback<String>,
+    /// The provider spent its budget on this prompt, with the agent's detail.
+    /// Retrying here cannot help, so no retry follows it.
+    pub on_quota_spent: Callback<String>,
     /// The agent is blocked on a dialog.
     pub on_dialog: Callback<DialogRequest>,
     /// A dialog went unanswered long enough that it was cancelled.
@@ -1624,13 +1628,13 @@ impl Shared {
         }
     }
 
-    /// Routes a refusal: to the waiter when one exists; for a prompt, the run
-    /// is over, so a busy provider both backs the admission off and fails
-    /// the turn, while anything else is the whole outcome of the command and
-    /// the session settles it. A refusal naming nothing waiting is reported
-    /// the same way, since it answers nothing that can still use it. Every
-    /// prompt path marks the turn done, so a late turn end cannot settle it
-    /// again.
+    /// Routes a refusal: to the waiter when one exists; for a prompt, a spent
+    /// budget is reported once, a busy provider backs the admission off and
+    /// fails the turn, and anything else is the whole outcome of the command
+    /// that the session settles itself. A refusal naming nothing waiting is
+    /// reported as a refused command, since it answers nothing that can still
+    /// use it. Every prompt path marks the turn done, so a late turn end
+    /// cannot settle it again.
     fn dispatch_failure(&self, id: u64, record: &AgentRecord) {
         let waiting = self
             .state
@@ -1644,7 +1648,12 @@ impl Shared {
             }
             Some(Awaited::Prompt) => {
                 let detail = detail_of(record);
-                if is_retryable(&detail) {
+                if classify_failure(&detail) == FailureClass::PermanentQuota {
+                    self.suppress_turn_end();
+                    if let Some(on_quota) = &self.handlers.on_quota_spent {
+                        on_quota(detail);
+                    }
+                } else if is_retryable(&detail) {
                     if let Some(on_retry) = &self.handlers.on_retry {
                         on_retry(detail.clone());
                     }

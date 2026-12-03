@@ -818,24 +818,68 @@ pub fn detail_of(record: &Value) -> String {
         .to_owned()
 }
 
+/// What a provider failure says about the turn it interrupted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureClass {
+    /// The provider is busy and the turn may settle on its own.
+    Transient,
+    /// Spend is exhausted, so retrying on this provider cannot help.
+    PermanentQuota,
+    /// Nothing in the detail names either condition.
+    Other,
+}
+
+/// Permanent phrases outrank status codes: an exhausted spend cap arrives on
+/// a 429, so a quota word in the detail wins over the status code.
+const PERMANENT_MARKERS: [&str; 5] = [
+    "spend",
+    "quota",
+    "insufficient credit",
+    "insufficient_quota",
+    "billing",
+];
+
+const TRANSIENT_MARKERS: [&str; 9] = [
+    "429",
+    "503",
+    "529",
+    "rate limit",
+    "rate_limit",
+    "overloaded",
+    "retry",
+    "try again",
+    "temporar",
+];
+
+/// Classifies one failure detail without consulting the outside world.
+///
+/// Permanent markers are checked first, then the transient ones. A bare
+/// status code is transient; a quota phrase on the same 429 is permanent.
+pub fn classify_failure(detail: &str) -> FailureClass {
+    let lowered = detail.to_lowercase();
+    if PERMANENT_MARKERS
+        .iter()
+        .any(|marker| lowered.contains(marker))
+    {
+        return FailureClass::PermanentQuota;
+    }
+    if TRANSIENT_MARKERS
+        .iter()
+        .any(|marker| lowered.contains(marker))
+    {
+        return FailureClass::Transient;
+    }
+    FailureClass::Other
+}
+
 /// True when a failure means the provider is busy rather than refusing: the
 /// turn may still settle on its own, so the caller backs off instead of
 /// settling it as dead.
 pub fn is_retryable(detail: &str) -> bool {
     let lowered = detail.to_lowercase();
-    [
-        "429",
-        "503",
-        "529",
-        "rate limit",
-        "rate_limit",
-        "overloaded",
-        "retry",
-        "try again",
-        "temporar",
-    ]
-    .iter()
-    .any(|marker| lowered.contains(marker))
+    TRANSIENT_MARKERS
+        .iter()
+        .any(|marker| lowered.contains(marker))
 }
 
 /// The session a background `agent` call started, read from the call's

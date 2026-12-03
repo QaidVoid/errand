@@ -3,10 +3,45 @@
 use serde_json::json;
 
 use super::{
-    AcpUpdate, FrameKind, MediaKind, ProducedMedia, as_permission_ask, ask_option_ids,
-    background_agent_started, background_agents_reported, classify_frame, classify_update,
-    detail_of, new_session_frame, resume_session_frame, stop_failure, tool_target, usage_of,
+    AcpUpdate, FailureClass, FrameKind, MediaKind, ProducedMedia, as_permission_ask,
+    ask_option_ids, background_agent_started, background_agents_reported, classify_failure,
+    classify_frame, classify_update, detail_of, new_session_frame, resume_session_frame,
+    stop_failure, tool_target, usage_of,
 };
+
+#[test]
+fn failure_details_classify_into_transient_permanent_and_other() {
+    let cases: [(&str, FailureClass); 25] = [
+        ("spend cap reached", FailureClass::PermanentQuota),
+        ("quota exceeded", FailureClass::PermanentQuota),
+        ("insufficient credit", FailureClass::PermanentQuota),
+        ("insufficient_quota", FailureClass::PermanentQuota),
+        ("billing limit reached", FailureClass::PermanentQuota),
+        ("429", FailureClass::Transient),
+        ("503", FailureClass::Transient),
+        ("529", FailureClass::Transient),
+        ("rate limit", FailureClass::Transient),
+        ("rate_limit", FailureClass::Transient),
+        ("overloaded", FailureClass::Transient),
+        ("please retry", FailureClass::Transient),
+        ("try again later", FailureClass::Transient),
+        ("temporary failure", FailureClass::Transient),
+        ("429 rate limit exceeded", FailureClass::Transient),
+        ("503 service unavailable", FailureClass::Transient),
+        ("529 overloaded", FailureClass::Transient),
+        ("429 insufficient_quota", FailureClass::PermanentQuota),
+        ("429 spend cap exceeded", FailureClass::PermanentQuota),
+        ("429 INSUFFICIENT_QUOTA", FailureClass::PermanentQuota),
+        ("RATE LIMIT EXCEEDED", FailureClass::Transient),
+        ("SPEND CAP REACHED", FailureClass::PermanentQuota),
+        ("", FailureClass::Other),
+        ("no such session", FailureClass::Other),
+        ("the model refused", FailureClass::Other),
+    ];
+    for (detail, want) in cases {
+        assert_eq!(classify_failure(detail), want, "{detail}");
+    }
+}
 
 #[expect(
     clippy::float_cmp,
@@ -514,6 +549,37 @@ fn failures_name_the_error_then_the_method() {
         detail_of(&json!({ "method": "session/prompt" })),
         "session/prompt".to_owned()
     );
+}
+
+/// Kage maps a provider 429 to `LoopError::RateLimited` and puts that
+/// error's display text in the JSON-RPC `error.message`. The display
+/// prefixes the provider body with `rate limited: `. The body itself is
+/// the provider's response text, kept verbatim.
+#[test]
+fn egress_body_reaches_classifier() {
+    let quota = json!({
+        "jsonrpc": "2.0",
+        "id": 12,
+        "error": {
+            "code": -32603,
+            "message": "rate limited: 429 insufficient_quota",
+        },
+    });
+    let detail = detail_of(&quota);
+    assert_eq!(detail, "rate limited: 429 insufficient_quota");
+    assert_eq!(classify_failure(&detail), FailureClass::PermanentQuota);
+
+    let transient = json!({
+        "jsonrpc": "2.0",
+        "id": 13,
+        "error": {
+            "code": -32603,
+            "message": "rate limited: 429 rate_limit exceeded",
+        },
+    });
+    let detail = detail_of(&transient);
+    assert_eq!(detail, "rate limited: 429 rate_limit exceeded");
+    assert_eq!(classify_failure(&detail), FailureClass::Transient);
 }
 
 #[test]
