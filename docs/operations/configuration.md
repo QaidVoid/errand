@@ -34,6 +34,8 @@ configuration. Only a configuration that cannot be read at startup stops it.
 ### What needs a restart
 
 - The chat connection and token, so who may use the bot is fixed until restart.
+- The chat request budget and the identify floor.
+- The daemon's role and its fleet of nodes.
 - The web interface's address and login.
 - The state directory.
 - The sandbox backend and, under podman or Incus, its image.

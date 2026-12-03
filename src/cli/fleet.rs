@@ -204,6 +204,60 @@ mod tests {
         head
     }
 
+    /// A configured node with no record at all is still listed, as down with
+    /// age `never`, beside a node that has reported.
+    #[test]
+    fn a_configured_node_never_heard_from_is_listed() {
+        let files = StoredFiles {
+            nodes: serde_json::json!({ "epoch": 1, "nodes": [idle("node-a")] })
+                .to_string()
+                .into_bytes(),
+            deployment: br#"{"id":"11111111-2222-3333-4444-555555555555"}"#.to_vec(),
+            writes: Mutex::new(Vec::new()),
+        };
+        let fleet = FleetConfig {
+            epoch: 1,
+            nodes: vec![crate::config::schema::NodeConfig {
+                name: "node-b".to_owned(),
+                address: "ssh://node-b.example".to_owned(),
+                key: "/keys/node-b".to_owned(),
+                limits: crate::config::schema::LimitsConfig {
+                    max_concurrent_turns: 2,
+                    max_live_sessions: 3,
+                    max_queue_length: 4,
+                    max_queue_wait_ms: 0,
+                    allowed_attachment_hosts: Vec::new(),
+                },
+            }],
+        };
+        let mut head = NodeRegistry::new(
+            "/state",
+            Some(&fleet),
+            Box::new(files),
+            Arc::new(FixedClock(1_700_000_000_000)),
+            Logger::new(LogFields::new(), Arc::new(|_, _| {})),
+        );
+        head.load();
+
+        let report = render_status(&head, &FixedClock(1_700_000_000_000));
+
+        let names: Vec<&str> = report
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_whitespace().next())
+            .filter(|name| name.starts_with("node-"))
+            .collect();
+        assert_eq!(names, ["node-a", "node-b"]);
+        let row = report
+            .lines()
+            .find(|line| line.starts_with("node-b"))
+            .expect("the configured node has a row");
+        assert_eq!(
+            row.split_whitespace().take(3).collect::<Vec<_>>(),
+            ["node-b", "down", "never"]
+        );
+    }
+
     /// A fleet with three nodes that have never answered still reports all
     /// three as down, with `never` for age and zero counters.
     #[test]

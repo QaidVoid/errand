@@ -638,6 +638,18 @@ fn fixed_until_restart(started: &Config, now: &Config) -> Vec<&'static str> {
             started.chat.as_ref().map(|chat| &chat.channel_id)
                 != now.chat.as_ref().map(|chat| &chat.channel_id),
         ),
+        (
+            "chat.requestBudget",
+            started.chat.as_ref().map(|chat| &chat.request_budget)
+                != now.chat.as_ref().map(|chat| &chat.request_budget),
+        ),
+        (
+            "chat.identifyFloor",
+            started.chat.as_ref().map(|chat| chat.identify_floor)
+                != now.chat.as_ref().map(|chat| chat.identify_floor),
+        ),
+        ("role", started.role != now.role),
+        ("fleet", started.fleet != now.fleet),
         ("web", started.web != now.web),
         ("forge", started.forge != now.forge),
         ("stateDir", started.state_dir != now.state_dir),

@@ -167,6 +167,28 @@ pub struct NodeStatus {
 }
 
 impl NodeStatus {
+    /// A configured node before its first report, with the limits it was
+    /// configured with.
+    #[must_use]
+    pub fn unheard(name: &str, limits: &crate::config::schema::LimitsConfig) -> Self {
+        Self {
+            name: name.to_owned(),
+            heartbeat_at: None,
+            sessions: 0,
+            queue: 0,
+            bytes_behind: 0,
+            chat429: 0,
+            provider429: 0,
+            identifies: 0,
+            poll: PollCounters::default(),
+            limits: Limits {
+                max_concurrent_turns: limits.max_concurrent_turns,
+                max_live_sessions: limits.max_live_sessions,
+                max_queue_length: limits.max_queue_length,
+            },
+        }
+    }
+
     /// How long ago the node's last heartbeat arrived, or none if it has
     /// never sent one.
     #[must_use]
@@ -261,6 +283,9 @@ pub struct NodeRegistry {
     log: Logger,
     epoch: u64,
     nodes: BTreeMap<String, NodeStatus>,
+    /// Every configured node as it stands before it has reported, so a node
+    /// never heard from is still listed.
+    configured: Vec<NodeStatus>,
     deployment: Deployment,
 }
 
@@ -286,6 +311,13 @@ impl NodeRegistry {
                 fleet.epoch
             }),
             nodes: BTreeMap::new(),
+            configured: fleet.map_or_else(Vec::new, |fleet| {
+                fleet
+                    .nodes
+                    .iter()
+                    .map(|node| NodeStatus::unheard(&node.name, &node.limits))
+                    .collect()
+            }),
             deployment: Deployment::fresh(),
         }
     }
@@ -402,10 +434,15 @@ impl NodeRegistry {
         self.save_nodes();
     }
 
-    /// Every node's last status, in configured name order.
+    /// Every node's last status, in name order. A configured node that has
+    /// never reported is listed with no heartbeat and zero counters.
     #[must_use]
     pub fn nodes(&self) -> Vec<NodeStatus> {
-        self.nodes.values().cloned().collect()
+        let mut all = self.nodes.clone();
+        for node in &self.configured {
+            all.entry(node.name.clone()).or_insert_with(|| node.clone());
+        }
+        all.into_values().collect()
     }
 
     /// The age of a node's last heartbeat in the injected clock, if it has

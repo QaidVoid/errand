@@ -1087,6 +1087,33 @@ async fn a_reload_replaces_the_routes_and_keeps_the_probed_backend() {
     );
 }
 
+/// The role, the fleet, and the chat budgets are read once at startup, so a
+/// reload that changes them says they wait for a restart.
+#[test]
+fn role_fleet_and_chat_budgets_wait_for_a_restart() {
+    let state = tempfile::tempdir().expect("a temporary directory");
+    let started = reloadable(
+        state.path(),
+        &json!({ "first": { "baseUrl": "http://127.0.0.1:8080", "credential": "k" } }),
+    );
+    let mut now = started.clone();
+    now.role = crate::config::schema::Role::Head;
+    now.fleet = Some(crate::config::schema::FleetConfig {
+        epoch: 2,
+        nodes: Vec::new(),
+    });
+    let chat = now.chat.as_mut().expect("the fixture serves chat");
+    chat.request_budget.rate *= 2.0;
+    chat.identify_floor += 1;
+
+    let fixed = fixed_until_restart(&started, &now);
+
+    assert!(fixed.contains(&"role"), "{fixed:?}");
+    assert!(fixed.contains(&"fleet"), "{fixed:?}");
+    assert!(fixed.contains(&"chat.requestBudget"), "{fixed:?}");
+    assert!(fixed.contains(&"chat.identifyFloor"), "{fixed:?}");
+}
+
 #[test]
 fn forge_changes_are_reported_as_affecting_startup_components() {
     let state = tempfile::tempdir().expect("a temporary directory");
