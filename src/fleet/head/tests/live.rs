@@ -214,6 +214,7 @@ fn head(
         model: "muse-lite".to_owned(),
         answer_timeout: Duration::from_secs(20),
         redial_first: Duration::from_millis(200),
+        link_timeout: Duration::from_secs(10),
         heartbeat_every: Duration::from_secs(1),
         log: said(),
     })

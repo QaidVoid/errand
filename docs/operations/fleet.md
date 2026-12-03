@@ -123,7 +123,12 @@ started with these options: `BatchMode=yes`, `ForwardAgent=no`,
 `StrictHostKeyChecking=yes`. Host keys are read from the errand-owned
 `known_hosts` file in the state directory, not the user's default file.
 `ServerAliveInterval=15` and `ServerAliveCountMax=3` detect a dead link
-without holding a session hostage to it. A head retries a failed start at most
+without holding a session hostage to it, and `ConnectTimeout=15` bounds the
+connection itself. Once connected, the node must answer the head's `Hello`
+within 30 seconds, and each frame the head writes must finish within the same
+time. A link that misses either is stopped and redialled. Dials to one node
+wait for each other, so two starts share one link, but a node that hangs holds
+up no other node. A head retries a failed start at most
 three times with a one-second wait, and reports the last failure when the
 attempts run out.
 

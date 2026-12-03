@@ -50,7 +50,9 @@ use crate::daemon::StartError;
 use crate::daemon::maintenance::Restarter;
 use crate::daemon::{Daemon, DaemonOptions, ReplyInChannel, ReplyWithFile};
 use crate::daemon::{create_sandbox, probe_sandbox};
-use crate::fleet::head::{HEARTBEAT_EVERY, Head, HeadOptions, REDIAL_FIRST, START_ANSWER_TIMEOUT};
+use crate::fleet::head::{
+    HEARTBEAT_EVERY, Head, HeadOptions, LINK_TIMEOUT, REDIAL_FIRST, START_ANSWER_TIMEOUT,
+};
 use crate::fleet::placement::Placer;
 use crate::fleet::registry::NodeRegistry;
 use crate::forge;
@@ -1536,6 +1538,7 @@ async fn run_head(
         model: config.agent.model.clone().unwrap_or_default(),
         answer_timeout: START_ANSWER_TIMEOUT,
         redial_first: REDIAL_FIRST,
+        link_timeout: LINK_TIMEOUT,
         heartbeat_every: HEARTBEAT_EVERY,
         log: log.clone(),
     }));

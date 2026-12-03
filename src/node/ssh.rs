@@ -39,6 +39,9 @@ pub struct Streams {
     pub stderr: Box<dyn BufRead + Send>,
 }
 
+/// Stops a child, so a thread blocked on its pipes is released.
+pub type Stop = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// Waits for a child that gave up its pipes, and reports its exit code.
 pub type Reap = Box<dyn FnOnce() -> std::io::Result<Option<i32>> + Send>;
 
@@ -53,6 +56,11 @@ pub trait Process: Send {
     /// A link must read and write at once, so the pipes are owned apart
     /// rather than borrowed through the process.
     fn take_streams(self: Box<Self>) -> (Streams, Reap);
+
+    /// What stops the child. A process with nothing to stop does nothing.
+    fn stopper(&self) -> Stop {
+        std::sync::Arc::new(|| {})
+    }
 }
 
 /// Starts a process from its command line. Injected so tests start no binary.
@@ -70,6 +78,13 @@ struct SystemProcess {
 }
 
 impl Process for SystemProcess {
+    fn stopper(&self) -> Stop {
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap_or(i32::MAX));
+        std::sync::Arc::new(move || {
+            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
+        })
+    }
+
     fn take_streams(self: Box<Self>) -> (Streams, Reap) {
         let mut child = self.child;
         (
@@ -150,6 +165,8 @@ pub fn ssh_argv(node: &NodeConfig, state_dir: &str) -> Result<Vec<String>, SshEr
         "ServerAliveInterval=15".to_owned(),
         "-o".to_owned(),
         "ServerAliveCountMax=3".to_owned(),
+        "-o".to_owned(),
+        "ConnectTimeout=15".to_owned(),
         "-i".to_owned(),
         node.identity_file.clone(),
         "-o".to_owned(),
@@ -346,6 +363,12 @@ impl SshSession {
         }
     }
 
+    /// What stops the child behind the channel.
+    #[must_use]
+    pub fn stopper(&self) -> Stop {
+        self.process.stopper()
+    }
+
     /// Splits the channel so a reader can wait while the writer stays free.
     ///
     /// Returns the reader, the writer and the child's diagnostics, which the
@@ -479,11 +502,13 @@ impl Dial for SshDial {
         let runner = SshRunner::new(config, &self.state_dir, self.log.clone())
             .map_err(|error| error.to_string())?;
         let session = runner.open().map_err(|error| error.to_string())?;
+        let stop = session.stopper();
         let (reader, writer, diagnostics) = session.split();
         std::thread::spawn(move || diagnostics.watch());
         Ok(Channel {
             writer: Box::new(writer),
             reader: Box::new(reader),
+            stop,
         })
     }
 }

@@ -242,6 +242,8 @@ pub struct Channel {
     pub writer: Box<dyn FrameWriter>,
     /// Where the head reads the node's frames.
     pub reader: Box<dyn FrameReader>,
+    /// Ends the channel, so a read or write blocked on it returns.
+    pub stop: crate::node::ssh::Stop,
 }
 
 /// The write half of a node channel.

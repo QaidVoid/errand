@@ -154,6 +154,8 @@ fn the_argv_pins_one_ssh_channel_and_no_forwarding() {
             "ServerAliveInterval=15",
             "-o",
             "ServerAliveCountMax=3",
+            "-o",
+            "ConnectTimeout=15",
             "-i",
             "/state/head/id_ed25519",
             "-o",

@@ -57,6 +57,8 @@ enum Script {
     Silent,
     /// Takes the start, then drops the link before answering.
     Vanish,
+    /// Never answers the link's `Hello`.
+    Mute,
     Unreachable,
     OtherVersion,
 }
@@ -68,6 +70,7 @@ struct Nodes {
     dialed: Mutex<Vec<String>>,
     received: Mutex<Vec<(String, Frame)>>,
     feeds: Mutex<BTreeMap<String, mpsc::Sender<Result<Frame, String>>>>,
+    stopped: Mutex<Vec<String>>,
 }
 
 impl Nodes {
@@ -139,6 +142,7 @@ impl FrameWriter for FakeWriter {
             .push((self.node.clone(), frame.clone()));
         let script = self.nodes.script(&self.node);
         let answer = match (frame, script) {
+            (Frame::Hello { .. }, Script::Mute) => None,
             (Frame::Hello { .. }, Script::OtherVersion) => Some(Frame::Hello {
                 version: FRAME_VERSION + 1,
                 applied_seq: BTreeMap::new(),
@@ -195,7 +199,21 @@ impl Dial for FakeDial {
             .lock()
             .expect("the feed lock")
             .insert(node.name.clone(), feed.clone());
+        let stop = {
+            let nodes = Arc::clone(nodes);
+            let feed = feed.clone();
+            let name = node.name.clone();
+            Arc::new(move || {
+                nodes
+                    .stopped
+                    .lock()
+                    .expect("the stopped lock")
+                    .push(name.clone());
+                let _ = feed.send(Err("the channel was stopped".to_owned()));
+            })
+        };
         Ok(Channel {
+            stop,
             writer: Box::new(FakeWriter {
                 node: node.name.clone(),
                 nodes: Arc::clone(nodes),
@@ -324,6 +342,7 @@ fn harness_over(
         model: "muse-lite".to_owned(),
         answer_timeout: Duration::from_millis(200),
         redial_first: Duration::from_millis(10),
+        link_timeout: Duration::from_millis(200),
         heartbeat_every: Duration::from_millis(20),
         log: silent(),
     });
@@ -661,6 +680,56 @@ async fn a_waiting_start_is_kept_on_disk() {
     })
     .await;
     starting.await.expect("the start finishes");
+}
+
+/// A node that takes the connection but never says `Hello` has its link
+/// stopped, and the next node takes the session.
+#[tokio::test]
+async fn a_node_that_never_says_hello_is_stopped_and_passed_over() {
+    let fleet = fleet(&[("build-1", 2), ("build-2", 2)]);
+    let nodes = Nodes::with(&[("build-1", Script::Mute)]);
+    let harness = harness(&fleet, Arc::clone(&nodes));
+
+    harness.start("m-1").await;
+
+    assert_eq!(
+        *nodes.stopped.lock().expect("the stopped lock"),
+        ["build-1"]
+    );
+    assert_eq!(starts(&nodes.received("build-2")), ["thread-m-1"]);
+    assert!(harness.replies().is_empty(), "{:?}", harness.replies());
+}
+
+/// A dial to a node that hangs does not hold up a dial to another node.
+#[tokio::test]
+async fn a_hanging_dial_holds_up_only_its_own_node() {
+    let fleet = fleet(&[("build-1", 2), ("build-2", 2)]);
+    let nodes = Nodes::with(&[("build-1", Script::Refuse(RejectReason::Refused))]);
+    let harness = Arc::new(harness(&fleet, Arc::clone(&nodes)));
+    harness.start("m-1").await;
+    assert!(harness.head.places("thread-m-1"));
+    nodes.cut("build-2");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    nodes
+        .scripts
+        .lock()
+        .expect("the script lock")
+        .insert("build-1".to_owned(), Script::Mute);
+
+    let hanging = {
+        let harness = Arc::clone(&harness);
+        tokio::spawn(async move { harness.start("m-2").await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let began = std::time::Instant::now();
+    harness.say("thread-m-1", "m-3", "again").await;
+
+    assert!(
+        began.elapsed() < Duration::from_millis(150),
+        "the second node's dial waited {:?}",
+        began.elapsed()
+    );
+    hanging.await.expect("the hanging start finishes");
 }
 
 #[tokio::test]

@@ -36,6 +36,7 @@ use crate::node::protocol::{
     Attachment, EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, ServedModel, Spec,
     UsageWindow,
 };
+use crate::node::ssh::Stop;
 use crate::provider::models::AvailableModel;
 use crate::provider::usage::Quota;
 use crate::session::attachments::RawAttachment;
@@ -69,6 +70,12 @@ pub const REDIAL_MAX: Duration = Duration::from_secs(60);
 /// stopping repeats at most this much in each thread when it comes back.
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(15);
 
+/// How long a head waits for a node's `Hello` on a new link, and for one
+/// frame to be written to a node.
+///
+/// A link that has not managed either by then is stopped and redialled.
+pub const LINK_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// What a head needs to place and drive sessions.
 pub struct HeadOptions {
     /// The configured nodes and their capacity.
@@ -89,6 +96,9 @@ pub struct HeadOptions {
     pub answer_timeout: Duration,
     /// How long the first redial of a lost node waits.
     pub redial_first: Duration,
+    /// How long a new link waits for the node's `Hello`, and a frame for its
+    /// write to finish.
+    pub link_timeout: Duration,
     /// How often each linked node is asked for a heartbeat.
     pub heartbeat_every: Duration,
     /// Where the head reports what it is doing.
@@ -103,7 +113,7 @@ pub struct Head {
 struct Shared {
     options: HeadOptions,
     state: Mutex<State>,
-    dialing: tokio::sync::Mutex<()>,
+    dialing: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Default)]
@@ -118,7 +128,14 @@ struct State {
 }
 
 /// The write half of one node's link.
-type Writer = Arc<Mutex<Box<dyn FrameWriter>>>;
+type Writer = Arc<NodeWriter>;
+
+/// The write half of one node's link, with what stops the link when a write
+/// does not finish.
+struct NodeWriter {
+    frames: Mutex<Box<dyn FrameWriter>>,
+    stop: Stop,
+}
 
 /// One open link, numbered so a reader that outlived it is recognised.
 struct Link {
@@ -162,7 +179,7 @@ impl Head {
             shared: Arc::new(Shared {
                 options,
                 state: Mutex::new(State::default()),
-                dialing: tokio::sync::Mutex::new(()),
+                dialing: Mutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -336,6 +353,7 @@ impl Head {
                 Frame::Shutdown {
                     version: FRAME_VERSION,
                 },
+                self.shared.options.link_timeout,
             )
             .await;
         }
@@ -445,7 +463,7 @@ impl Shared {
                 }
             };
             self.persist();
-            if let Err(detail) = write(writer, start).await {
+            if let Err(detail) = write(writer, start, self.options.link_timeout).await {
                 self.unconfirmed(thread, &name, &detail, view).await;
                 return Ok(name);
             }
@@ -503,6 +521,7 @@ impl Shared {
                 thread_id: thread.to_owned(),
                 reason: EndCause::Stopped,
             },
+            self.options.link_timeout,
         )
         .await?;
         self.abandon(thread);
@@ -653,7 +672,9 @@ impl Shared {
                         .collect()
                 };
                 for (node, writer) in links {
-                    if let Err(detail) = write(writer, ping(&node)).await {
+                    if let Err(detail) =
+                        write(writer, ping(&node), shared.options.link_timeout).await
+                    {
                         shared.options.log.warn(
                             "a heartbeat could not be sent; the link reader will see it end",
                             &fields([
@@ -756,18 +777,27 @@ impl Shared {
             .map(|placed| placed.node.clone())
             .ok_or_else(|| "this thread has no session on a node".to_owned())?;
         let writer = self.link(&node).await?;
-        write(writer, frame).await
+        write(writer, frame, self.options.link_timeout).await
     }
 
     /// The node's open link, dialling one when there is none.
     ///
-    /// Dials are made one at a time, so two starts that need the same node
-    /// at once share one link rather than each replacing the other's.
+    /// Dials to one node are made one at a time, so two starts that need it
+    /// at once share one link rather than each replacing the other's. Dials
+    /// to different nodes do not wait on each other, and each is bounded by
+    /// the link timeout, so a node that never answers holds up only itself.
     async fn link(self: &Arc<Self>, node: &str) -> Result<Writer, String> {
         if let Some(link) = self.lock().links.get(node) {
             return Ok(Arc::clone(&link.writer));
         }
-        let _dialing = self.dialing.lock().await;
+        let gate = Arc::clone(
+            self.dialing
+                .lock()
+                .expect("the dialing lock")
+                .entry(node.to_owned())
+                .or_default(),
+        );
+        let _dialing = gate.lock().await;
         let applied = {
             let state = self.lock();
             if let Some(link) = state.links.get(node) {
@@ -789,12 +819,17 @@ impl Shared {
             .node(node)
             .cloned()
             .ok_or_else(|| format!("{node} is not a configured node"))?;
-        let dial = Arc::clone(&self.options.dial);
-        let channel =
-            tokio::task::spawn_blocking(move || open(dial.as_ref(), &configured, applied))
-                .await
-                .map_err(|error| format!("the dial task failed: {error}"))??;
-        let writer: Writer = Arc::new(Mutex::new(channel.writer));
+        let channel = open(
+            Arc::clone(&self.options.dial),
+            configured,
+            applied,
+            self.options.link_timeout,
+        )
+        .await?;
+        let writer: Writer = Arc::new(NodeWriter {
+            frames: Mutex::new(channel.writer),
+            stop: channel.stop,
+        });
         let (generation, restored) = {
             let mut state = self.lock();
             state.generation += 1;
@@ -1225,37 +1260,75 @@ impl Shared {
 /// The head names what it has applied for each thread on the node, so the
 /// node sends only what the head has not shown. A node that answers with
 /// another frame version is refused with both versions named.
-fn open(
-    dial: &dyn Dial,
-    node: &ConfiguredNode,
+///
+/// The node's `Hello` must arrive within `limit`. A node that accepts the
+/// connection and then says nothing has its channel stopped, which releases
+/// the read waiting on it.
+async fn open(
+    dial: Arc<dyn Dial>,
+    node: ConfiguredNode,
     applied_seq: BTreeMap<String, u64>,
+    limit: Duration,
 ) -> Result<Channel, String> {
-    let mut channel = dial.dial(node)?;
-    channel.writer.write(&Frame::Hello {
-        version: FRAME_VERSION,
-        applied_seq,
-    })?;
-    match channel.reader.read()? {
+    let name = node.name.clone();
+    let mut channel = tokio::task::spawn_blocking(move || {
+        let mut channel = dial.dial(&node)?;
+        channel.writer.write(&Frame::Hello {
+            version: FRAME_VERSION,
+            applied_seq,
+        })?;
+        Ok::<_, String>(channel)
+    })
+    .await
+    .map_err(|error| format!("the dial task failed: {error}"))??;
+    let mut reader = channel.reader;
+    let reading = tokio::task::spawn_blocking(move || {
+        let frame = reader.read();
+        (reader, frame)
+    });
+    let Ok(joined) = tokio::time::timeout(limit, reading).await else {
+        (channel.stop)();
+        return Err(format!(
+            "{name} did not answer the link's Hello within {}s",
+            limit.as_secs()
+        ));
+    };
+    let (reader, frame) = joined.map_err(|error| format!("the read task failed: {error}"))?;
+    channel.reader = reader;
+    match frame? {
         Frame::Hello { version, .. } if version == FRAME_VERSION => Ok(channel),
         Frame::Hello { version, .. } => Err(format!(
-            "{} speaks frame version {version} and this head speaks {FRAME_VERSION}; \
-             upgrade the older side",
-            node.name
+            "{name} speaks frame version {version} and this head speaks {FRAME_VERSION}; \
+             upgrade the older side"
         )),
-        _ => Err(format!("{} did not answer with Hello", node.name)),
+        _ => Err(format!("{name} did not answer with Hello")),
     }
 }
 
 /// Writes one frame off the async runtime, since a full pipe would block.
-async fn write(writer: Writer, frame: Frame) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        writer
-            .lock()
-            .expect("the node link writer lock")
-            .write(&frame)
-    })
-    .await
-    .map_err(|error| format!("the write task failed: {error}"))?
+///
+/// A write that does not finish within `limit` stops the link, which
+/// releases the blocked write. The link's reader then sees it end, and the
+/// node is redialled as a lost one.
+async fn write(writer: Writer, frame: Frame, limit: Duration) -> Result<(), String> {
+    let writing = {
+        let writer = Arc::clone(&writer);
+        tokio::task::spawn_blocking(move || {
+            writer
+                .frames
+                .lock()
+                .expect("the node link writer lock")
+                .write(&frame)
+        })
+    };
+    let Ok(joined) = tokio::time::timeout(limit, writing).await else {
+        (writer.stop)();
+        return Err(format!(
+            "a write to the node did not finish within {}s, so the link was closed",
+            limit.as_secs()
+        ));
+    };
+    joined.map_err(|error| format!("the write task failed: {error}"))?
 }
 
 /// The heartbeat a head sends to ask a node for its own.
