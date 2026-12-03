@@ -326,14 +326,20 @@ async fn the_loop_applies_an_edit_to_the_configuration_it_was_given() {
     tokio::time::sleep(every * 3).await;
     let _ = written(dir.path(), "a-much-longer-model-name-than-before");
 
+    // The edit is in force as soon as the reload stores it, but what is
+    // derived from it is re-read just after, so both are waited for before
+    // the loop is stopped.
     let mut saw = false;
     for _ in 0..200 {
-        if live.get().agent.model.as_deref() == Some("a-much-longer-model-name-than-before") {
+        if live.get().agent.model.as_deref() == Some("a-much-longer-model-name-than-before")
+            && derived.load(std::sync::atomic::Ordering::SeqCst) > 0
+        {
             saw = true;
             break;
         }
         tokio::time::sleep(every).await;
     }
+    tokio::time::sleep(every * 3).await;
     handle.abort();
 
     assert!(saw, "the loop never applied the edit");
