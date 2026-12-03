@@ -18,6 +18,8 @@ use crate::chat::inbound::{InboundDecision, RawMessage};
 use crate::chat::threads::ChatBudget;
 use crate::config::live::LiveConfig;
 use crate::config::schema::Config;
+use crate::config::schema::RequestBudgetConfig;
+use crate::config::schema::Role;
 use crate::config::schema::SandboxBackend;
 use crate::config::validate::validate_config;
 use crate::log::{LogFields, LogLevel, Logger};
@@ -51,6 +53,49 @@ const OWNER: &str = "100000000000000001";
 
 fn silent() -> Logger {
     Logger::new(LogFields::new(), Arc::new(|_level, _line| {}))
+}
+
+/// A head that carries a provider credential is refused before the daemon
+/// builds any runtime. This covers both a credential in the file and one in
+/// the environment under a name no configured provider declares: a head must
+/// hold neither, whatever a configuration happens to name.
+#[test]
+fn a_head_with_an_unconfigured_credential_var_is_refused() {
+    let config = validate_config(&serde_json::json!({
+        "role": "head",
+        "chat": { "token": "chat-token", "channelId": "c", "allowedUserIds": ["u"] },
+        "agent": {
+            "provider": "gateway",
+            "providers": {
+                "gateway": {
+                    "baseUrl": "https://gateway.example/v1",
+                    "models": [{ "id": "m" }],
+                },
+            },
+        },
+        "projectRoot": "/tmp/p",
+        "stateDir": "/tmp/s",
+    }))
+    .expect("a head with no credential resolves");
+    assert_eq!(config.role, Role::Head);
+
+    let env = BTreeMap::from([("STRAY_API_KEY".to_owned(), "provider-secret".to_owned())]);
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let kept = Arc::clone(&lines);
+    let log = Logger::new(
+        LogFields::new(),
+        Arc::new(move |_level, line| kept.lock().unwrap().push(line.to_owned())),
+    );
+
+    let exit = crate::serve::check_no_provider_credentials(&config, &env, &log)
+        .expect_err("a head with a credential-looking variable is refused");
+
+    assert_eq!(exit, crate::serve::Exit::Refused);
+    let lines = lines.lock().unwrap();
+    assert!(
+        lines.iter().any(|line| line.contains("STRAY_API_KEY")),
+        "{lines:?}"
+    );
 }
 
 /// An agent that answers its readiness call and otherwise says nothing.
@@ -557,6 +602,10 @@ impl Default for DaemonCase {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture wires every injected transport the daemon needs"
+)]
 async fn with_daemon(
     case: DaemonCase,
     run: impl FnOnce(&Harness) -> Pin<Box<dyn Future<Output = ()> + '_>>,
@@ -637,8 +686,17 @@ async fn with_daemon(
         operator_ids: None,
         unavailable: None,
         spent_accounts: SpentAccounts::default(),
+        provider429: crate::provider::usage::Provider429Counter::default(),
         restart: case.restart.clone(),
-        chat_budget: Arc::new(ChatBudget::new(&config.get().chat.request_budget)),
+        chat_budget: Arc::new(ChatBudget::new(
+            &config
+                .get()
+                .chat
+                .as_ref()
+                .map_or_else(RequestBudgetConfig::default, |chat| {
+                    chat.request_budget.clone()
+                }),
+        )),
     });
 
     let harness = Harness {
@@ -1845,6 +1903,7 @@ fn the_startup_report_always_states_what_cannot_be_enforced() {
         },
         &[],
         None,
+        Role::Head,
     )
     .join("\n");
 
@@ -1865,6 +1924,7 @@ fn a_backend_with_nothing_missing_says_so_plainly() {
         },
         &[],
         None,
+        Role::Head,
     )
     .join("\n");
 
@@ -1890,12 +1950,94 @@ fn an_open_allowlist_is_reported_as_the_decision_it_is() {
             kage_providers: KageProviders::default(),
         },
         &[],
-        Some(&config.chat),
+        config.chat.as_ref(),
+        config.role,
     )
     .join("\n");
 
     assert!(lines.contains("open to everyone who can post"));
     assert!(lines.contains("1 blocked"));
+}
+
+#[test]
+fn startup_report_names_the_role() {
+    let head = validate_config(&json!({
+        "role": "head",
+        "chat": { "token": "chat-token", "channelId": "c", "allowedUserIds": ["u"] },
+        "agent": {
+            "provider": "gateway",
+            "providers": {
+                "gateway": {
+                    "baseUrl": "https://gateway.example/v1",
+                    "models": [{ "id": "m" }],
+                },
+            },
+        },
+        "projectRoot": "/tmp/p",
+        "stateDir": "/tmp/s",
+    }))
+    .expect("the test head configuration is accepted");
+    assert_eq!(head.role, Role::Head);
+    let head_lines = render_startup_report(
+        &CapabilityReport {
+            backend: SandboxBackend::Bailey,
+            gaps: Vec::new(),
+            notes: Vec::new(),
+            kage_providers: KageProviders::default(),
+        },
+        &[],
+        head.chat.as_ref(),
+        head.role,
+    );
+    assert_eq!(head_lines.first().map(String::as_str), Some("ROLE: head"));
+
+    let node = validate_config(&json!({
+        "role": "node",
+        "agent": {
+            "provider": "gateway",
+            "providers": {
+                "gateway": {
+                    "credentialName": "GATEWAY_API_KEY",
+                    "credential": "provider-secret",
+                    "models": [{ "id": "m" }],
+                },
+            },
+        },
+        "projectRoot": "/tmp/p",
+        "stateDir": "/tmp/s",
+    }))
+    .expect("the test node configuration is accepted");
+    assert_eq!(node.role, Role::Node);
+    let node_lines = render_startup_report(
+        &CapabilityReport {
+            backend: SandboxBackend::Bailey,
+            gaps: Vec::new(),
+            notes: Vec::new(),
+            kage_providers: KageProviders::default(),
+        },
+        &[],
+        node.chat.as_ref(),
+        node.role,
+    );
+    assert_eq!(node_lines.first().map(String::as_str), Some("ROLE: node"));
+
+    let combined = config_with(&json!({}));
+    assert_eq!(combined.role, Role::Combined);
+    let combined_lines = render_startup_report(
+        &CapabilityReport {
+            backend: SandboxBackend::Bailey,
+            gaps: Vec::new(),
+            notes: Vec::new(),
+            kage_providers: KageProviders::default(),
+        },
+        &[],
+        combined.chat.as_ref(),
+        combined.role,
+    );
+    assert_eq!(
+        combined_lines.first().map(String::as_str),
+        Some("ROLE: combined")
+    );
 }
 
 #[test]
@@ -1920,7 +2062,8 @@ fn startup_report_names_budget() {
             kage_providers: KageProviders::default(),
         },
         &[],
-        Some(&config.chat),
+        config.chat.as_ref(),
+        config.role,
     )
     .join("\n");
 
@@ -1939,6 +2082,7 @@ fn startup_report_omits_budget_without_chat() {
         },
         &[],
         None,
+        Role::Head,
     )
     .join("\n");
 
@@ -2600,7 +2744,11 @@ async fn a_change_to_the_file_reaches_a_decision_the_daemon_already_made() {
 
                 // The file is edited to make them an operator.
                 let mut edited = harness.config.get();
-                edited.chat.operator_user_ids = vec![stranger.to_owned()];
+                edited
+                    .chat
+                    .as_mut()
+                    .expect("the test configuration has chat")
+                    .operator_user_ids = vec![stranger.to_owned()];
                 assert!(harness.config.replace(edited), "the change was not applied");
 
                 harness

@@ -1,0 +1,542 @@
+//! Tests for the frame boundary and the event classes.
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use super::{FRAME_VERSION, Frame, Limits, SessionViewClass, Spec, class_of};
+use crate::session::event::{
+    Card, CardColor, EndReason, NoticeLevel, ReactionOutcome, SessionEvent, SessionUsage,
+    ToolActivity, ToolResult,
+};
+
+/// Placeholder values carrying the markers the link must never see.
+const MARKERS: [&str; 5] = [
+    "secret-token",
+    "sk-key",
+    "https://",
+    "authorization",
+    "egress",
+];
+
+fn spec() -> Spec {
+    Spec {
+        project: "project".to_owned(),
+        model: "model".to_owned(),
+        provider: "provider".to_owned(),
+        initial_prompt: "prompt".to_owned(),
+    }
+}
+
+fn limits() -> Limits {
+    Limits {
+        max_concurrent_turns: 1,
+        max_live_sessions: 2,
+        max_queue_length: 3,
+    }
+}
+
+fn usage() -> SessionUsage {
+    SessionUsage {
+        input: 1,
+        output: 2,
+        cache_read: 0,
+        cache_write: 0,
+        total_tokens: 3,
+        cost: 0.0,
+        context_tokens: 4,
+        context_window: None,
+        turns: 1,
+        model: None,
+    }
+}
+
+fn tool_result() -> ToolResult {
+    ToolResult {
+        id: "call".to_owned(),
+        name: "tool".to_owned(),
+        failed: false,
+        output: "done".to_owned(),
+    }
+}
+
+/// Events that change the conversation or its recorded state.
+fn durable_events() -> Vec<SessionEvent> {
+    use crate::session::event::Delegated;
+    vec![
+        SessionEvent::Post {
+            text: "text".to_owned(),
+            card: None,
+        },
+        SessionEvent::Prompt {
+            author: "author".to_owned(),
+            text: "text".to_owned(),
+            id: None,
+            withdrawn: false,
+            from_interface: false,
+        },
+        SessionEvent::Aside {
+            author: "author".to_owned(),
+            text: "text".to_owned(),
+            id: None,
+            withdrawn: false,
+            from_interface: false,
+        },
+        SessionEvent::Notice {
+            text: "text".to_owned(),
+            level: NoticeLevel::Started,
+            card: None,
+        },
+        SessionEvent::Question {
+            text: "text".to_owned(),
+            title: "title".to_owned(),
+            message: None,
+            choices: Vec::new(),
+        },
+        SessionEvent::Reply {
+            text: "text".to_owned(),
+            command: "command".to_owned(),
+            card: None,
+        },
+        SessionEvent::ToolResult {
+            result: tool_result(),
+        },
+        SessionEvent::Delegation {
+            delegated: Delegated {
+                question: "question".to_owned(),
+                model: None,
+                describes: None,
+                answer: None,
+                refused: None,
+                tokens: None,
+                kept_out: None,
+            },
+        },
+        SessionEvent::Diff {
+            path: "path".to_owned(),
+            added: 1,
+            removed: 0,
+            body: "body".to_owned(),
+            cause: None,
+        },
+        SessionEvent::Attachment {
+            name: "name".to_owned(),
+            size: 1,
+            file: None,
+            caption: None,
+        },
+        SessionEvent::Upload {
+            name: "name".to_owned(),
+            bytes: vec![1],
+            caption: "caption".to_owned(),
+        },
+        SessionEvent::Usage { usage: usage() },
+        SessionEvent::Reaction {
+            message_id: "message".to_owned(),
+            outcome: ReactionOutcome::Accepted,
+        },
+        SessionEvent::BeginTurn { turn: 1 },
+        SessionEvent::Close {
+            reason: EndReason::Stopped,
+        },
+    ]
+}
+
+/// Events that describe the presentation of a moment.
+fn live_events() -> Vec<SessionEvent> {
+    vec![
+        SessionEvent::Thinking {
+            text: "text".to_owned(),
+        },
+        SessionEvent::Activity {
+            line: "line".to_owned(),
+            tool: Some(ToolActivity {
+                id: None,
+                name: "tool".to_owned(),
+                target: None,
+                failed: None,
+            }),
+        },
+        SessionEvent::Waiting { text: None },
+        SessionEvent::Busy { busy: true },
+        SessionEvent::BackgroundAgents { running: 1 },
+    ]
+}
+
+/// One event of every variant, paired with the class it must have.
+fn events() -> Vec<(SessionEvent, SessionViewClass)> {
+    let durable = durable_events()
+        .into_iter()
+        .map(|event| (event, SessionViewClass::Durable));
+    let live = live_events()
+        .into_iter()
+        .map(|event| (event, SessionViewClass::Live));
+    durable.chain(live).collect()
+}
+
+/// The whole frame stream, so a new variant cannot be left out of a test.
+fn frames() -> Vec<Frame> {
+    let (event, _) = events()
+        .into_iter()
+        .next()
+        .expect("the event table is not empty");
+    vec![
+        Frame::Start {
+            version: FRAME_VERSION,
+            thread_id: "thread".to_owned(),
+            spec: spec(),
+        },
+        Frame::Rejected {
+            version: FRAME_VERSION,
+            thread_id: "thread".to_owned(),
+            reason: super::RejectReason::UnknownProvider,
+        },
+        Frame::Hello {
+            version: FRAME_VERSION,
+            nonce: "nonce".to_owned(),
+            applied_seq: BTreeMap::from([("thread".to_owned(), 7)]),
+        },
+        Frame::Heartbeat {
+            version: FRAME_VERSION,
+            node: "node".to_owned(),
+            sessions: 1,
+            queue: 2,
+            bytes_behind: 3,
+            chat_429: 4,
+            provider_429: 5,
+            identify_count: 6,
+            poll_count: 7,
+            not_modified_count: 8,
+            limits: limits(),
+        },
+        Frame::Gap {
+            version: FRAME_VERSION,
+            thread_id: "thread".to_owned(),
+            from_seq: 1,
+            to_seq: 2,
+            reason: super::GapReason::Cap,
+        },
+        Frame::Withdraw {
+            version: FRAME_VERSION,
+            thread_id: "thread".to_owned(),
+            message_id: "message".to_owned(),
+        },
+        Frame::Replay {
+            version: FRAME_VERSION,
+            session: "thread".to_owned(),
+            from_seq: 1,
+        },
+        Frame::Event {
+            version: FRAME_VERSION,
+            thread_id: "thread".to_owned(),
+            seq: 1,
+            event,
+        },
+        Frame::Shutdown {
+            version: FRAME_VERSION,
+        },
+        Frame::NodeLost {
+            version: FRAME_VERSION,
+            reason: super::LostReason::Disconnected,
+        },
+    ]
+}
+
+/// The field names a frame may serialize. Anything else is a new way to
+/// carry data across the link and has to be considered at the boundary.
+fn allowed_keys() -> &'static [&'static str] {
+    &[
+        "type",
+        "version",
+        "threadId",
+        "session",
+        "spec",
+        "project",
+        "model",
+        "provider",
+        "initialPrompt",
+        "reason",
+        "nonce",
+        "appliedSeq",
+        "thread",
+        "node",
+        "sessions",
+        "queue",
+        "bytesBehind",
+        "chat429",
+        "provider429",
+        "identifyCount",
+        "pollCount",
+        "notModifiedCount",
+        "limits",
+        "maxConcurrentTurns",
+        "maxLiveSessions",
+        "maxQueueLength",
+        "fromSeq",
+        "toSeq",
+        "messageId",
+        "seq",
+        "event",
+        "call",
+        "text",
+        "card",
+        "level",
+        "color",
+        "title",
+        "description",
+        "fields",
+        "footer",
+        "pages",
+        "name",
+        "value",
+        "inline",
+        "label",
+        "author",
+        "id",
+        "withdrawn",
+        "fromInterface",
+        "choices",
+        "command",
+        "result",
+        "output",
+        "failed",
+        "line",
+        "tool",
+        "target",
+        "question",
+        "describes",
+        "answer",
+        "refused",
+        "tokens",
+        "keptOut",
+        "path",
+        "added",
+        "removed",
+        "body",
+        "cause",
+        "size",
+        "file",
+        "caption",
+        "bytes",
+        "usage",
+        "input",
+        "cacheRead",
+        "cacheWrite",
+        "totalTokens",
+        "cost",
+        "contextTokens",
+        "contextWindow",
+        "turns",
+        "outcome",
+        "busy",
+        "running",
+        "turn",
+    ]
+}
+
+fn keys(value: &Value, into: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, nested) in map {
+                into.push(key.clone());
+                keys(nested, into);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                keys(item, into);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+#[test]
+fn every_frame_is_versioned_and_round_trips() {
+    for frame in frames() {
+        let bytes = serde_json::to_string(&frame).expect("the frame serializes");
+        let value: Value = serde_json::from_str(&bytes).expect("the frame is JSON");
+        assert_eq!(value["version"], FRAME_VERSION, "{bytes}");
+        let back: Frame = serde_json::from_str(&bytes).expect("the frame deserializes");
+        assert_eq!(back, frame, "{bytes}");
+    }
+}
+
+#[test]
+fn no_frame_can_carry_a_secret_or_a_route() {
+    for frame in frames() {
+        let bytes = serde_json::to_string(&frame).expect("the frame serializes");
+        for marker in MARKERS {
+            assert!(!bytes.contains(marker), "a frame exposed {marker}: {bytes}");
+        }
+        let value: Value = serde_json::from_str(&bytes).expect("the frame is JSON");
+        let mut present = Vec::new();
+        keys(&value, &mut present);
+        for key in &present {
+            assert!(
+                allowed_keys().contains(&key.as_str()),
+                "a frame introduced a field it must not carry: {key}"
+            );
+        }
+        assert!(
+            !present.iter().any(|key| key.contains("egress")
+                || key.eq_ignore_ascii_case("mode")
+                || key.contains("credential")
+                || key.contains("token")
+                || key.contains("header")
+                || key.contains("url")),
+            "a frame exposed a route or egress setting: {bytes}"
+        );
+    }
+}
+
+#[test]
+fn every_event_has_one_durable_or_live_class() {
+    let table = events();
+    let expected = [
+        "post",
+        "prompt",
+        "aside",
+        "notice",
+        "thinking",
+        "question",
+        "reply",
+        "toolResult",
+        "activity",
+        "delegation",
+        "diff",
+        "attachment",
+        "upload",
+        "usage",
+        "waiting",
+        "reaction",
+        "busy",
+        "backgroundAgents",
+        "beginTurn",
+        "close",
+    ];
+    let named = table
+        .iter()
+        .map(|(event, _)| {
+            serde_json::to_value(event).expect("the event serializes")["call"]
+                .as_str()
+                .expect("an event has a call name")
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    let mut sorted = named.clone();
+    sorted.sort_unstable();
+    let mut wanted = expected.to_vec();
+    wanted.sort_unstable();
+    assert_eq!(sorted, wanted);
+    for (index, (event, class)) in table.iter().enumerate() {
+        assert_eq!(class_of(event), *class, "{}", named[index]);
+    }
+    assert!(
+        table
+            .iter()
+            .any(|(_, class)| *class == SessionViewClass::Durable)
+    );
+    assert!(
+        table
+            .iter()
+            .any(|(_, class)| *class == SessionViewClass::Live)
+    );
+}
+
+#[test]
+fn an_event_frame_carries_only_the_event_and_its_sequence() {
+    let (event, _) = events()
+        .into_iter()
+        .next()
+        .expect("the event table is not empty");
+    let frame = Frame::Event {
+        version: FRAME_VERSION,
+        thread_id: "thread".to_owned(),
+        seq: 7,
+        event,
+    };
+    let value = serde_json::to_value(&frame).expect("the frame serializes");
+    assert_eq!(value["seq"], 7);
+    assert_eq!(value["threadId"], "thread");
+    let keys = value.as_object().expect("a frame is an object");
+    assert_eq!(keys.len(), 5, "version, type, thread, seq and event");
+    assert!(keys.contains_key("event"));
+}
+
+#[test]
+fn hello_carries_one_applied_sequence_per_session() {
+    let applied_seq = BTreeMap::from([("alpha".to_owned(), 3), ("beta".to_owned(), 9)]);
+    let frame = Frame::Hello {
+        version: FRAME_VERSION,
+        nonce: "nonce".to_owned(),
+        applied_seq: applied_seq.clone(),
+    };
+    let bytes = serde_json::to_string(&frame).expect("the frame serializes");
+    let value: serde_json::Value = serde_json::from_str(&bytes).expect("the frame is JSON");
+    assert_eq!(value["appliedSeq"]["alpha"], 3);
+    assert_eq!(value["appliedSeq"]["beta"], 9);
+    let back: Frame = serde_json::from_str(&bytes).expect("the frame deserializes");
+    assert_eq!(back, frame);
+
+    let mut keys = applied_seq.into_keys();
+    assert_eq!(keys.next().as_deref(), Some("alpha"));
+    assert_eq!(keys.next().as_deref(), Some("beta"));
+    assert!(keys.next().is_none());
+}
+
+#[test]
+fn a_replay_asks_for_one_session_by_name() {
+    let frame = Frame::Replay {
+        version: FRAME_VERSION,
+        session: "thread-7".to_owned(),
+        from_seq: 42,
+    };
+    let value = serde_json::to_value(&frame).expect("the frame serializes");
+    assert_eq!(value["session"], "thread-7");
+    assert_eq!(value["fromSeq"], 42);
+    assert!(value.get("threadId").is_none());
+}
+
+#[test]
+fn an_unposted_gap_names_the_range_the_head_must_skip() {
+    let frame = Frame::Gap {
+        version: FRAME_VERSION,
+        thread_id: "thread-1".to_owned(),
+        from_seq: 4,
+        to_seq: 6,
+        reason: super::GapReason::Unposted,
+    };
+    let bytes = serde_json::to_string(&frame).expect("the gap serializes");
+    let back: Frame = serde_json::from_str(&bytes).expect("the gap deserializes");
+    assert_eq!(back, frame);
+    let value: Value = serde_json::from_str(&bytes).expect("the gap is JSON");
+    assert_eq!(value["fromSeq"], 4);
+    assert_eq!(value["toSeq"], 6);
+    assert_eq!(value["reason"], "unposted");
+}
+
+#[test]
+fn a_card_is_still_only_event_data() {
+    let card = Card {
+        color: CardColor::Ready,
+        title: "title".to_owned(),
+        description: "description".to_owned(),
+        fields: Vec::new(),
+        footer: None,
+        pages: Vec::new(),
+    };
+    let frame = Frame::Event {
+        version: FRAME_VERSION,
+        thread_id: "thread".to_owned(),
+        seq: 1,
+        event: SessionEvent::Post {
+            text: "text".to_owned(),
+            card: Some(card),
+        },
+    };
+    let bytes = serde_json::to_string(&frame).expect("the frame serializes");
+    for marker in MARKERS {
+        assert!(!bytes.contains(marker), "a frame exposed {marker}: {bytes}");
+    }
+}

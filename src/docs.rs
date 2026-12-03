@@ -252,6 +252,7 @@ fn shown_type(type_: &str) -> String {
         "Vec<String>" => "string[]".to_owned(),
         "Vec<u16>" => "number[]".to_owned(),
         "Vec<PluginConfig>" => "Plugin[]".to_owned(),
+        "Vec<NodeConfig>" => "Node[]".to_owned(),
         "Vec<StorageRoot>" => "StorageRoot[]".to_owned(),
         "HashMap<String, String>" | "BTreeMap<String, String>" => {
             "Record<string, string>".to_owned()
@@ -299,6 +300,7 @@ pub fn required_fields() -> std::collections::BTreeSet<String> {
     collect(&serde_json::json!({ "github": { "app": {} } }));
     collect(&serde_json::json!({ "web": { "login": {} } }));
     collect(&serde_json::json!({ "storage": {} }));
+    collect(&serde_json::json!({ "fleet": {} }));
     named
 }
 
@@ -345,7 +347,17 @@ fn defaults_table() -> BTreeMap<&'static str, Value> {
         "rootSize": defaults::INCUS_ROOT_SIZE,
         "guestUid": defaults::INCUS_GUEST_UID,
     });
+    let node_limits = serde_json::json!({
+        "maxConcurrentTurns": defaults::MAX_CONCURRENT_TURNS,
+        "maxLiveSessions": defaults::MAX_LIVE_SESSIONS,
+        "maxQueueLength": defaults::MAX_QUEUE_LENGTH,
+        "maxQueueWaitMs": defaults::MAX_QUEUE_WAIT_MS,
+        "allowedAttachmentHosts": defaults::ALLOWED_ATTACHMENT_HOSTS,
+    });
     BTreeMap::from([
+        ("root/role", Value::from("combined")),
+        ("fleet/epoch", Value::from(defaults::FLEET_EPOCH)),
+        ("node/limits", node_limits),
         (
             "chat/startonmention",
             Value::Bool(defaults::START_ON_MENTION),
@@ -495,8 +507,10 @@ fn defaults_table() -> BTreeMap<&'static str, Value> {
 ///
 /// Ordered here rather than taken from the file, because what a reader needs
 /// first is not the order the types happen to be declared in.
-const KEYS: [(&str, &str); 23] = [
+const KEYS: [(&str, &str); 25] = [
     ("Root", "top level"),
+    ("Fleet", "fleet"),
+    ("Node", "fleet.nodes[]"),
     ("Chat", "chat"),
     ("RequestBudget", "chat.requestBudget"),
     ("Agent", "agent"),
@@ -607,6 +621,7 @@ pub fn configuration_page(
                 fallback
             } else if (name == "Plugin" && field.name == "path")
                 || (name == "ForgeTrigger" && field.name == "allowedUsers")
+                || (name == "Node" && matches!(field.name.as_str(), "name" | "address" | "key"))
                 || required.contains(&format!("{key}.{}", field.name))
                 || required.contains(&field.name)
             {
@@ -642,6 +657,7 @@ fn json_type(type_: &str, sections: &[Section]) -> Value {
         "Plugin[]" => {
             json!({ "type": "array", "items": json_type("PluginConfig", sections) })
         }
+        "Node[]" => json!({ "type": "array", "items": json_type("NodeConfig", sections) }),
         "StorageRoot[]" => {
             json!({ "type": "array", "items": json_type("StorageRoot", sections) })
         }
@@ -649,6 +665,9 @@ fn json_type(type_: &str, sections: &[Section]) -> Value {
             "type": "object",
             "additionalProperties": { "type": "string" },
         }),
+        "Role" => {
+            json!({ "type": "string", "enum": ["combined", "head", "node"], "default": "combined" })
+        }
         "SandboxBackend" => json!({ "type": "string", "enum": ["podman", "bailey", "incus"] }),
         "NetworkMode" => json!({ "type": "string", "enum": ["restricted", "none"] }),
         "ForgeKind" => json!({ "type": "string", "enum": ["github", "forgejo"] }),

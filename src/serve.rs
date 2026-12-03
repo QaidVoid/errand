@@ -38,14 +38,15 @@ use crate::config::load::Environment;
 use crate::config::redact::{contains_secret, redact_text, secret_values};
 use crate::config::route::RoutePolicy;
 use crate::config::schema::{
-    AgentConfig, Config, EgressMode, ForgeConfig, ForgeTrigger, SandboxConfig, TimeoutsConfig,
+    AgentConfig, CREDENTIAL_VAR_PREFIX, Config, EgressMode, ForgeConfig, ForgeTrigger, Role,
+    SandboxConfig, TimeoutsConfig,
 };
 use crate::config::usage::UsageShape;
 use crate::config::watch::{AfterReload, POLL, watch};
 use crate::daemon::SlashCommand;
 use crate::daemon::StartError;
 use crate::daemon::maintenance::Restarter;
-use crate::daemon::{Daemon, DaemonOptions};
+use crate::daemon::{Daemon, DaemonOptions, ReplyInChannel, ReplyWithFile};
 use crate::daemon::{create_sandbox, probe_sandbox};
 use crate::forge;
 use crate::issues::cursor::{Cursor, disk::Disk, load as load_cursor, save as save_cursor};
@@ -627,11 +628,28 @@ fn built_in_models(
 /// the daemon could run at all.
 fn fixed_until_restart(started: &Config, now: &Config) -> Vec<&'static str> {
     [
-        ("chat.token", started.chat.token != now.chat.token),
+        (
+            "chat.token",
+            started.chat.as_ref().map(|chat| &chat.token)
+                != now.chat.as_ref().map(|chat| &chat.token),
+        ),
         (
             "chat.channelId",
-            started.chat.channel_id != now.chat.channel_id,
+            started.chat.as_ref().map(|chat| &chat.channel_id)
+                != now.chat.as_ref().map(|chat| &chat.channel_id),
         ),
+        (
+            "chat.requestBudget",
+            started.chat.as_ref().map(|chat| &chat.request_budget)
+                != now.chat.as_ref().map(|chat| &chat.request_budget),
+        ),
+        (
+            "chat.identifyFloor",
+            started.chat.as_ref().map(|chat| chat.identify_floor)
+                != now.chat.as_ref().map(|chat| chat.identify_floor),
+        ),
+        ("role", started.role != now.role),
+        ("fleet", started.fleet != now.fleet),
         ("web", started.web != now.web),
         ("forge", started.forge != now.forge),
         ("stateDir", started.state_dir != now.state_dir),
@@ -856,7 +874,11 @@ pub async fn serve(config: Config, path: String, env: Environment, log: Logger) 
         }
     };
 
-    let mut served_channel = ChannelId::new(config.chat.channel_id.parse().unwrap_or(0));
+    let mut served_channel = config
+        .chat
+        .as_ref()
+        .and_then(|chat| chat.channel_id.parse().ok())
+        .map_or(ChannelId::new(0), ChannelId::new);
     let live = LiveConfig::new(config);
     let code = run(&live, &path, &env, &log, &mut lock, &mut served_channel).await;
     // Released on every path, including a startup that never got as far as
@@ -893,6 +915,85 @@ fn check_house_rules(config: &Config, log: &Logger) -> Result<(), Exit> {
             Err(Exit::Refused)
         }
     }
+}
+
+/// Whether a variable's name reads as a provider credential.
+///
+/// The variable does not have to belong to a configured provider: a key set
+/// under any provider-shaped name reaches the head all the same. Names errand
+/// picks carry its own prefix, and an operator-named one conventionally ends
+/// in a key or token suffix, so either shape is enough to refuse a head.
+pub(crate) fn looks_like_credential_var(name: &str) -> bool {
+    name.starts_with(CREDENTIAL_VAR_PREFIX)
+        || ["_API_KEY", "_TOKEN", "_KEY"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+/// Checks that a head holds no provider credential at startup.
+///
+/// Validation refuses a head whose configuration file declares a credential.
+/// A key can still reach the process through its environment, under a name
+/// that belongs to a configured provider or one that merely looks like a
+/// provider credential. Both are read here before anything is built, so a
+/// head cannot keep a provider key in its memory or environment. The
+/// environment is injected, as it is in the loader, so a test never touches
+/// the process's own variables. A node runs sessions and needs its
+/// credentials, so no check applies to one.
+pub(crate) fn check_no_provider_credentials(
+    config: &Config,
+    env: &Environment,
+    log: &Logger,
+) -> Result<(), Exit> {
+    if config.role != Role::Head {
+        return Ok(());
+    }
+
+    let in_config: Vec<String> = config
+        .agent
+        .providers
+        .iter()
+        .filter(|(_, definition)| {
+            definition
+                .get("credential")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    let in_env: Vec<String> = env
+        .keys()
+        .filter(|name| looks_like_credential_var(name))
+        .cloned()
+        .collect();
+
+    if in_config.is_empty() && in_env.is_empty() {
+        return Ok(());
+    }
+
+    let mut detail = Vec::new();
+    if !in_config.is_empty() {
+        detail.push(format!(
+            "credentials are set for {}",
+            in_config
+                .iter()
+                .map(|name| format!("agent.providers.{name}.credential"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !in_env.is_empty() {
+        detail.push(format!("the environment sets {}", in_env.join(", ")));
+    }
+    log.error(
+        &format!(
+            "a head must not hold a provider credential: {}; move the provider definition to a \
+             node, or set config.role to combined to run chat and sessions in one daemon",
+            detail.join(" and ")
+        ),
+        &fields([]),
+    );
+    Err(Exit::Refused)
 }
 
 /// Keeps the usage window shown under the bot's name up to date.
@@ -1091,6 +1192,13 @@ async fn run(
     let config = live.get();
     let config = &config;
 
+    // A head that holds a provider key would defeat the split even if every
+    // session were placed on a node, so refuse before building the runtime
+    // rather than keep the key in this process's memory and environment.
+    if let Err(code) = check_no_provider_credentials(config, env, log) {
+        return code;
+    }
+
     // Asked before anything starts: without it the daemon runs but cannot
     // read a session's own files, which is a puzzle rather than a failure.
     if !paths::containment_is_enforced() {
@@ -1104,6 +1212,17 @@ async fn run(
 
     if let Err(code) = check_house_rules(config, log) {
         return code;
+    }
+
+    // A visitor's membership is checked through the bot in the served
+    // channel. No chat means no bot and no channel, so a login here would
+    // either be refused or, worse, let everybody through as the operator.
+    if config.chat.is_none() && config.web.as_ref().is_some_and(|web| web.login.is_some()) {
+        log.error(
+            "web.login needs chat: set chat, or remove web.login",
+            &fields([]),
+        );
+        return Exit::Refused;
     }
 
     let broker = match broker_template(config, log, None).await {
@@ -1169,182 +1288,200 @@ async fn run(
     // Where every paged card the daemon posts is remembered, so a click on
     // its buttons, which the gateway receives, finds its pages.
     let pager = Arc::new(Pager::new(now_ms));
-    let gateway = Gateway::new(
-        config.chat.clone(),
-        GatewayHandlers {
-            on_message: {
-                let holder = Arc::clone(&sessions_holder);
-                Arc::new(move |raw, decision| {
-                    let holder = Arc::clone(&holder);
-                    tokio::spawn(async move {
-                        let guard = holder.lock().await;
-                        if let Some(daemon) = guard.as_ref() {
-                            daemon.handle(raw, decision).await;
-                        }
-                    });
-                })
-            },
-            on_command: {
-                let holder = Arc::clone(&sessions_holder);
-                Arc::new(
-                    move |command: TranslatedCommand, ack: Arc<dyn Fn(&str) + Send + Sync>| {
+    let gateway = config.chat.as_ref().map(|chat| {
+        Gateway::new(
+            chat.clone(),
+            GatewayHandlers {
+                on_message: {
+                    let holder = Arc::clone(&sessions_holder);
+                    Arc::new(move |raw, decision| {
                         let holder = Arc::clone(&holder);
                         tokio::spawn(async move {
-                            let answer = match guard_sessions(&holder).await {
-                                Some(daemon) => {
-                                    daemon
-                                        .run_command(&SlashCommand {
-                                            thread_id: command.thread_id.clone(),
-                                            user_id: command.user_id.clone(),
-                                            user_name: command.user_name.clone(),
-                                            content: command.content.clone(),
-                                        })
-                                        .await
-                                }
-                                None => "the daemon is not ready".to_owned(),
-                            };
-                            // The interaction was claimed before this ran, so
-                            // the answer lands in a response that is already
-                            // waiting for it however long the command took.
-                            ack(&answer);
+                            let guard = holder.lock().await;
+                            if let Some(daemon) = guard.as_ref() {
+                                daemon.handle(raw, decision).await;
+                            }
                         });
-                    },
-                )
+                    })
+                },
+                on_command: {
+                    let holder = Arc::clone(&sessions_holder);
+                    Arc::new(
+                        move |command: TranslatedCommand, ack: Arc<dyn Fn(&str) + Send + Sync>| {
+                            let holder = Arc::clone(&holder);
+                            tokio::spawn(async move {
+                                let answer = match guard_sessions(&holder).await {
+                                    Some(daemon) => {
+                                        daemon
+                                            .run_command(&SlashCommand {
+                                                thread_id: command.thread_id.clone(),
+                                                user_id: command.user_id.clone(),
+                                                user_name: command.user_name.clone(),
+                                                content: command.content.clone(),
+                                            })
+                                            .await
+                                    }
+                                    None => "the daemon is not ready".to_owned(),
+                                };
+                                // The interaction was claimed before this ran, so
+                                // the answer lands in a response that is already
+                                // waiting for it however long the command took.
+                                ack(&answer);
+                            });
+                        },
+                    )
+                },
+                on_thread_closed: {
+                    let holder = Arc::clone(&sessions_holder);
+                    Arc::new(move |thread_id| {
+                        let holder = Arc::clone(&holder);
+                        tokio::spawn(async move {
+                            if let Some(daemon) = guard_sessions(&holder).await {
+                                daemon.thread_closed(&thread_id).await;
+                            }
+                        });
+                    })
+                },
+                on_withdrawn: {
+                    let holder = Arc::clone(&sessions_holder);
+                    Arc::new(move |message_id, thread_id| {
+                        let holder = Arc::clone(&holder);
+                        tokio::spawn(async move {
+                            if let Some(daemon) = guard_sessions(&holder).await {
+                                daemon.withdraw(&message_id, thread_id.as_deref()).await;
+                            }
+                        });
+                    })
+                },
+                on_connected: {
+                    let log = log.clone();
+                    let connection = Arc::clone(&connection);
+                    Arc::new(move || {
+                        let _ = connection.send(true);
+                        log.info("connected", &fields([]));
+                    })
+                },
+                on_disconnected: {
+                    let log = log.clone();
+                    let connection = Arc::clone(&connection);
+                    Arc::new(move || {
+                        let _ = connection.send(false);
+                        log.warn(
+                            "disconnected; sessions keep running and output is buffered",
+                            &fields([]),
+                        );
+                    })
+                },
+                on_gave_up: {
+                    let stopped = stopped_tx.clone();
+                    Arc::new(move || {
+                        // The gateway has already said what it waited through;
+                        // what is left is ending the run by unwinding, so the
+                        // shutdown below stops the web server, ends the
+                        // sessions, and frees the sandboxes.
+                        let _ = stopped.send("the chat connection gave up");
+                    })
+                },
             },
-            on_thread_closed: {
-                let holder = Arc::clone(&sessions_holder);
-                Arc::new(move |thread_id| {
-                    let holder = Arc::clone(&holder);
-                    tokio::spawn(async move {
-                        if let Some(daemon) = guard_sessions(&holder).await {
-                            daemon.thread_closed(&thread_id).await;
-                        }
-                    });
-                })
-            },
-            on_withdrawn: {
-                let holder = Arc::clone(&sessions_holder);
-                Arc::new(move |message_id, thread_id| {
-                    let holder = Arc::clone(&holder);
-                    tokio::spawn(async move {
-                        if let Some(daemon) = guard_sessions(&holder).await {
-                            daemon.withdraw(&message_id, thread_id.as_deref()).await;
-                        }
-                    });
-                })
-            },
-            on_connected: {
-                let log = log.clone();
-                let connection = Arc::clone(&connection);
-                Arc::new(move || {
-                    let _ = connection.send(true);
-                    log.info("connected", &fields([]));
-                })
-            },
-            on_disconnected: {
-                let log = log.clone();
-                let connection = Arc::clone(&connection);
-                Arc::new(move || {
-                    let _ = connection.send(false);
-                    log.warn(
-                        "disconnected; sessions keep running and output is buffered",
+            log.clone(),
+            Arc::clone(&pager),
+        )
+    });
+
+    // Without chat there is no connection to hold open and no gateway to
+    // watch. The sessions and any interface still start below, but nothing
+    // listens on a channel and no token is needed.
+    let (http, chat_budget, thread_factory) = if let Some(chat) = config.chat.as_ref() {
+        let gateway = gateway.as_ref().expect("a gateway was built from chat");
+        // A real serenity client owns the socket; the gateway is its handler.
+        let mut client = match serenity::Client::builder(&chat.token, Gateway::intents())
+            .event_handler(GatewayHandler(Arc::clone(gateway)))
+            .await
+        {
+            Ok(client) => client,
+            Err(error) => {
+                if Gateway::login_is_permanent(&error) {
+                    log.error(
+                        "the chat service rejected the bot token or the intents; set chat.token and enable the Message Content intent",
                         &fields([]),
                     );
-                })
-            },
-            on_gave_up: {
-                let stopped = stopped_tx.clone();
-                Arc::new(move || {
-                    // The gateway has already said what it waited through;
-                    // what is left is ending the run by unwinding, so the
-                    // shutdown below stops the web server, ends the
-                    // sessions, and frees the sandboxes.
-                    let _ = stopped.send("the chat connection gave up");
-                })
-            },
-        },
-        log.clone(),
-        Arc::clone(&pager),
-    );
-
-    // A real serenity client owns the socket; the gateway is its handler.
-    let mut client = match serenity::Client::builder(&config.chat.token, Gateway::intents())
-        .event_handler(GatewayHandler(Arc::clone(&gateway)))
-        .await
-    {
-        Ok(client) => client,
-        Err(error) => {
-            if Gateway::login_is_permanent(&error) {
+                    return Exit::Refused;
+                }
                 log.error(
-                    "the chat service rejected the bot token or the intents; set chat.token and enable the Message Content intent",
-                    &fields([]),
+                    "the daemon failed to start",
+                    &fields([("detail", LogValue::from(error.to_string()))]),
                 );
-                return Exit::Refused;
+                return Exit::Failed;
             }
+        };
+        let http = Arc::clone(&client.http);
+        // Asked before the socket opens, so the budget is logged once while
+        // the daemon can still act on it. A failed reading is a warning and
+        // does not keep the library from connecting; a budget under the floor
+        // is a refusal.
+        if let Some(refusal) = check_gateway_budget(
+            &HttpGatewayFetch(Arc::clone(&http)),
+            chat.identify_floor,
+            log,
+        )
+        .await
+        {
+            return refuse_gateway_budget(&refusal, log);
+        }
+        let stopped_for_connection = stopped_tx.clone();
+        let connection_log = log.clone();
+        tokio::spawn(async move {
+            if let Err(error) = client.start().await {
+                connection_log.error(
+                    "the chat connection ended",
+                    &fields([("detail", LogValue::from(error.to_string()))]),
+                );
+                let _ = stopped_for_connection.send("the chat connection ended");
+            }
+        });
+        // Started beside the connection: the give-up is timed, and the
+        // library works a drop silently, so nothing else would notice an
+        // outage that lasts. The window is long enough for the library's own
+        // retrying to have its chance, and shorter than a session left
+        // running unattended is worth.
+        let watchdog = Arc::clone(gateway);
+        tokio::spawn(async move {
+            watchdog
+                .watch_connection(
+                    std::time::Duration::from_millis(GIVE_UP_AFTER_MS),
+                    std::time::Duration::from_millis(GIVE_UP_POLL_MS),
+                )
+                .await;
+        });
+        if let Err(error) = gateway.wait_ready(READY_TIMEOUT_MS).await {
             log.error(
-                "the daemon failed to start",
-                &fields([("detail", LogValue::from(error.to_string()))]),
+                &format!("{error}; the chat service did not answer"),
+                &fields([]),
             );
-            return Exit::Failed;
+            return Exit::Refused;
         }
-    };
-    let http = Arc::clone(&client.http);
-    // Asked before the socket opens, so the budget is logged once while the
-    // daemon can still act on it. A failed reading is a warning and does not
-    // keep the library from connecting; a budget under the floor is a refusal.
-    if let Some(refusal) = check_gateway_budget(
-        &HttpGatewayFetch(Arc::clone(&http)),
-        config.chat.identify_floor,
-        log,
-    )
-    .await
-    {
-        return refuse_gateway_budget(&refusal, log);
-    }
-    let stopped_for_connection = stopped_tx.clone();
-    let connection_log = log.clone();
-    tokio::spawn(async move {
-        if let Err(error) = client.start().await {
-            connection_log.error(
-                "the chat connection ended",
-                &fields([("detail", LogValue::from(error.to_string()))]),
-            );
-            let _ = stopped_for_connection.send("the chat connection ended");
-        }
-    });
-    // Started beside the connection: the give-up is timed, and the library
-    // works a drop silently, so nothing else would notice an outage that
-    // lasts. The window is long enough for the library's own retrying to
-    // have its chance, and shorter than a session left running unattended
-    // is worth.
-    let watchdog = Arc::clone(&gateway);
-    tokio::spawn(async move {
-        watchdog
-            .watch_connection(
-                std::time::Duration::from_millis(GIVE_UP_AFTER_MS),
-                std::time::Duration::from_millis(GIVE_UP_POLL_MS),
-            )
-            .await;
-    });
-    if let Err(error) = gateway.wait_ready(READY_TIMEOUT_MS).await {
-        log.error(
-            &format!("{error}; the chat service did not answer"),
-            &fields([]),
+        let budget = ChatBudget::new(&chat.request_budget);
+        let factory = ChatThreadFactory::new(
+            *served_channel,
+            Arc::clone(&http),
+            log.clone(),
+            config.output.forward_tool_output,
+            config.output.forward_thinking,
+            watching,
+            Arc::clone(&pager),
+            budget.clone(),
         );
-        return Exit::Refused;
-    }
-
-    let chat_budget = ChatBudget::new(&config.chat.request_budget);
-    let thread_factory = Arc::new(ChatThreadFactory::new(
-        ChannelId::new(config.chat.channel_id.parse().unwrap_or(0)),
-        Arc::clone(&http),
-        log.clone(),
-        config.output.forward_tool_output,
-        config.output.forward_thinking,
-        watching,
-        Arc::clone(&pager),
-        chat_budget.clone(),
-    ));
+        (Some(http), budget, Some(factory))
+    } else {
+        (
+            None,
+            ChatBudget::new(&crate::config::schema::RequestBudgetConfig::default()),
+            None,
+        )
+    };
+    // The interface, slash commands and replies post through the one client
+    // when chat is connected. Without chat the client stays absent and every
+    // path that would use it is left out below.
 
     // Only when somebody may ask for work there: otherwise the forge stays
     // where work is sent, and nothing about it is started.
@@ -1372,7 +1509,9 @@ async fn run(
     // the lock rather than deciding once whether there are any.
     let sources = usage_sources(config);
     let sources = Arc::new(tokio::sync::Mutex::new(sources));
-    refresh_presence(&sources, &gateway);
+    if let Some(gateway) = &gateway {
+        refresh_presence(&sources, gateway);
+    }
 
     // The host's own environment, which is where the agent's store lives. Not
     // the environment the configuration was resolved from: that one names the
@@ -1447,12 +1586,16 @@ async fn run(
     // authority that reaching a private listener already implies. An observer
     // gets none.
     let web_operates = config.web.as_ref().is_some_and(|web| !web.observer);
-    let mut operator_ids = config.chat.operator_user_ids.clone();
+    let mut operator_ids = config
+        .chat
+        .as_ref()
+        .map_or_else(Vec::new, |chat| chat.operator_user_ids.clone());
     if web_operates {
         operator_ids.push(WEB_ACTOR.to_owned());
     }
 
     let spent_accounts = SpentAccounts::default();
+    let provider429 = crate::provider::usage::Provider429Counter::default();
     let unavailable: Option<Unavailable> = {
         let sources = Arc::clone(&sources);
         let spent_accounts = spent_accounts.clone();
@@ -1469,7 +1612,7 @@ async fn run(
         }))
     };
 
-    let chat_threads = {
+    let chat_threads = thread_factory.map(|factory| {
         struct FactoryAdapter(Arc<ChatThreadFactory>);
         impl ThreadFactory for FactoryAdapter {
             fn create(
@@ -1517,117 +1660,50 @@ async fn run(
                 })
             }
         }
-        Arc::new(FactoryAdapter(thread_factory)) as Arc<dyn ThreadFactory>
-    };
-    // Work asked for on a forge runs in a chat thread like any other, and
-    // the issue it came from is answered beside it.
-    let issue_router = issue_threads.as_ref().map(|issues| {
-        let forge = config.forge.as_ref().expect("the issues name their forge");
-        Arc::new(ByThread::new(
-            Arc::clone(&chat_threads),
-            Arc::clone(issues),
-            forge::display(forge.kind),
-            &forge::site_base(forge),
-            std::path::Path::new(&config.state_dir).join(LINKS_FILENAME),
-            log.clone(),
-        ))
+        Arc::new(FactoryAdapter(Arc::new(factory))) as Arc<dyn ThreadFactory>
     });
-    let threads = match &issue_router {
+    // Work asked for on a forge runs in a chat thread like any other, and
+    // the issue it came from is answered beside it. With no chat there is no
+    // thread to post into, so no issue route is built either.
+    let issue_router =
+        chat_threads
+            .as_ref()
+            .zip(issue_threads.as_ref())
+            .map(|(threads, issues)| {
+                let forge = config.forge.as_ref().expect("the issues name their forge");
+                Arc::new(ByThread::new(
+                    Arc::clone(threads),
+                    Arc::clone(issues),
+                    forge::display(forge.kind),
+                    &forge::site_base(forge),
+                    std::path::Path::new(&config.state_dir).join(LINKS_FILENAME),
+                    log.clone(),
+                ))
+            });
+    let threads: Arc<dyn ThreadFactory> = match &issue_router {
         Some(router) => Arc::clone(router) as Arc<dyn ThreadFactory>,
-        None => Arc::clone(&chat_threads),
+        None => match chat_threads {
+            Some(ref threads) => Arc::clone(threads) as Arc<dyn ThreadFactory>,
+            None => Arc::new(NoThreads) as Arc<dyn ThreadFactory>,
+        },
     };
 
+    let (reply_in_channel, reply_with_file) = reply_callbacks(
+        http.as_ref(),
+        chat_budget.clone(),
+        *served_channel,
+        &pager,
+        live.clone(),
+        log.clone(),
+    );
     let daemon = Arc::new(Daemon::new(DaemonOptions {
         config: live.clone(),
         storage,
         sandbox,
         threads: Arc::clone(&threads),
         log: log.clone(),
-        reply_in_channel: {
-            let http = Arc::clone(&http);
-            let live = live.clone();
-            let log = log.clone();
-            let served = *served_channel;
-            let pager = Arc::clone(&pager);
-            let budget = chat_budget.clone();
-            Arc::new(move |message: IncomingMessage, answer: Answer| {
-                let http = Arc::clone(&http);
-                let live = live.clone();
-                let log = log.clone();
-                let pager = Arc::clone(&pager);
-                let budget = budget.clone();
-                Box::pin(async move {
-                    // Asked on an issue, but answered in the channel: the
-                    // issue hears a session's turns, not the daemon turning
-                    // work away, which is for whoever runs it.
-                    let answer = match issue_of(&message.channel_id) {
-                        Some((repository, number)) => {
-                            let name = live
-                                .get()
-                                .forge
-                                .map_or("the forge", |forge| forge::display(forge.kind));
-                            let asked = format!(
-                                "{} asked on {name}, on {repository}#{number}",
-                                message.author_name.as_deref().unwrap_or("somebody")
-                            );
-                            match answer {
-                                Answer::Text(text) => Answer::Text(format!("{asked}, and {text}")),
-                                Answer::Card(card) => Answer::Card(Card {
-                                    description: format!("{asked}\n\n{}", card.description),
-                                    ..card
-                                }),
-                            }
-                        }
-                        None => answer,
-                    };
-                    // Read from the configuration in force, so that a
-                    // credential rotated in the file is scrubbed from the
-                    // next thing said in the channel.
-                    let secrets = secret_values(&live.get());
-                    let reply = Reply {
-                        http: &http,
-                        log: &log,
-                        secrets: &secrets,
-                        pager: &pager,
-                        budget: &budget,
-                        served,
-                    };
-                    reply_in_channel(&reply, &message, answer).await;
-                })
-            })
-        },
-        reply_with_file: {
-            let http = Arc::clone(&http);
-            let live = live.clone();
-            let log = log.clone();
-            let served = *served_channel;
-            let budget = chat_budget.clone();
-            Arc::new(
-                move |message: IncomingMessage, name: String, bytes: Vec<u8>, caption: String| {
-                    let http = Arc::clone(&http);
-                    let live = live.clone();
-                    let log = log.clone();
-                    let budget = budget.clone();
-                    Box::pin(async move {
-                        let secrets = secret_values(&live.get());
-                        send_file_in_channel(
-                            &http,
-                            &log,
-                            &secrets,
-                            &budget,
-                            served,
-                            &message,
-                            PostedFile {
-                                name: &name,
-                                bytes,
-                                caption: &caption,
-                            },
-                        )
-                        .await
-                    })
-                },
-            )
-        },
+        reply_in_channel,
+        reply_with_file,
         memory: Some(Arc::clone(&memory)),
         power_off: Some(Arc::new(|| {
             Box::pin(power_off()) as Pin<Box<dyn Future<Output = Option<String>> + Send>>
@@ -1716,6 +1792,7 @@ async fn run(
         delegate_base_url,
         unavailable,
         spent_accounts,
+        provider429: provider429.clone(),
         restart: exe.as_ref().ok().map(|exe| {
             Restarter::new(
                 exe.clone(),
@@ -1756,18 +1833,22 @@ async fn run(
 
     // Registered after startup, so a bot invited without the commands scope
     // reports that clearly instead of failing before it can serve anything.
-    let served = ChannelId::new(config.chat.channel_id.parse().unwrap_or(0));
-    let guild_id = served
-        .to_channel(&http)
-        .await
-        .ok()
-        .and_then(|channel| match channel {
-            Channel::Guild(guild) => Some(guild.guild_id),
-            _ => None,
-        });
-    if let Some(guild_id) = guild_id {
+    // With no chat there is no channel to ask and no commands to register.
+    let guild_id =
+        match &http {
+            Some(http) => served_channel
+                .to_channel(http)
+                .await
+                .ok()
+                .and_then(|channel| match channel {
+                    Channel::Guild(guild) => Some(guild.guild_id),
+                    _ => None,
+                }),
+            None => None,
+        };
+    if let (Some(http), Some(guild_id)) = (http.as_ref(), guild_id) {
         daemon.set_guild(guild_id.get().to_string());
-        match register_commands(&http, guild_id, log).await {
+        match register_commands(http, guild_id, log).await {
             Ok(()) => {}
             Err(error) => {
                 log.warn(&error.to_string(), &fields([]));
@@ -1787,19 +1868,22 @@ async fn run(
         let memory_for_names = Arc::clone(&memory);
         let names: NameLookup =
             Arc::new(move |id| memory_for_names.display_name(id).ok().flatten());
-        let logins = web_config.login.as_ref().map(|login| {
-            let base = web_config
-                .public_url
-                .clone()
-                .unwrap_or_else(|| format!("http://{}:{}", web_config.host, web_config.port));
-            Logins::new(
-                login,
-                &base,
-                Arc::new(DiscordApi::new(login, Arc::clone(&http))),
-                live.clone(),
-                Arc::new(now_ms),
-            )
-        });
+        let logins = match (web_config.login.as_ref(), http.as_ref()) {
+            (Some(login), Some(http)) => {
+                let base = web_config
+                    .public_url
+                    .clone()
+                    .unwrap_or_else(|| format!("http://{}:{}", web_config.host, web_config.port));
+                Some(Logins::new(
+                    login,
+                    &base,
+                    Arc::new(DiscordApi::new(login, Arc::clone(http))),
+                    live.clone(),
+                    Arc::new(now_ms),
+                ))
+            }
+            _ => None,
+        };
         let has_login = logins.is_some();
         let web_server = WebServer::new(
             web_config,
@@ -1844,10 +1928,14 @@ async fn run(
         }
     }
 
-    log.info(
-        "accepting messages",
-        &fields([("channel", LogValue::from(config.chat.channel_id.as_str()))]),
-    );
+    if let Some(chat) = &config.chat {
+        log.info(
+            "accepting messages",
+            &fields([("channel", LogValue::from(chat.channel_id.as_str()))]),
+        );
+    } else {
+        log.info("serving without a chat gateway", &fields([]));
+    }
 
     auto_refresh(live.clone(), catalog.clone(), store.clone(), log.clone());
     {
@@ -1924,7 +2012,9 @@ async fn run(
         "shutting down",
         &fields([("reason", LogValue::from(stopped.reason()))]),
     );
-    gateway.log_identify_count();
+    if let Some(gateway) = &gateway {
+        gateway.log_identify_count();
+    }
     if let Some(web) = &web {
         web.stop();
     }
@@ -2035,6 +2125,34 @@ impl SerenityEventHandler for GatewayHandler {
     }
 }
 
+/// A thread factory for a daemon that serves no chat channel.
+///
+/// No session can be created without a thread to show it in, so this refuses
+/// rather than starting an agent nobody could see or stop.
+struct NoThreads;
+
+impl ThreadFactory for NoThreads {
+    fn create(
+        self: Arc<Self>,
+        _message: IncomingMessage,
+        _name: String,
+    ) -> Pin<Box<dyn Future<Output = Result<CreatedThread, String>> + Send>> {
+        Box::pin(async { Err("no chat channel is configured".to_owned()) })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        _name: String,
+        _opener: String,
+    ) -> Pin<Box<dyn Future<Output = Result<CreatedThread, String>> + Send>> {
+        Box::pin(async { Err("no chat channel is configured".to_owned()) })
+    }
+
+    fn port_for(self: Arc<Self>, _thread_id: String) -> FoundView {
+        Box::pin(async { None })
+    }
+}
+
 /// Reads the daemon's sessions behind the holder, for the gateway callbacks.
 async fn guard_sessions(holder: &tokio::sync::Mutex<Option<Arc<Daemon>>>) -> Option<Arc<Daemon>> {
     holder.lock().await.clone()
@@ -2043,6 +2161,129 @@ async fn guard_sessions(holder: &tokio::sync::Mutex<Option<Arc<Daemon>>>) -> Opt
 /// The environment the process runs with, as the daemon reads it.
 fn host_environment() -> Environment {
     std::env::vars().collect::<BTreeMap<_, _>>()
+}
+
+/// What a reply says when there is no chat gateway to post it to.
+const NO_CHAT_REPLY: &str =
+    "no chat gateway is configured; replies go to the web view and forge threads";
+
+/// Builds the daemon's two reply callbacks around the bot client, when there
+/// is one.
+///
+/// Without chat there is no client to post through. The callbacks then say so
+/// in the log, where an operator can see why nothing was posted, and touch no
+/// network. The web view and the forge threads remain the places answers go.
+fn reply_callbacks(
+    http: Option<&Arc<serenity::http::Http>>,
+    budget: ChatBudget,
+    served: ChannelId,
+    pager: &Arc<Pager>,
+    live: LiveConfig,
+    log: Logger,
+) -> (ReplyInChannel, ReplyWithFile) {
+    let Some(http) = http else {
+        let for_text = log.clone();
+        let for_file = log.clone();
+        return (
+            Arc::new(move |_: IncomingMessage, _: Answer| {
+                let log = for_text.clone();
+                Box::pin(async move {
+                    log.warn(NO_CHAT_REPLY, &fields([]));
+                })
+            }),
+            Arc::new(
+                move |_: IncomingMessage, _: String, _: Vec<u8>, _: String| {
+                    let log = for_file.clone();
+                    Box::pin(async move {
+                        log.warn(NO_CHAT_REPLY, &fields([]));
+                        false
+                    })
+                },
+            ),
+        );
+    };
+
+    let http_for_text = Arc::clone(http);
+    let http_for_file = Arc::clone(http);
+    let live_for_text = live.clone();
+    let live_for_file = live;
+    let log_for_text = log.clone();
+    let log_for_file = log;
+    let budget_for_text = budget.clone();
+    let budget_for_file = budget;
+    let pager = Arc::clone(pager);
+    (
+        Arc::new(move |message: IncomingMessage, answer: Answer| {
+            let http = Arc::clone(&http_for_text);
+            let live = live_for_text.clone();
+            let log = log_for_text.clone();
+            let pager = Arc::clone(&pager);
+            let budget = budget_for_text.clone();
+            Box::pin(async move {
+                // Asked on an issue, but answered in the channel: the
+                // issue hears a session's turns, not the daemon turning
+                // work away, which is for whoever runs it.
+                let answer = match issue_of(&message.channel_id) {
+                    Some((repository, number)) => {
+                        let name = live
+                            .get()
+                            .forge
+                            .map_or("the forge", |forge| forge::display(forge.kind));
+                        let asked = format!(
+                            "{} asked on {name}, on {repository}#{number}",
+                            message.author_name.as_deref().unwrap_or("somebody")
+                        );
+                        match answer {
+                            Answer::Text(text) => Answer::Text(format!("{asked}, and {text}")),
+                            Answer::Card(card) => Answer::Card(Card {
+                                description: format!("{asked}\n\n{}", card.description),
+                                ..card
+                            }),
+                        }
+                    }
+                    None => answer,
+                };
+                // Read from the configuration in force, so that a
+                // credential rotated in the file is scrubbed from the
+                // next thing said in the channel.
+                let secrets = secret_values(&live.get());
+                let reply = Reply {
+                    http: &http,
+                    log: &log,
+                    secrets: &secrets,
+                    pager: &pager,
+                    budget: &budget,
+                    served,
+                };
+                reply_in_channel(&reply, &message, answer).await;
+            })
+        }),
+        Arc::new(
+            move |message: IncomingMessage, name: String, bytes: Vec<u8>, caption: String| {
+                let http = Arc::clone(&http_for_file);
+                let live = live_for_file.clone();
+                let log = log_for_file.clone();
+                let budget = budget_for_file.clone();
+                Box::pin(async move {
+                    let secrets = secret_values(&live.get());
+                    send_file_in_channel(
+                        &http,
+                        &log,
+                        &secrets,
+                        &budget,
+                        served,
+                        &message,
+                        PostedFile {
+                            name: &name,
+                            bytes,
+                            caption: &caption,
+                        },
+                    )
+                    .await
+                })
+            },
+        ),
+    )
 }
 
 /// Where an answer belongs: the thread it was asked in, or the served channel.

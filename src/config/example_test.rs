@@ -8,7 +8,7 @@ use std::fs;
 
 use serde_json::Value;
 
-use super::schema::defaults;
+use super::schema::{Role, defaults};
 use super::validate::validate_config;
 use crate::test_util::repo_root;
 
@@ -27,21 +27,31 @@ fn the_example_configuration_is_one_the_daemon_accepts() {
 
     let config = validate_config(&example).expect("the example configuration is accepted");
 
-    assert!(!config.chat.channel_id.is_empty());
+    assert_eq!(config.role, Role::Head, "the example is a head");
+    assert!(
+        config
+            .agent
+            .providers
+            .values()
+            .all(|provider| provider.get("credential").is_none()),
+        "a head carries no provider credential"
+    );
+    let chat = config.chat.as_ref().expect("the example has chat");
+    assert!(!chat.channel_id.is_empty());
     assert_eq!(
-        config.chat.request_budget.rate.to_bits(),
+        chat.request_budget.rate.to_bits(),
         defaults::CHAT_REQUEST_BUDGET_RATE.to_bits()
     );
     assert_eq!(
-        config.chat.request_budget.burst.to_bits(),
+        chat.request_budget.burst.to_bits(),
         defaults::CHAT_REQUEST_BUDGET_BURST.to_bits()
     );
     assert_eq!(
-        config.chat.request_budget.start_rate.to_bits(),
+        chat.request_budget.start_rate.to_bits(),
         defaults::CHAT_REQUEST_BUDGET_START_RATE.to_bits()
     );
     assert_eq!(
-        config.chat.request_budget.invalid_request_threshold,
+        chat.request_budget.invalid_request_threshold,
         defaults::INVALID_REQUEST_THRESHOLD
     );
     assert_eq!(config.agent.provider, "zai-coding-cn");

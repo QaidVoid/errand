@@ -3,9 +3,91 @@
   "description": "The fully resolved configuration the daemon runs on.",
   "additionalProperties": false,
   "properties": {
+    "role": {
+      "type": "string",
+      "enum": [
+        "combined",
+        "head",
+        "node"
+      ],
+      "default": "combined",
+      "description": "Which part of the deployment this daemon serves. `combined` is one daemon that runs sessions and, when chat is configured, the gateway, the shape existing configurations already have. `head` and `node` split the two."
+    },
+    "fleet": {
+      "type": "object",
+      "description": "The nodes a head may place sessions on, or none when no fleet is configured. Inert on a node, which is described by its own file.",
+      "additionalProperties": false,
+      "properties": {
+        "nodes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "description": "One node in the fleet, with how a head reaches and identifies it.",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "The node's name, which identifies it in placement and fleet status.  Must be non-empty and unique within the fleet."
+              },
+              "address": {
+                "type": "string",
+                "description": "Where the head reaches this node, such as `ssh://node.example`.  Must be non-empty: without an address the head cannot open the link."
+              },
+              "key": {
+                "type": "string",
+                "description": "The key authenticating this node to the head. Must be non-empty."
+              },
+              "limits": {
+                "type": "object",
+                "description": "What this node advertises it can carry.  These are the node's own limits, read on the head at enrolment rather than learned from a heartbeat, so placement can decide before a node answers.",
+                "additionalProperties": false,
+                "properties": {
+                  "maxConcurrentTurns": {
+                    "type": "number",
+                    "description": "Sessions that may have a model turn in flight simultaneously.  A turn the agent starts on its own, to read a background agent's result, is counted even past this cap, because it is already running: queued prompts wait behind it, and a drain waits for it."
+                  },
+                  "maxLiveSessions": {
+                    "type": "number",
+                    "description": "Sessions that may exist at all."
+                  },
+                  "maxQueueLength": {
+                    "type": "number",
+                    "description": "Prompts that may wait for a turn slot."
+                  },
+                  "maxQueueWaitMs": {
+                    "type": "number",
+                    "description": "How long a queued prompt may wait before it expires unsent."
+                  },
+                  "allowedAttachmentHosts": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Hosts an attachment may be fetched from.  The URL comes from the chat service, not from the agent. The host is parsed out of it and compared with these names, so a URL that only starts with an allowed name does not pass. An empty list refuses every attachment.  No redirect is followed: a 3xx answer is refused and its target named, so a deliberate refetch is a separate request. The body is streamed up to `output.maxAttachmentBytes` and read no further, because a compromised service or a redirect can point at a private address. The resolved address is checked before the request and pinned for it, so a second lookup cannot reach that address."
+                  }
+                }
+              }
+            },
+            "required": [
+              "name",
+              "address",
+              "key"
+            ]
+          },
+          "description": "The nodes a head may place sessions on, each with its own name.  Every name must be non-empty and unique: two entries with one name would leave placement unable to tell which node it had chosen."
+        },
+        "epoch": {
+          "type": "number",
+          "description": "Which version of this list is authoritative.  A whole, finite count the operator advances whenever the list changes. It is reported as written and is not derived from the node states."
+        }
+      },
+      "required": [
+        "nodes"
+      ]
+    },
     "chat": {
       "type": "object",
-      "description": "Chat connection and who may drive the bot.",
+      "description": "Chat connection and who may drive the bot, or none when this daemon serves no chat channel and starts no gateway.",
       "additionalProperties": false,
       "properties": {
         "token": {
@@ -856,7 +938,6 @@
     }
   },
   "required": [
-    "chat",
     "agent",
     "projectRoot",
     "stateDir",

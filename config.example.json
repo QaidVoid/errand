@@ -1,5 +1,21 @@
 {
   "$schema": "https://raw.githubusercontent.com/QaidVoid/errand/main/config.schema.json",
+  "role": "head",
+  "fleet": {
+    "epoch": 1,
+    "nodes": [
+      {
+        "name": "node-one",
+        "address": "node-one.example:22",
+        "key": "PUT THE NODE'S PUBLIC KEY HERE",
+        "limits": {
+          "maxConcurrentTurns": 4,
+          "maxLiveSessions": 8,
+          "maxQueueLength": 32
+        }
+      }
+    ]
+  },
   "chat": {
     "token": "PUT THE BOT TOKEN HERE",
     "channelId": "PUT THE ID OF THE ONE CHANNEL TO SERVE HERE",
@@ -22,8 +38,9 @@
     "model": "glm-5.3",
     "providers": {
       "zai-coding-cn": {
-        "credentialName": "ZAI_CODING_CN_API_KEY",
-        "credential": "PUT THE PROVIDER KEY HERE"
+        "models": [
+          { "id": "glm-5.3" }
+        ]
       }
     },
     "delegate": {

@@ -79,7 +79,15 @@ fn a_reload_that_cannot_be_read_leaves_the_running_configuration_alone() {
     );
     // Unchanged, and still so through every other holder.
     assert_eq!(other.get().agent.model.as_deref(), Some("working"));
-    assert_eq!(other.get().chat.channel_id, "chan");
+    assert_eq!(
+        other
+            .get()
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .channel_id,
+        "chan"
+    );
 }
 
 /// A rejection is not a change, and saying otherwise would report a reload
@@ -154,8 +162,20 @@ fn a_change_to_who_may_use_the_bot_takes_effect_on_reload() {
     let held = LiveConfig::new(config_with_model("only"));
 
     let mut wider = held.get();
-    wider.chat.allowed_user_ids.push("u2".to_owned());
+    wider
+        .chat
+        .as_mut()
+        .expect("chat is configured")
+        .allowed_user_ids
+        .push("u2".to_owned());
     assert_eq!(held.reload(Ok(wider)), Reloaded::Changed);
 
-    assert_eq!(held.get().chat.allowed_user_ids, ["u1", "u2"]);
+    assert_eq!(
+        held.get()
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .allowed_user_ids,
+        ["u1", "u2"]
+    );
 }

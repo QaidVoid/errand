@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::validate_config;
 use crate::config::schema::EgressMode;
-use crate::config::schema::{ConfigError, ForgeKind, defaults};
+use crate::config::schema::{ConfigError, ForgeKind, Role, defaults};
 
 fn valid(overrides: Value) -> Value {
     let mut base = json!({
@@ -48,10 +48,175 @@ fn problems_contain(raw: &Value, needle: &str) -> bool {
 }
 
 #[test]
+fn an_omitted_role_keeps_the_combined_shape_of_existing_configurations() {
+    let config = validate_config(&valid(json!({})))
+        .expect("an existing file with chat and a provider key resolves");
+
+    assert_eq!(config.role, Role::Combined);
+    assert!(config.chat.is_some());
+}
+
+#[test]
+fn a_file_can_name_the_combined_role() {
+    let config = validate_config(&valid(json!({ "role": "combined" })))
+        .expect("an explicit combined role resolves");
+
+    assert_eq!(config.role, Role::Combined);
+}
+
+/// The head half of the split: chat present, no provider key.
+fn a_head() -> Value {
+    valid(json!({
+        "role": "head",
+        "agent": {
+            "provider": "anthropic",
+            "providers": { "anthropic": { "models": [{ "id": "m" }] } },
+        },
+    }))
+}
+
+/// The node half of the split: a provider key, no chat.
+fn a_node() -> Value {
+    json!({
+        "role": "node",
+        "agent": {
+            "provider": "anthropic",
+            "providers": { "anthropic": { "credential": "secret-value" } },
+        },
+        "projectRoot": "/tmp/errand/projects",
+        "stateDir": "/tmp/errand/state",
+    })
+}
+
+#[test]
+fn both_roles_parse_from_the_file() {
+    for (raw, written) in [(a_head(), "head"), (a_node(), "node")] {
+        let config =
+            validate_config(&raw).unwrap_or_else(|error| panic!("{written} resolves: {error}"));
+        assert_eq!(config.role.to_string(), written);
+    }
+}
+
+#[test]
+fn a_valid_head_is_accepted() {
+    let config = validate_config(&a_head()).expect("a head resolves");
+
+    assert_eq!(config.role, Role::Head);
+    assert!(config.chat.is_some());
+}
+
+#[test]
+fn a_valid_node_is_accepted() {
+    let config = validate_config(&a_node()).expect("a node resolves");
+
+    assert_eq!(config.role, Role::Node);
+    assert_eq!(config.chat, None);
+}
+
+#[test]
+fn a_head_with_a_provider_credential_is_refused() {
+    let problems = problems_of(&valid(json!({ "role": "head" })));
+
+    assert!(
+        problems.iter().any(|problem| problem
+            .contains("config.role is head, which refuses agent.providers.anthropic.credential")
+            && problem.contains("set config.role to combined")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_node_with_chat_is_refused() {
+    let mut node = a_node();
+    node["chat"] = json!({
+        "token": "a.token.value",
+        "channelId": "111222333444555666",
+        "allowedUserIds": ["777888999000111222"],
+    });
+
+    assert!(problems_contain(
+        &node,
+        "config.role is node, which refuses chat"
+    ));
+}
+
+#[test]
+fn a_node_without_a_provider_credential_is_refused() {
+    let raw = json!({
+        "role": "node",
+        "agent": {
+            "provider": "anthropic",
+            "providers": { "anthropic": { "models": [{ "id": "m" }] } },
+        },
+        "projectRoot": "/tmp/errand/projects",
+        "stateDir": "/tmp/errand/state",
+    });
+
+    assert!(problems_contain(
+        &raw,
+        "config.role is node, which requires a provider credential"
+    ));
+}
+
+#[test]
+fn head_and_node_problems_are_reported_together() {
+    let problems = problems_of(&valid(json!({
+        "role": "head",
+        "agent": {
+            "provider": "anthropic",
+            "providers": {
+                "anthropic": { "credential": "secret-value" },
+                "other": { "credential": "other-secret" },
+            },
+        },
+    })));
+    let said = problems.join("\n");
+
+    assert!(
+        said.contains("agent.providers.anthropic.credential"),
+        "{said}"
+    );
+    assert!(said.contains("agent.providers.other.credential"), "{said}");
+}
+
+#[test]
+fn an_explicit_head_without_chat_is_refused() {
+    let raw = json!({
+        "role": "head",
+        "agent": {
+            "provider": "anthropic",
+            "providers": { "anthropic": { "models": [{ "id": "m" }] } },
+        },
+        "projectRoot": "/tmp/errand/projects",
+        "stateDir": "/tmp/errand/state",
+    });
+
+    assert!(problems_contain(
+        &raw,
+        "config.role is head, which requires chat"
+    ));
+}
+
+#[test]
+fn an_unknown_role_is_refused() {
+    assert!(problems_contain(
+        &valid(json!({ "role": "gateway" })),
+        "config.role must be one of combined, head, node"
+    ));
+    assert!(problems_contain(
+        &valid(json!({ "role": 7 })),
+        "config.role must be one of combined, head, node"
+    ));
+}
+
+#[test]
 fn a_minimal_file_resolves_with_the_documented_defaults_filled_in() {
     let config = validate_config(&valid(json!({}))).expect("a minimal file resolves");
 
-    assert_eq!(config.chat.channel_id, "111222333444555666");
+    assert_eq!(
+        config.chat.as_ref().expect("chat is configured").channel_id,
+        "111222333444555666"
+    );
     assert_eq!(config.agent.model, None);
     assert_eq!(config.sandbox.backend, defaults::BACKEND);
     assert_eq!(
@@ -63,7 +228,14 @@ fn a_minimal_file_resolves_with_the_documented_defaults_filled_in() {
         config.timeouts.provider_connect_ms,
         defaults::PROVIDER_CONNECT_MS
     );
-    assert_eq!(config.chat.blocked_user_ids, Vec::<String>::new());
+    assert_eq!(
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .blocked_user_ids,
+        Vec::<String>::new()
+    );
     assert_eq!(
         config.agent.max_provider_retries,
         defaults::MAX_PROVIDER_RETRIES
@@ -101,19 +273,42 @@ fn chat_request_budget_defaults_to_the_configured_amounts() {
     let config = validate_config(&valid(json!({}))).expect("a minimal file resolves");
 
     assert_eq!(
-        config.chat.request_budget.rate.to_bits(),
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .request_budget
+            .rate
+            .to_bits(),
         defaults::CHAT_REQUEST_BUDGET_RATE.to_bits()
     );
     assert_eq!(
-        config.chat.request_budget.burst.to_bits(),
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .request_budget
+            .burst
+            .to_bits(),
         defaults::CHAT_REQUEST_BUDGET_BURST.to_bits()
     );
     assert_eq!(
-        config.chat.request_budget.start_rate.to_bits(),
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .request_budget
+            .start_rate
+            .to_bits(),
         defaults::CHAT_REQUEST_BUDGET_START_RATE.to_bits()
     );
     assert_eq!(
-        config.chat.request_budget.invalid_request_threshold,
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .request_budget
+            .invalid_request_threshold,
         defaults::INVALID_REQUEST_THRESHOLD
     );
 }
@@ -136,18 +331,44 @@ fn chat_request_budget_accepts_written_amounts() {
     .expect("the budget resolves");
 
     assert_eq!(
-        config.chat.request_budget.rate.to_bits(),
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .request_budget
+            .rate
+            .to_bits(),
         10.5_f64.to_bits()
     );
     assert_eq!(
-        config.chat.request_budget.burst.to_bits(),
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .request_budget
+            .burst
+            .to_bits(),
         20.0_f64.to_bits()
     );
     assert_eq!(
-        config.chat.request_budget.start_rate.to_bits(),
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .request_budget
+            .start_rate
+            .to_bits(),
         2.0_f64.to_bits()
     );
-    assert_eq!(config.chat.request_budget.invalid_request_threshold, 300);
+    assert_eq!(
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .request_budget
+            .invalid_request_threshold,
+        300
+    );
 }
 
 #[test]
@@ -181,7 +402,14 @@ fn chat_request_budget_refuses_non_positive_or_non_finite_amounts() {
 fn identify_floor_defaults_to_the_configured_count() {
     let config = validate_config(&valid(json!({}))).expect("a minimal file resolves");
 
-    assert_eq!(config.chat.identify_floor, defaults::IDENTIFY_FLOOR);
+    assert_eq!(
+        config
+            .chat
+            .as_ref()
+            .expect("chat is configured")
+            .identify_floor,
+        defaults::IDENTIFY_FLOOR
+    );
 }
 
 #[test]
@@ -197,6 +425,7 @@ fn identify_floor_accepts_a_written_count_and_zero() {
         })))
         .expect("the floor resolves")
         .chat
+        .expect("chat is configured")
         .identify_floor
     };
     assert_eq!(at(json!(1)), 1);
@@ -258,6 +487,45 @@ fn a_misspelled_setting_is_refused_rather_than_ignored() {
         &valid(json!({ "projectRooot": "/tmp/x" })),
         "config.projectRooot is not a setting"
     ));
+}
+
+/// A file without chat starts no gateway and needs none of the channel's
+/// token, channel id or allowlist, or the request budget that paces it.
+#[test]
+fn a_file_without_chat_needs_no_channel_settings() {
+    let raw = json!({
+        "agent": {
+            "provider": "anthropic",
+            "providers": {
+                "anthropic": { "credential": "secret-value" },
+            },
+        },
+        "projectRoot": "/tmp/errand/projects",
+        "stateDir": "/tmp/errand/state",
+    });
+
+    let config = validate_config(&raw).expect("a file without chat is accepted");
+    assert_eq!(config.chat, None);
+}
+
+/// A file that names chat still needs every setting a gateway runs on.
+#[test]
+fn a_file_that_names_chat_still_needs_a_token_channel_and_allowlist() {
+    let problems = problems_of(&json!({
+        "chat": {},
+        "agent": {
+            "provider": "anthropic",
+            "providers": {
+                "anthropic": { "credential": "secret-value" },
+            },
+        },
+        "projectRoot": "/tmp/errand/projects",
+        "stateDir": "/tmp/errand/state",
+    }));
+    let said = problems.join("\n");
+    assert!(said.contains("chat.token"), "{said}");
+    assert!(said.contains("chat.channelId"), "{said}");
+    assert!(said.contains("chat.allowedUserIds"), "{said}");
 }
 
 #[test]
@@ -2664,6 +2932,28 @@ fn invalid_forge_type_does_not_cascade_to_type_specific_errors() {
 }
 
 #[test]
+fn a_web_login_without_chat_is_refused() {
+    let raw = json!({
+        "agent": {
+            "provider": "anthropic",
+            "providers": { "anthropic": { "credential": "secret-value" } },
+        },
+        "projectRoot": "/tmp/errand/projects",
+        "stateDir": "/tmp/errand/state",
+        "web": {
+            "login": { "clientId": "app", "clientSecret": "a-client-secret" },
+        },
+    });
+    let problems = problems_of(&raw);
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("web.login needs chat")),
+        "{problems:?}"
+    );
+}
+
+#[test]
 fn web_login_requires_both_credentials_only_when_configured() {
     assert!(validate_config(&valid(json!({ "web": {} }))).is_ok());
     let errors = problems_of(&valid(json!({ "web": { "login": {} } }))).join("\n");
@@ -3165,5 +3455,244 @@ fn an_extra_root_reached_through_a_link_into_the_primary_state_is_refused() {
     assert!(
         problems.contains("storage.roots[0].stateDir and stateDir must not sit inside one another"),
         "{problems}"
+    );
+}
+
+/// A fleet is absent until the file names one, and an empty node list is a
+/// mistake worth naming rather than a fleet that quietly places nothing.
+#[test]
+fn an_absent_fleet_is_none_and_an_empty_list_is_refused() {
+    let none = validate_config(&valid(json!({}))).expect("a minimal file resolves");
+    assert_eq!(none.fleet, None);
+
+    let problems = problems_of(&valid(json!({ "fleet": { "nodes": [] } })));
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("fleet.nodes is empty")),
+        "{problems:?}"
+    );
+}
+
+/// One node is read whole: its name, where to reach it, its key and the limits
+/// it advertises on its own, under the epoch the operator wrote.
+#[test]
+fn a_fleet_names_its_nodes_addresses_keys_limits_and_epoch() {
+    let config = validate_config(&valid(json!({
+        "fleet": {
+            "epoch": 7,
+            "nodes": [
+                {
+                    "name": "node-a",
+                    "address": "ssh://node-a.example",
+                    "key": "a-node-key",
+                    "limits": {
+                        "maxConcurrentTurns": 8,
+                        "maxLiveSessions": 16,
+                        "maxQueueLength": 64,
+                    },
+                },
+                {
+                    "name": "node-b",
+                    "address": "ssh://node-b.example",
+                    "key": "b-node-key",
+                },
+            ],
+        },
+    })))
+    .expect("the fleet resolves");
+
+    let fleet = config.fleet.expect("a fleet");
+    assert_eq!(fleet.epoch, 7);
+    assert_eq!(fleet.nodes.len(), 2);
+    assert_eq!(fleet.nodes[0].name, "node-a");
+    assert_eq!(fleet.nodes[0].address, "ssh://node-a.example");
+    assert_eq!(fleet.nodes[0].key, "a-node-key");
+    assert_eq!(fleet.nodes[0].limits.max_concurrent_turns, 8);
+    assert_eq!(fleet.nodes[0].limits.max_live_sessions, 16);
+    assert_eq!(fleet.nodes[0].limits.max_queue_length, 64);
+    assert_eq!(
+        fleet.nodes[1].limits.max_concurrent_turns,
+        defaults::MAX_CONCURRENT_TURNS
+    );
+}
+
+/// A fleet with no epoch says it is the first list; an epoch is reported
+/// unchanged rather than derived from the nodes.
+#[test]
+fn a_fleet_epoch_defaults_to_zero_and_is_reported_as_written() {
+    let raw = |epoch: Value| {
+        valid(json!({
+            "fleet": {
+                "epoch": epoch,
+                "nodes": [
+                    { "name": "node-a", "address": "ssh://a.example", "key": "a-key" },
+                ],
+            },
+        }))
+    };
+    let config = validate_config(&raw(json!(0))).expect("zero resolves");
+    assert_eq!(config.fleet.expect("a fleet").epoch, 0);
+
+    let config = validate_config(&valid(json!({
+        "fleet": {
+            "nodes": [{ "name": "node-a", "address": "ssh://a.example", "key": "a-key" }],
+        },
+    })))
+    .expect("an omitted epoch resolves");
+    assert_eq!(config.fleet.expect("a fleet").epoch, defaults::FLEET_EPOCH);
+
+    let config = validate_config(&raw(json!(u64::MAX))).expect("the largest epoch resolves");
+    assert_eq!(config.fleet.expect("a fleet").epoch, u64::MAX);
+}
+
+/// A fraction, a negative count or a number past what a u64 holds is not an
+/// epoch two heads could agree on, and is refused rather than clipped.
+#[test]
+fn a_fleet_epoch_must_be_a_finite_whole_count() {
+    // A float past the range a u64 holds exactly is refused rather than
+    // clipped to the largest epoch. Parsed from JSON text so no cast rounds it.
+    let too_large: Value = serde_json::from_str("18446744073709551616.0")
+        .expect("a finite float past the u64 range parses");
+    for bad in [
+        json!(-1),
+        json!(2.5),
+        json!("7"),
+        json!(null),
+        json!(true),
+        too_large,
+    ] {
+        let raw = valid(json!({
+            "fleet": {
+                "epoch": bad,
+                "nodes": [{ "name": "node-a", "address": "ssh://a.example", "key": "a-key" }],
+            },
+        }));
+        let problems = problems_of(&raw);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.starts_with("fleet.epoch ")),
+            "{bad} was not refused: {problems:?}"
+        );
+    }
+}
+
+/// Two nodes cannot share a name: status and placement both name a node by it.
+#[test]
+fn duplicate_node_names_are_refused() {
+    let problems = problems_of(&valid(json!({
+        "fleet": {
+            "nodes": [
+                { "name": "node-a", "address": "ssh://a.example", "key": "a-key" },
+                { "name": "node-a", "address": "ssh://b.example", "key": "b-key" },
+            ],
+        },
+    })));
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("fleet.nodes.node-a repeats a node name")),
+        "{problems:?}"
+    );
+}
+
+/// A node without a usable name, address or key cannot be reached or told
+/// apart, so the whole section is refused rather than half loaded.
+#[test]
+fn empty_node_fields_are_refused() {
+    for field in ["name", "address", "key"] {
+        for bad in [json!(""), json!("   "), json!(7), json!(null)] {
+            let mut node = json!({
+                "name": "node-a",
+                "address": "ssh://a.example",
+                "key": "a-key",
+            });
+            node[field] = bad.clone();
+            let problems = problems_of(&valid(json!({
+                "fleet": { "nodes": [node] },
+            })));
+            assert!(
+                problems
+                    .iter()
+                    .any(|problem| problem.contains(&format!("fleet.nodes[0].{field}"))),
+                "{field} {bad} was not refused: {problems:?}"
+            );
+        }
+    }
+}
+
+/// A setting that takes no effect is worse than one that is rejected, at the
+/// fleet root, on a node and in its advertised limits alike.
+#[test]
+fn unknown_fleet_keys_are_refused() {
+    let problems = problems_of(&valid(json!({
+        "fleet": {
+            "epch": 1,
+            "nodes": [
+                {
+                    "name": "node-a", "address": "ssh://a.example", "key": "a-key",
+                    "adress": "ssh://typo.example",
+                    "limits": { "maxLiveSessionss": 4 },
+                },
+            ],
+        },
+    })));
+    let said = problems.join("\n");
+    assert!(said.contains("fleet.epch is not a setting"), "{said}");
+    assert!(
+        said.contains("fleet.nodes[0].adress is not a setting"),
+        "{said}"
+    );
+    assert!(
+        said.contains("fleet.nodes[0].limits.maxLiveSessionss is not a setting"),
+        "{said}"
+    );
+}
+
+/// A fleet that is not an object, and nodes that are not a list or not
+/// objects, are refused with the shape they should have.
+#[test]
+fn malformed_fleet_shapes_are_refused() {
+    for (fleet, says) in [
+        (json!(5), "fleet must be an object"),
+        (json!({}), "fleet.nodes is required"),
+        (json!({ "nodes": "node-a" }), "fleet.nodes must be a list"),
+        (json!({ "nodes": [3] }), "fleet.nodes[0] must be an object"),
+        (
+            json!({ "nodes": [{ "name": "n", "address": "a", "key": "k", "limits": 3 }] }),
+            "fleet.nodes[0].limits must be an object",
+        ),
+    ] {
+        let problems = problems_of(&valid(json!({ "fleet": fleet })));
+        assert!(
+            problems.iter().any(|problem| problem.contains(says)),
+            "{fleet} was not refused with {says}: {problems:?}"
+        );
+    }
+}
+
+/// A node's advertised limits are checked where they are written, and a bad
+/// one names the node rather than the top-level limits section.
+#[test]
+fn a_node_limit_that_cannot_be_trusted_is_refused_by_node() {
+    let problems = problems_of(&valid(json!({
+        "fleet": {
+            "nodes": [
+                {
+                    "name": "node-a", "address": "ssh://a.example", "key": "a-key",
+                    "limits": { "maxConcurrentTurns": 0, "allowedAttachmentHosts": ["not-a-host"] },
+                },
+            ],
+        },
+    })));
+    let said = problems.join("\n");
+    assert!(
+        said.contains("fleet.nodes[0].limits.maxConcurrentTurns"),
+        "{said}"
+    );
+    assert!(
+        said.contains("fleet.nodes[0].limits.allowedAttachmentHosts"),
+        "{said}"
     );
 }

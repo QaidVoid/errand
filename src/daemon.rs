@@ -20,7 +20,8 @@ use crate::config::live::LiveConfig;
 use crate::config::redact::redact_config;
 use crate::config::schema::defaults::IMAGE;
 use crate::config::schema::{
-    ALLOW_EVERY_USER, ChatConfig, Config, ConfigError, EgressMode, IncusConfig, SandboxBackend,
+    ALLOW_EVERY_USER, ChatConfig, Config, ConfigError, EgressMode, IncusConfig, Role,
+    SandboxBackend,
 };
 use crate::log::now_ms;
 use crate::log::{LogValue, Logger, fields};
@@ -238,8 +239,11 @@ pub fn render_startup_report(
     report: &CapabilityReport,
     inert: &[String],
     chat: Option<&ChatConfig>,
+    role: Role,
 ) -> Vec<String> {
     let mut lines = Vec::new();
+
+    lines.push(format!("ROLE: {role}"));
 
     if let Some(chat) = chat
         && chat
@@ -400,6 +404,8 @@ pub struct DaemonOptions {
     pub unavailable: Option<Unavailable>,
     /// Providers recorded as spent by a permanent quota failure.
     pub spent_accounts: crate::provider::usage::SpentAccounts,
+    /// Provider 429s reached on this host, for the registry's heartbeat.
+    pub provider429: crate::provider::usage::Provider429Counter,
     /// Restarts the daemon into its binary, or none when `!restart` is not
     /// offered.
     pub restart: Option<Restarter>,
@@ -479,6 +485,7 @@ impl Daemon {
             make_id: None,
             unavailable: options.unavailable.clone(),
             spent_accounts: options.spent_accounts.clone(),
+            provider429: options.provider429.clone(),
             operator_ids: options.operator_ids.clone(),
             memory: options.memory.clone(),
             describe_images: options.describe_images.clone(),
@@ -663,9 +670,8 @@ impl Daemon {
             .config
             .get()
             .chat
-            .operator_user_ids
-            .iter()
-            .any(|id| id == author_id)
+            .as_ref()
+            .is_some_and(|chat| chat.operator_user_ids.iter().any(|id| id == author_id))
     }
 
     /// Answers `!drain`, `!undrain`, and `!restart`, for an operator.
@@ -1991,7 +1997,12 @@ pub async fn probe_sandbox(
     log: &Logger,
 ) -> Result<CapabilityReport, StartError> {
     let report = sandbox.probe().await?;
-    for line in render_startup_report(&report, &inert_settings(config), Some(&config.chat)) {
+    for line in render_startup_report(
+        &report,
+        &inert_settings(config),
+        config.chat.as_ref(),
+        config.role,
+    ) {
         log.info(&line, &fields([]));
     }
 

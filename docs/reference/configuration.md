@@ -26,18 +26,38 @@ The fully resolved configuration the daemon runs on.
 
 | field | type | default | what it does |
 | --- | --- | --- | --- |
+| `role` | `Role` | `"combined"` | Which part of the deployment this daemon serves. `combined` is one daemon that runs sessions and, when chat is configured, the gateway, the shape existing configurations already have. `head` and `node` split the two. |
 | `projectRoot` | `string` | required | Absolute path under which every session's project directory lives. |
 | `stateDir` | `string` | required | Where per-session state directories are created on the host.  Neither this nor `projectRoot` may sit inside the other. A session may write both, and the transcript is kept beside this directory precisely so that it cannot. |
 
-## chat
+## fleet
 
-Chat connection and who may drive the bot.
+The static list of nodes a head may place sessions on.  Absent means no nodes are configured. When the section is present it must name at least one node: a head with no nodes can place nothing, and an empty list is a mistake worth naming rather than a fleet that silently refuses every session. The epoch is the operator's own account of which list is current, and is reported unchanged rather than picked by the daemon.
 
 | field | type | default | what it does |
 | --- | --- | --- | --- |
-| `token` | `string` | required | Bot token. Secret. Never enters a sandbox. At least 8 bytes, so it can be scrubbed from what is posted. |
-| `channelId` | `string` | required | The single channel the daemon serves. Everything else is ignored. |
-| `allowedUserIds` | `string[]` | required | Accounts permitted to drive sessions. Must not be empty. |
+| `nodes` | `Node[]` | required | The nodes a head may place sessions on, each with its own name.  Every name must be non-empty and unique: two entries with one name would leave placement unable to tell which node it had chosen. |
+| `epoch` | `number` | `0` | Which version of this list is authoritative.  A whole, finite count the operator advances whenever the list changes. It is reported as written and is not derived from the node states. |
+
+## fleet.nodes[]
+
+One node in the fleet, with how a head reaches and identifies it.
+
+| field | type | default | what it does |
+| --- | --- | --- | --- |
+| `name` | `string` | required | The node's name, which identifies it in placement and fleet status.  Must be non-empty and unique within the fleet. |
+| `address` | `string` | required | Where the head reaches this node, such as `ssh://node.example`.  Must be non-empty: without an address the head cannot open the link. |
+| `key` | `string` | required | The key authenticating this node to the head. Must be non-empty. |
+
+## chat
+
+Chat connection and who may drive the bot, or none when this daemon serves no chat channel and starts no gateway.  The whole section is optional. When it is present, token, channelId and allowedUserIds are all required, since a partial gateway cannot be started. Without it, answers go to the web view and forge threads.
+
+| field | type | default | what it does |
+| --- | --- | --- | --- |
+| `token` | `string` | none | Bot token. Secret. Never enters a sandbox. At least 8 bytes, so it can be scrubbed from what is posted. |
+| `channelId` | `string` | none | The single channel the daemon serves. Everything else is ignored. |
+| `allowedUserIds` | `string[]` | none | Accounts permitted to drive sessions. Must not be empty. |
 | `blockedUserIds` | `string[]` | none | Accounts refused before anything else is considered. |
 | `operatorUserIds` | `string[]` | none | Accounts that may control any session, not only their own. |
 | `startOnMention` | `boolean` | `false` | Require a message to mention the bot before it starts a session. |
@@ -229,7 +249,7 @@ How much of the agent's activity reaches the thread.
 
 ## web
 
-The local web interface.  Absent means no listener at all. The address it binds to is always checked rather than trusted. Without `login` that address is the whole access control; with it, changing anything takes a Discord login.
+The local web interface.  Absent means no listener at all. The address it binds to is always checked rather than trusted. Without `login` that address is the whole access control; with it, changing anything takes a Discord login. A `login` needs the chat section, since membership is checked through the bot there.
 
 | field | type | default | what it does |
 | --- | --- | --- | --- |

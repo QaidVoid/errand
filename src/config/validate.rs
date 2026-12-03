@@ -16,10 +16,10 @@ use crate::config::redact::MIN_SCRUBBABLE_LENGTH;
 use crate::config::route::{Placement, RoutePolicy};
 use crate::config::schema::{
     self, AgentConfig, ChatConfig, Config, ConfigError, DelegateConfig, EgressConfig, EgressMode,
-    ForgeAppConfig, ForgeConfig, ForgeKind, ForgeTrigger, IncusConfig, LimitsConfig, NetworkMode,
-    OutputConfig, PluginConfig, PolicyExtraConfig, RequestBudgetConfig, RetentionConfig,
-    SandboxBackend, SandboxConfig, ShutdownConfig, StorageConfig, StorageRoot, TimeoutsConfig,
-    WebConfig, WebLoginConfig,
+    FleetConfig, ForgeAppConfig, ForgeConfig, ForgeKind, ForgeTrigger, IncusConfig, LimitsConfig,
+    NetworkMode, NodeConfig, OutputConfig, PluginConfig, PolicyExtraConfig, RequestBudgetConfig,
+    RetentionConfig, Role, SandboxBackend, SandboxConfig, ShutdownConfig, StorageConfig,
+    StorageRoot, TimeoutsConfig, WebConfig, WebLoginConfig,
 };
 use crate::config::size::parse_size;
 use crate::config::usage::UsageShape;
@@ -27,10 +27,12 @@ use crate::config::usage::UsageShape;
 /// Variables the policy sets itself, and so refuses to take from a file.
 const SET_BY_THE_POLICY: [&str; 2] = ["PATH", "HOME"];
 
-const KNOWN_ROOT: [&str; 15] = [
+const KNOWN_ROOT: [&str; 17] = [
     // Not a setting: it is how an editor finds the schema to check the file
     // against, and refusing it would make the file uncheckable.
     "$schema",
+    "role",
+    "fleet",
     "chat",
     "agent",
     "forge",
@@ -149,6 +151,8 @@ const KNOWN_TIMEOUTS: [&str; 6] = [
     "providerConnectMs",
     "drainMs",
 ];
+const KNOWN_FLEET: [&str; 2] = ["nodes", "epoch"];
+const KNOWN_NODE: [&str; 4] = ["name", "address", "key", "limits"];
 
 /// Collects reasons so that a first run reports all of them at once.
 #[derive(Default)]
@@ -603,11 +607,108 @@ fn path_list(
     paths
 }
 
-fn validate_chat(raw: &Map<String, Value>, problems: &mut Problems) -> ChatConfig {
-    let source = section(raw, "chat");
-    reject_unknown(&source, &KNOWN_CHAT, "chat", problems);
+/// The authoritative epoch of a fleet, which must name a finite whole count.
+///
+/// Written as a JSON integer it is read exactly. A written float is accepted
+/// only when it holds a whole count that fits, so an infinity or a fraction
+/// cannot become an epoch that tells two heads they agree when they do not.
+fn fleet_epoch(source: &Map<String, Value>, problems: &mut Problems) -> u64 {
+    let Some(value) = source.get("epoch") else {
+        return schema::defaults::FLEET_EPOCH;
+    };
+    if let Some(epoch) = value.as_u64() {
+        return epoch;
+    }
+    if let Some(amount) = value.as_f64() {
+        if amount == 0.0 {
+            return 0;
+        }
+        if let Some(counted) = whole(amount) {
+            return counted;
+        }
+    }
+    problems.add(format!(
+        "fleet.epoch must be a finite whole number of at least zero and at most {}",
+        u64::MAX
+    ));
+    schema::defaults::FLEET_EPOCH
+}
 
-    let allowed = id_list(&source, "allowedUserIds", "chat", problems);
+/// The fleet a head places sessions on, or none when the file names none.
+///
+/// A section that is present must name at least one node, and every node must
+/// carry a name, an address and a key that can be used: an entry that cannot
+/// identify or reach a node would leave placement choosing nothing. Names are
+/// unique because status and placement both speak of a node by its name.
+fn validate_fleet(raw: &Map<String, Value>, problems: &mut Problems) -> Option<FleetConfig> {
+    let value = raw.get("fleet")?;
+    let Some(source) = value.as_object() else {
+        problems.add("fleet must be an object with nodes and epoch");
+        return None;
+    };
+    reject_unknown(source, &KNOWN_FLEET, "fleet", problems);
+
+    let epoch = fleet_epoch(source, problems);
+    let mut nodes = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    match source.get("nodes") {
+        None => problems.add("fleet.nodes is required and must be a non-empty list of nodes"),
+        Some(Value::Array(entries)) => {
+            for (index, entry) in entries.iter().enumerate() {
+                let place = format!("fleet.nodes[{index}]");
+                let Some(fields) = entry.as_object() else {
+                    problems.add(format!("{place} must be an object naming a node"));
+                    continue;
+                };
+                reject_unknown(fields, &KNOWN_NODE, &place, problems);
+                let name = required_string(fields, "name", &place, problems);
+                if !name.is_empty() && !names.insert(name.clone()) {
+                    problems.add(format!(
+                        "fleet.nodes.{name} repeats a node name; every node needs its own name"
+                    ));
+                }
+                if fields
+                    .get("limits")
+                    .is_some_and(|limits| !limits.is_object())
+                {
+                    problems.add(format!(
+                        "{place}.limits must be an object of advertised limits"
+                    ));
+                }
+                nodes.push(NodeConfig {
+                    name,
+                    address: required_string(fields, "address", &place, problems),
+                    key: required_string(fields, "key", &place, problems),
+                    limits: limits_from(
+                        &section(fields, "limits"),
+                        &format!("{place}.limits"),
+                        problems,
+                    ),
+                });
+            }
+            if entries.is_empty() {
+                problems.add("fleet.nodes is empty; a fleet must name at least one node");
+            }
+        }
+        Some(_) => problems.add("fleet.nodes must be a list of nodes"),
+    }
+
+    Some(FleetConfig { nodes, epoch })
+}
+
+/// The chat section, or none when the file names none.
+///
+/// A file without chat serves no gateway. A file that names one is held to
+/// every rule the channel needs, since a partial gateway cannot be started.
+fn validate_chat(raw: &Map<String, Value>, problems: &mut Problems) -> Option<ChatConfig> {
+    let value = raw.get("chat")?;
+    let Some(source) = value.as_object() else {
+        problems.add("chat must be an object with token, channelId and allowedUserIds");
+        return None;
+    };
+    reject_unknown(source, &KNOWN_CHAT, "chat", problems);
+
+    let allowed = id_list(source, "allowedUserIds", "chat", problems);
     if allowed.is_empty() {
         problems.add(
             "chat.allowedUserIds is required and must list at least one account; there is no \
@@ -615,28 +716,28 @@ fn validate_chat(raw: &Map<String, Value>, problems: &mut Problems) -> ChatConfi
         );
     }
 
-    ChatConfig {
-        token: required_token(&source, "chat", problems),
-        channel_id: required_string(&source, "channelId", "chat", problems),
+    Some(ChatConfig {
+        token: required_token(source, "chat", problems),
+        channel_id: required_string(source, "channelId", "chat", problems),
         allowed_user_ids: allowed,
-        blocked_user_ids: id_list(&source, "blockedUserIds", "chat", problems),
-        operator_user_ids: id_list(&source, "operatorUserIds", "chat", problems),
+        blocked_user_ids: id_list(source, "blockedUserIds", "chat", problems),
+        operator_user_ids: id_list(source, "operatorUserIds", "chat", problems),
         start_on_mention: flag(
-            &source,
+            source,
             "startOnMention",
             schema::defaults::START_ON_MENTION,
             "chat",
             problems,
         ),
-        request_budget: validate_request_budget(&source, problems),
+        request_budget: validate_request_budget(source, problems),
         identify_floor: count_or_zero(
-            &source,
+            source,
             "identifyFloor",
             schema::defaults::IDENTIFY_FLOOR,
             "chat",
             problems,
         ),
-    }
+    })
 }
 
 /// A count that may be zero to turn a guard off, and otherwise must be a
@@ -1316,7 +1417,11 @@ fn validate_aliases(
     aliases
 }
 
-fn validate_agent(raw: &Map<String, Value>, problems: &mut Problems) -> AgentConfig {
+fn validate_agent(
+    raw: &Map<String, Value>,
+    starts_sessions: bool,
+    problems: &mut Problems,
+) -> AgentConfig {
     let source = section(raw, "agent");
     reject_unknown(&source, &KNOWN_AGENT, "agent", problems);
 
@@ -1385,10 +1490,13 @@ fn validate_agent(raw: &Map<String, Value>, problems: &mut Problems) -> AgentCon
             )
         });
     }
-    // Only the one a session starts on has to be reachable. Another may be
-    // described without a credential: the agent is given the description and
-    // no route, which is the operator's business rather than a refusal.
-    if !agent.provider.is_empty()
+    // A head starts no session and holds no key, so the provider it names is
+    // only a definition to pass on. A daemon that starts sessions needs the
+    // provider it starts on to be reachable. Another may be described without
+    // a credential: the agent is given the description and no route, which is
+    // the operator's business rather than a refusal.
+    if starts_sessions
+        && !agent.provider.is_empty()
         && agent.providers.contains_key(&agent.provider)
         && !agent.is_extension_provider(&agent.provider)
         && agent.credential_of(&agent.provider).is_none()
@@ -2257,6 +2365,16 @@ fn validate_web(raw: &Map<String, Value>, problems: &mut Problems) -> Option<Web
         login: validate_web_login(&source, problems),
     };
 
+    // The login checks a visitor's membership through the bot in the served
+    // channel. Without chat there is neither a guild nor a bot client, so
+    // that check could never let anybody in.
+    if web.login.is_some() && !raw.contains_key("chat") {
+        problems.add(
+            "web.login needs chat: a visitor's membership is checked through the bot in the \
+             served channel; set chat, or remove web.login and use the interface without a login",
+        );
+    }
+
     // The bind check cannot see a tunnel: what arrives through one comes from
     // loopback like everything else. A public address is the operator saying
     // there is one, and without a login everyone who reaches it would act as
@@ -2288,42 +2406,47 @@ fn validate_web_login(
 
 fn validate_limits(raw: &Map<String, Value>, problems: &mut Problems) -> LimitsConfig {
     let source = section(raw, "limits");
-    reject_unknown(&source, &KNOWN_LIMITS, "limits", problems);
+    limits_from(&source, "limits", problems)
+}
+
+/// Reads one advertised limit object, named by `place` in any refusal.
+fn limits_from(source: &Map<String, Value>, place: &str, problems: &mut Problems) -> LimitsConfig {
+    reject_unknown(source, &KNOWN_LIMITS, place, problems);
 
     LimitsConfig {
         max_concurrent_turns: positive_as(
-            &source,
+            source,
             "maxConcurrentTurns",
             schema::defaults::MAX_CONCURRENT_TURNS,
-            "limits",
+            place,
             problems,
         ),
         max_live_sessions: positive_as(
-            &source,
+            source,
             "maxLiveSessions",
             schema::defaults::MAX_LIVE_SESSIONS,
-            "limits",
+            place,
             problems,
         ),
         max_queue_length: positive_as(
-            &source,
+            source,
             "maxQueueLength",
             schema::defaults::MAX_QUEUE_LENGTH,
-            "limits",
+            place,
             problems,
         ),
         max_queue_wait_ms: positive_as(
-            &source,
+            source,
             "maxQueueWaitMs",
             schema::defaults::MAX_QUEUE_WAIT_MS,
-            "limits",
+            place,
             problems,
         ),
         allowed_attachment_hosts: host_list(
-            &source,
+            source,
             "allowedAttachmentHosts",
             &schema::defaults::ALLOWED_ATTACHMENT_HOSTS,
-            "limits",
+            place,
             problems,
         ),
     }
@@ -2683,6 +2806,72 @@ pub fn forge_deprecations(parsed: &Value) -> Vec<String> {
     ]
 }
 
+/// Whether this daemon starts sessions. Only a head gives the session
+/// runtime up.
+fn starts_sessions(role: Role) -> bool {
+    role != Role::Head
+}
+
+/// Checks the coupling between the role and the chat and credential sections.
+///
+/// Called after each section is read so a file that violates several rules
+/// reports all of them in one pass. A head holds chat but no provider key;
+/// a node holds a provider key but no chat. A file that omits the role keeps
+/// the combined shape it always had, so nothing is checked for it.
+fn validate_role(
+    raw: &Map<String, Value>,
+    role: Role,
+    agent: &AgentConfig,
+    problems: &mut Problems,
+) {
+    match role {
+        Role::Combined => {}
+        Role::Head => {
+            if !raw.contains_key("chat") {
+                problems.add(
+                    "config.role is head, which requires chat: add chat, or set config.role to \
+                     node and leave chat out",
+                );
+            }
+            if let Some(providers) = raw
+                .get("agent")
+                .and_then(Value::as_object)
+                .and_then(|agent| agent.get("providers"))
+                .and_then(Value::as_object)
+            {
+                for (name, definition) in providers {
+                    if definition.get("credential").is_some() {
+                        problems.add(format!(
+                            "config.role is head, which refuses \
+                             agent.providers.{name}.credential: remove the credential, set \
+                             config.role to node and keep it there, or set config.role to \
+                             combined to run chat and sessions in one daemon"
+                        ));
+                    }
+                }
+            }
+        }
+        Role::Node => {
+            if raw.contains_key("chat") {
+                problems.add(
+                    "config.role is node, which refuses chat: remove chat, or set config.role to \
+                     head and keep it there",
+                );
+            }
+            if !agent
+                .providers
+                .values()
+                .any(|definition| definition.get("credential").is_some())
+            {
+                problems.add(
+                    "config.role is node, which requires a provider credential: add one under \
+                     agent.providers.<name>.credential, or set config.role to head",
+                );
+            }
+        }
+    }
+}
+
 /// Validates a parsed configuration file.
 ///
 /// Returns a [`ConfigError`] carrying every problem found, so that a first run
@@ -2696,8 +2885,18 @@ pub fn validate_config(parsed: &Value) -> Result<Config, ConfigError> {
     };
     reject_unknown(raw, &KNOWN_ROOT, "config", &mut problems);
 
+    let role = one_of(
+        raw,
+        "role",
+        parse_role,
+        "combined, head, node",
+        Role::default(),
+        "config",
+        &mut problems,
+    );
+    let fleet = validate_fleet(raw, &mut problems);
     let chat = validate_chat(raw, &mut problems);
-    let agent = validate_agent(raw, &mut problems);
+    let agent = validate_agent(raw, starts_sessions(role), &mut problems);
     let forge = validate_forge(raw, &mut problems);
     let project_root = directory(raw, "projectRoot", &mut problems);
     let state_dir = directory(raw, "stateDir", &mut problems);
@@ -2709,6 +2908,8 @@ pub fn validate_config(parsed: &Value) -> Result<Config, ConfigError> {
     let limits = validate_limits(raw, &mut problems);
     let timeouts = validate_timeouts(raw, &mut problems);
     let retention = validate_retention(raw, &mut problems);
+
+    validate_role(raw, role, &agent, &mut problems);
 
     // Asked once both sections are read, since the name is the operator's own.
     // Shadowing it would authenticate the agent with whatever was set here.
@@ -2763,6 +2964,8 @@ pub fn validate_config(parsed: &Value) -> Result<Config, ConfigError> {
 
     if problems.found.is_empty() {
         Ok(Config {
+            role,
+            fleet,
             chat,
             agent,
             forge,
@@ -2817,6 +3020,15 @@ fn is_egress_host(value: &str) -> bool {
         count += 1;
     }
     count >= 2
+}
+
+fn parse_role(value: &str) -> Option<Role> {
+    match value {
+        "combined" => Some(Role::Combined),
+        "head" => Some(Role::Head),
+        "node" => Some(Role::Node),
+        _ => None,
+    }
 }
 
 fn parse_backend(value: &str) -> Option<SandboxBackend> {
