@@ -1,6 +1,51 @@
 # Changelog
 
 What changed in each release, from the commit messages.
+## [0.5.2] - 2026-12-03
+
+
+### Features
+- (agent) Surface spent provider quotas instead of retrying ([#160](https://github.com/QaidVoid/errand/pull/160)) ([58961d7](https://github.com/QaidVoid/errand/commit/58961d703c3d7149303c2cd8015cb14afb21d019))
+- (broker) Carry a provider key in any header ([#157](https://github.com/QaidVoid/errand/pull/157)) ([60f99c2](https://github.com/QaidVoid/errand/commit/60f99c244354d08973341d4461698e604a1dd2f9))
+- (chat) Add a daemon-wide chat request budget ([#162](https://github.com/QaidVoid/errand/pull/162)) ([339b17b](https://github.com/QaidVoid/errand/commit/339b17bd4f5c3624d26df310750fe9dfa51700aa))
+- (collect) Report skipped roots and audit missing paths ([0484bb6](https://github.com/QaidVoid/errand/commit/0484bb67321316f536f8d478339747b460126f8d))
+- (collect) Clean brokers and scan every state root ([d81357b](https://github.com/QaidVoid/errand/commit/d81357b954c376f626af98a4259a2e6d7b7fa589))
+- (collect) Collect cold sessions from their record paths ([cb99eda](https://github.com/QaidVoid/errand/commit/cb99edaa9fed9f0a4772ec445441607f22bd5e86))
+- (collect) Thread the storage plan through sweeps ([c4f74b5](https://github.com/QaidVoid/errand/commit/c4f74b5f03062acf33be6dfcbf87058ee52c0210))
+- (config) Add storage configuration and reference ([7716276](https://github.com/QaidVoid/errand/commit/7716276e5141239b754d667a6a363ac3181f1aa5))
+- (daemon) Keep credentials out of same-uid processes ([#159](https://github.com/QaidVoid/errand/pull/159)) ([9be7c7b](https://github.com/QaidVoid/errand/commit/9be7c7b31d59e446972195604866dce86c096dc1))
+- (fleet) Place sessions on nodes over one link per node ([#169](https://github.com/QaidVoid/errand/pull/169)) ([7be3c4f](https://github.com/QaidVoid/errand/commit/7be3c4f8b77faa5fe899fcf2d85cf01bded9252b))
+- (forge) Persist the poll cursor and poll conditionally ([#164](https://github.com/QaidVoid/errand/pull/164)) ([6852f7a](https://github.com/QaidVoid/errand/commit/6852f7a928b9690d0a4ce56bb6298c222d7a3164))
+- (gateway) Guard the identify budget at startup ([#163](https://github.com/QaidVoid/errand/pull/163)) ([5d84304](https://github.com/QaidVoid/errand/commit/5d84304a29388de8a9444e9b4b0fde2c41a72ed0))
+- (incus) Mount every available root in the cleanup guest ([62a3181](https://github.com/QaidVoid/errand/commit/62a3181d5b4681804daf8a0b4978917c54648288))
+- (incus) Probe every root and check broker socket paths ([4288119](https://github.com/QaidVoid/errand/commit/4288119cb2de7d4589e3909fb3d075d99090e920))
+- (node) Lay the groundwork for head and node roles ([#166](https://github.com/QaidVoid/errand/pull/166)) ([5e5bdf3](https://github.com/QaidVoid/errand/commit/5e5bdf3bd8629d02cabbb127b6a6117d0ad04a51))
+- (sandbox) Label sandboxes by owning deployment ([#168](https://github.com/QaidVoid/errand/pull/168)) ([f0aa31e](https://github.com/QaidVoid/errand/commit/f0aa31ed77446124e4c1f8bffc353de7a7b7ba19))
+- (sandbox) Probe bailey with the launch isolation flags ([#158](https://github.com/QaidVoid/errand/pull/158)) ([b15d911](https://github.com/QaidVoid/errand/commit/b15d911444900c08302e9996e710e8695a797cd7))
+- (serve) Report root changes that need a restart ([f463d0c](https://github.com/QaidVoid/errand/commit/f463d0c757b710ce9b0b875d1b9a2190b474959b))
+- (session) Keep the head link view enqueue-only ([#167](https://github.com/QaidVoid/errand/pull/167)) ([d91de7d](https://github.com/QaidVoid/errand/commit/d91de7d755c743d6a7c6551d6b48bd639bfe40f0))
+- (session) Add a sequenced session event log ([#165](https://github.com/QaidVoid/errand/pull/165)) ([ff08037](https://github.com/QaidVoid/errand/commit/ff08037d464dafaa127f43877d386592f47f7820))
+- (session) Fetch attachments only from service hosts ([#161](https://github.com/QaidVoid/errand/pull/161)) ([6d8b702](https://github.com/QaidVoid/errand/commit/6d8b702b9d1230515047ffbeafa1abec5fdae3e8))
+- (session) Wake for background agent results ([aa2d0e0](https://github.com/QaidVoid/errand/commit/aa2d0e0efd90c574ab224a813ef2ba137114bb72))
+- (session) Answer reads in a sleeping thread without waking it ([5da56de](https://github.com/QaidVoid/errand/commit/5da56dec486de68130894a55a44f22260ca9a406))
+- (storage) Validate a resume against the storage plan ([ca07456](https://github.com/QaidVoid/errand/commit/ca0745649b72f0d7906b7d749e03db5ee81b1cb9))
+- (storage) Select a pair when starting a session ([4b198b3](https://github.com/QaidVoid/errand/commit/4b198b33ad0869937ee311ce9508a5ce63bc46bc))
+- (storage) Wire the plan through startup ([8fe9307](https://github.com/QaidVoid/errand/commit/8fe9307e01d7b5bfd2dc49481e71f82889a15170))
+- (storage) Validate record paths ([b7b0b5c](https://github.com/QaidVoid/errand/commit/b7b0b5c1457841cf2fe5abfe441556e0dbd37b68))
+- (storage) Add the system probe and host plan ([344cb5a](https://github.com/QaidVoid/errand/commit/344cb5a25c2414803458e59bd9fdb0825453b8c7))
+- (storage) Add availability and placement ([bcb8be1](https://github.com/QaidVoid/errand/commit/bcb8be12c1ccfb6965cfccc7f4648afa22439141))
+- (storage) Add root plan and filesystem probe seam ([e9756b6](https://github.com/QaidVoid/errand/commit/e9756b633649a4e987f7034e3ca3610c4f4173aa))
+- (threads) Make remove, revive, and prune root-aware ([7ef6bb4](https://github.com/QaidVoid/errand/commit/7ef6bb4a212f6e60453971f55efd2d2c8ed25a1f))
+- (threads) Validate the revived project through the plan ([c916337](https://github.com/QaidVoid/errand/commit/c9163371a870637351dc5e1bb8932c8ab10db10c))
+
+### Fixes
+- (daemon) Wait for background agents before a restart ([4660751](https://github.com/QaidVoid/errand/commit/46607519f5943dc3420b126fd33b05aa86d25b54))
+- (session) Stop when disk use cannot be measured ([df2a44f](https://github.com/QaidVoid/errand/commit/df2a44f48e9370cce4a7eec1884aa0c42c497faf))
+
+### Tests
+- (config) Add storage validation matrix ([f99c943](https://github.com/QaidVoid/errand/commit/f99c943ab1022ab9ea1a741ab2bd90d6ba9d8868))
+- (incus) Pin launch devices to the selected pair ([c5f9364](https://github.com/QaidVoid/errand/commit/c5f936405ca15956ad394a723ba06c4894c0c7fd))
+
 ## [0.5.1] - 2026-11-25
 
 
