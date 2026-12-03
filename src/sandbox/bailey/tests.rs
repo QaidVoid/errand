@@ -216,7 +216,109 @@ async fn a_tool_that_refuses_the_generated_policy_is_caught_at_startup() {
     );
 
     let error = sandbox.probe().await.expect_err("refused");
-    assert!(error.to_string().contains("does not accept the policy"));
+    assert!(
+        error
+            .to_string()
+            .contains("failed the --isolate policy probe"),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("unknown key: resources.file_max"),
+        "{error}"
+    );
+}
+
+/// A build that cannot run the isolated probe is refused once at startup,
+/// through the error the daemon turns into a refusal, rather than failing
+/// every session at launch.
+#[tokio::test]
+async fn startup_probe_refuses_bad_build() {
+    let root = TempDir::new().expect("a temporary directory");
+    let mut answers = BTreeMap::new();
+    answers.insert(
+        "run".to_owned(),
+        (
+            Some(1),
+            None,
+            Some("the isolated build cannot apply a policy".to_owned()),
+        ),
+    );
+    let (run, calls) = fake_run(answers);
+    let sandbox = bailey_with(
+        &config(),
+        &root.path().to_string_lossy(),
+        run,
+        BaileyOptions {
+            lookup: Some(Arc::new(fake_agent)),
+            kage: Some(fake_kage(0, INSTALLED_JSON).0),
+            ..BaileyOptions::default()
+        },
+    );
+
+    let error = sandbox
+        .probe()
+        .await
+        .expect_err("a bad isolated build is refused at startup");
+    assert!(
+        error
+            .to_string()
+            .contains("failed the --isolate policy probe"),
+        "{error}"
+    );
+
+    let policy = root
+        .path()
+        .join("probe/shape.toml")
+        .to_string_lossy()
+        .into_owned();
+    let expected: Vec<String> = [
+        "run",
+        "--isolate",
+        "--config",
+        policy.as_str(),
+        "--profile",
+        "ai-agent",
+        "--quiet",
+        "--",
+        "true",
+    ]
+    .iter()
+    .map(|part| (*part).to_owned())
+    .collect();
+    assert!(
+        calls.lock().unwrap().contains(&expected),
+        "the failed call was not the isolated probe"
+    );
+
+    let backend = crate::sandbox::Backend::Bailey(Arc::new(sandbox));
+    let daemon_config = crate::config::validate::validate_config(&serde_json::json!({
+        "chat": {
+            "token": "a.token.value",
+            "channelId": "chan",
+            "allowedUserIds": ["owner"],
+        },
+        "agent": {
+            "provider": "anthropic",
+            "providers": {
+                "anthropic": {
+                    "credentialName": "ANTHROPIC_API_KEY",
+                    "credential": "secret",
+                },
+            },
+        },
+        "projectRoot": root.path().join("projects").to_string_lossy().into_owned(),
+        "stateDir": root.path().join("state").to_string_lossy().into_owned(),
+    }))
+    .expect("a valid daemon configuration");
+    let refused = crate::daemon::probe_sandbox(&backend, &daemon_config, &silent())
+        .await
+        .expect_err("the daemon refuses to start");
+    assert!(
+        matches!(refused, crate::daemon::StartError::Unavailable(_)),
+        "{refused}"
+    );
 }
 
 #[tokio::test]
@@ -239,6 +341,291 @@ async fn the_probe_writes_its_policy_under_the_daemons_state_not_the_project() {
         .map(|call| call[1].clone())
         .unwrap_or_default();
     assert!(trusted.contains(&root.path().to_string_lossy().to_string()));
+}
+
+/// The startup probe must answer for the same isolated build every launch
+/// relies on, rather than a looser run that a broken build could pass.
+#[tokio::test]
+async fn the_startup_probe_uses_the_isolated_launch_argv() {
+    let root = TempDir::new().expect("a temporary directory");
+    let mut config = config();
+    config.egress_ports = vec![8443];
+    let (run, calls) = fake_run(BTreeMap::new());
+    let sandbox = bailey_with(
+        &config,
+        &root.path().to_string_lossy(),
+        run,
+        BaileyOptions::default(),
+    );
+
+    let _ = sandbox.probe().await;
+
+    let policy = root
+        .path()
+        .join("probe")
+        .join("shape.toml")
+        .to_string_lossy()
+        .into_owned();
+    let expected = vec![
+        "run".to_owned(),
+        "--isolate".to_owned(),
+        "--config".to_owned(),
+        policy.clone(),
+        "--profile".to_owned(),
+        "ai-agent".to_owned(),
+        "--quiet".to_owned(),
+        "--".to_owned(),
+        "true".to_owned(),
+    ];
+    let taken = calls.lock().unwrap();
+    assert!(
+        taken.contains(&expected),
+        "the isolated probe argv was not run: {taken:?}"
+    );
+
+    let written = std::fs::read_to_string(&policy).expect("the probe policy");
+    assert!(
+        written.contains("egress_allow = [{ host = \"*\", port = 8443 }]"),
+        "{written}"
+    );
+    assert!(
+        !written.contains("egress_allow = [{ host = \"*\", port = 443 }]"),
+        "{written}"
+    );
+    assert!(
+        written.contains(&format!("file_max = \"{}\"", defaults::FILE_MAX)),
+        "{written}"
+    );
+    assert!(written.contains("tmp_size = \"2g\""), "{written}");
+    assert!(written.contains("shm_size = \"1g\""), "{written}");
+}
+
+/// An offline session reaches no provider, so the probe cannot use the agent
+/// profile that opens egress. A looser probe would accept a build the session
+/// cannot actually run.
+#[tokio::test]
+async fn the_startup_probe_uses_the_offline_profile_when_the_network_is_off() {
+    let root = TempDir::new().expect("a temporary directory");
+    let mut config = config();
+    config.network = NetworkMode::None;
+    let (run, calls) = fake_run(BTreeMap::new());
+    let sandbox = bailey_with(
+        &config,
+        &root.path().to_string_lossy(),
+        run,
+        BaileyOptions::default(),
+    );
+
+    let _ = sandbox.probe().await;
+
+    let policy = root
+        .path()
+        .join("probe")
+        .join("shape.toml")
+        .to_string_lossy()
+        .into_owned();
+    let expected = vec![
+        "run".to_owned(),
+        "--isolate".to_owned(),
+        "--config".to_owned(),
+        policy.clone(),
+        "--profile".to_owned(),
+        "untrusted".to_owned(),
+        "--quiet".to_owned(),
+        "--".to_owned(),
+        "true".to_owned(),
+    ];
+    let taken = calls.lock().unwrap();
+    assert!(
+        taken.contains(&expected),
+        "the offline probe argv was not run: {taken:?}"
+    );
+
+    let written = std::fs::read_to_string(&policy).expect("the probe policy");
+    assert!(!written.contains("egress_allow"), "{written}");
+}
+
+/// A failed isolated probe names the program on its own, the path PATH
+/// resolved it to, the first version line and the first error line. Doctor
+/// passed, so the refusal must not call the tool missing or blame doctor,
+/// and a libc hint must wait for the version output to name one.
+#[tokio::test]
+async fn refusal_names_binary_and_error() {
+    let root = TempDir::new().expect("a temporary directory");
+    let mut answers = BTreeMap::new();
+    answers.insert(
+        "--version".to_owned(),
+        (
+            Some(0),
+            Some(
+                "bailey 0.2.3, built for x86_64-unknown-linux-gnu\n\
+                 a trailing line from the build metadata"
+                    .to_owned(),
+            ),
+            None,
+        ),
+    );
+    answers.insert(
+        "run".to_owned(),
+        (
+            Some(3),
+            None,
+            Some("error: isolation unavailable\nsecond line".to_owned()),
+        ),
+    );
+    let (run, calls) = fake_run(answers);
+    let lookup: crate::sandbox::runtime::Lookup =
+        Arc::new(|name| (name == "bailey").then(|| "/usr/local/bin/bailey".to_owned()));
+    let sandbox = bailey_with(
+        &config(),
+        &root.path().to_string_lossy(),
+        run,
+        BaileyOptions {
+            lookup: Some(lookup),
+            ..BaileyOptions::default()
+        },
+    );
+
+    let error = sandbox
+        .probe()
+        .await
+        .expect_err("a bad isolated build is refused at startup")
+        .to_string();
+
+    let probe_line = error
+        .lines()
+        .find(|line| line.contains("--isolate"))
+        .expect("the isolated probe refusal");
+    assert!(
+        probe_line.split_whitespace().any(|word| word == "bailey"),
+        "the refusal does not name bailey on its own: {error}"
+    );
+    assert!(probe_line.contains("/usr/local/bin/bailey"), "{error}");
+    assert!(
+        error.contains(
+            "bailey --version answered: bailey 0.2.3, built for x86_64-unknown-linux-gnu"
+        ),
+        "{error}"
+    );
+    assert!(
+        !error.contains("a trailing line from the build metadata"),
+        "{error}"
+    );
+    assert!(error.contains("error: isolation unavailable"), "{error}");
+    assert!(!error.contains("second line"), "{error}");
+    assert!(error.contains("--isolate"), "{error}");
+    assert!(!error.contains("not installed"), "{error}");
+    assert!(!error.contains("doctor failed"), "{error}");
+    assert!(!error.contains("use a glibc build"), "{error}");
+    assert!(!error.contains("musl"), "{error}");
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call[0] == "--version")
+            .count(),
+        1
+    );
+}
+
+/// When the version output names musl itself, the refusal points at a glibc
+/// asset. A version string that only looks old must not trigger that hint.
+#[tokio::test]
+async fn a_libc_hint_waits_for_the_version_output_to_name_it() {
+    let root = TempDir::new().expect("a temporary directory");
+    for (version, named) in [
+        ("bailey 0.2.3 (x86_64-unknown-linux-musl)", true),
+        ("bailey 0.2.3 (x86_64-unknown-linux-gnu)", false),
+    ] {
+        let mut answers = BTreeMap::new();
+        answers.insert(
+            "--version".to_owned(),
+            (Some(0), Some(version.to_owned()), None),
+        );
+        answers.insert(
+            "run".to_owned(),
+            (Some(1), None, Some("bad build".to_owned())),
+        );
+        let (run, _calls) = fake_run(answers);
+        let sandbox = bailey_with(
+            &config(),
+            &root.path().to_string_lossy(),
+            run,
+            BaileyOptions::default(),
+        );
+
+        let error = sandbox
+            .probe()
+            .await
+            .expect_err("a bad isolated build is refused at startup")
+            .to_string();
+
+        assert_eq!(error.contains("glibc"), named, "{error}");
+    }
+}
+
+/// The probe grants the installed agent, not an empty runtime. A build that
+/// cannot grant it would otherwise pass startup and fail every launch.
+#[tokio::test]
+async fn the_probe_policy_grants_the_real_agent_runtime() {
+    let root = TempDir::new().expect("a temporary directory");
+    let (run, _calls) = fake_run(BTreeMap::new());
+    let sandbox = bailey_with(
+        &config(),
+        &root.path().to_string_lossy(),
+        run,
+        BaileyOptions {
+            lookup: Some(Arc::new(fake_agent)),
+            ..BaileyOptions::default()
+        },
+    );
+
+    let _ = sandbox.probe().await;
+
+    let written =
+        std::fs::read_to_string(root.path().join("probe/shape.toml")).expect("the probe policy");
+    let read = written
+        .lines()
+        .find(|line| line.starts_with("read = ["))
+        .expect("a read grant");
+    assert!(
+        read.contains("\"/usr/local/bin\""),
+        "the resolved agent directory is not granted: {read}"
+    );
+    let execute = written
+        .lines()
+        .find(|line| line.starts_with("execute = ["))
+        .expect("an execute grant");
+    assert!(
+        execute.contains("\"/usr/local/bin\""),
+        "the resolved agent directory cannot be executed: {execute}"
+    );
+}
+
+/// The per-launch check runs the same isolated command as the startup probe.
+#[tokio::test]
+async fn the_per_launch_check_uses_the_same_isolated_argv() {
+    let (run, calls) = fake_run(BTreeMap::new());
+    let sandbox = bailey_with(&config(), "/state", run, BaileyOptions::default());
+
+    sandbox
+        .verify_policy_applies(NetworkMode::Restricted, "/state/s-1/policy.toml")
+        .await
+        .expect("an applying policy");
+
+    let expected = vec![
+        "run".to_owned(),
+        "--isolate".to_owned(),
+        "--config".to_owned(),
+        "/state/s-1/policy.toml".to_owned(),
+        "--profile".to_owned(),
+        "ai-agent".to_owned(),
+        "--quiet".to_owned(),
+        "--".to_owned(),
+        "true".to_owned(),
+    ];
+    assert_eq!(*calls.lock().unwrap(), [expected]);
 }
 
 #[test]

@@ -86,6 +86,8 @@ so they answer even in a thread whose session has ended without waking it.
 | 3 | The backend cannot enforce a guarantee the configuration demands. | No |
 | 4 | Another daemon already holds this state directory. | No |
 
+A sandbox backend that fails its startup isolation probe is refused with exit 2, and the refusal names the binary and the failing flag, such as bailey and `--isolate`.
+
 Both definitions restart on 1 and not on 2, 3, or 4, since restarting would
 only repeat the same refusal. Code 4 prevents two daemons on one bot token from
 both answering every message. A lock left by a process that is gone is taken
