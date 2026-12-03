@@ -720,7 +720,11 @@ impl StartPacer for StartGate {
         let delay = {
             let mut claimed = self.state.lock().expect("the start gate lock");
             let at = (self.now)();
-            let earliest = claimed.map_or(at, |last| last.checked_add(self.interval).unwrap_or(at));
+            // A claim from long ago must not let a burst through: the next
+            // start is never earlier than now.
+            let earliest = claimed
+                .and_then(|last| last.checked_add(self.interval))
+                .map_or(at, |next| next.max(at));
             let delay = earliest.saturating_duration_since(at);
             *claimed = Some(earliest);
             delay

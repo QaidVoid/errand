@@ -160,6 +160,7 @@ fn chat_request_budget_refuses_non_positive_or_non_finite_amounts() {
         ("burst", json!(null)),
         ("startRate", json!(-2.5)),
         ("startRate", json!("5")),
+        ("startRate", json!(1e-300)),
         ("invalidRequestThreshold", json!(0)),
         ("invalidRequestThreshold", json!(-1)),
         ("invalidRequestThreshold", json!(2.5)),

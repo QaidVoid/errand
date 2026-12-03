@@ -92,6 +92,8 @@ pub struct RequestBudgetConfig {
     pub burst: f64,
     /// Sends per second allowed while sessions start, before the sustained
     /// rate applies.
+    ///
+    /// Must be at least one start a day, 1/86400.
     pub start_rate: f64,
     /// How many 401, 403 or 429 responses on one route in ten minutes are
     /// enough to stop sending there. Sending stops at 80 percent of this

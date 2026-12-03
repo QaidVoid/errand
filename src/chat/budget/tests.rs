@@ -409,6 +409,35 @@ fn cancelling_a_thread_head_promotes_the_next_send_of_that_thread() {
     assert_eq!(budget.complete_sequence(second), Some(BudgetClass::Typing));
 }
 
+/// A quiet spell does not bank starts: after it, the first start goes at
+/// once and the next still waits a full interval.
+#[test]
+fn a_burst_after_an_idle_spell_is_still_paced() {
+    let clock = FakeClock::new();
+    let harness = GateHarness::new(4.0, &clock);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a test runtime");
+    runtime.block_on(async {
+        let mut first = Box::pin(harness.gate.pace());
+        std::future::poll_fn(|context| first.as_mut().poll(context)).await;
+        harness.advance(Duration::from_secs(10));
+
+        let mut second = Box::pin(harness.gate.pace());
+        std::future::poll_fn(|context| second.as_mut().poll(context)).await;
+        let mut third = Box::pin(harness.gate.pace());
+        std::future::poll_fn(|context| {
+            assert!(
+                third.as_mut().poll(context).is_pending(),
+                "two starts were released at once after an idle spell"
+            );
+            Poll::Ready(())
+        })
+        .await;
+    });
+}
+
 #[test]
 fn a_burst_of_starts_is_claimed_at_the_configured_start_rate() {
     let clock = FakeClock::new();

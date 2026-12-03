@@ -668,13 +668,7 @@ fn validate_request_budget(
             "chat.requestBudget",
             problems,
         ),
-        start_rate: positive_finite(
-            section,
-            "startRate",
-            schema::defaults::CHAT_REQUEST_BUDGET_START_RATE,
-            "chat.requestBudget",
-            problems,
-        ),
+        start_rate: start_rate(section, problems),
         invalid_request_threshold: positive_as(
             section,
             "invalidRequestThreshold",
@@ -683,6 +677,29 @@ fn validate_request_budget(
             problems,
         ),
     }
+}
+
+/// The session start rate, at least one start a day.
+///
+/// The gate waits the inverse of the rate between starts, and a rate small
+/// enough makes that wait longer than any instant can hold, which would
+/// stop pacing rather than slow it.
+fn start_rate(section: &Map<String, Value>, problems: &mut Problems) -> f64 {
+    let fallback = schema::defaults::CHAT_REQUEST_BUDGET_START_RATE;
+    let rate = positive_finite(
+        section,
+        "startRate",
+        fallback,
+        "chat.requestBudget",
+        problems,
+    );
+    if rate < 1.0 / 86_400.0 {
+        problems.add(
+            "chat.requestBudget.startRate must be at least one start a day, 1/86400".to_owned(),
+        );
+        return fallback;
+    }
+    rate
 }
 
 /// A positive, finite number. JSON has no spelling for infinity or NaN, but a

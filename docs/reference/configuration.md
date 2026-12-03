@@ -50,7 +50,7 @@ The daemon's own pacing limits for the chat sends it starts.  The three amounts 
 | --- | --- | --- | --- |
 | `rate` | `number` | `40` | Sustained sends per second once the budget is running. |
 | `burst` | `number` | `80` | Sends the bucket may release at once from full. |
-| `startRate` | `number` | `5` | Sends per second allowed while sessions start, before the sustained rate applies. |
+| `startRate` | `number` | `5` | Sends per second allowed while sessions start, before the sustained rate applies.  Must be at least one start a day, 1/86400. |
 | `invalidRequestThreshold` | `number` | `200` | How many 401, 403 or 429 responses on one route in ten minutes are enough to stop sending there. Sending stops at 80 percent of this configured count. The default of 200 is deliberately conservative, not a claim about a limit the service publishes. |
 
 ## agent
