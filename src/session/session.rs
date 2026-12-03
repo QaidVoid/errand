@@ -42,7 +42,7 @@ use crate::config::size::parse_size;
 use crate::log::{LogValue, Logger, fields};
 use crate::log::{chained, now_ms};
 use crate::memory::store::MemoryStore;
-use crate::net::public_address::{NoAddress, Resolve, public_addresses};
+use crate::net::public_address::{LOOKUP_TIMEOUT, NoAddress, Resolve, public_addresses};
 use crate::provider::ask::{Endpoint, HttpSender};
 use crate::provider::discover::Catalog;
 use crate::provider::images::{Drawn, Endpoint as ImageEndpoint, image_mime};
@@ -3669,14 +3669,19 @@ async fn pinned_addresses(
     host: &str,
     resolve: Option<&Resolve>,
 ) -> Result<PinnedAddresses, String> {
-    let public = public_addresses(host, false, resolve)
-        .await
-        .map_err(|refused| match refused {
-            NoAddress::Internal => {
-                "the attachment host resolves only to host-internal addresses".to_owned()
-            }
-            NoAddress::Unresolved(why) => why,
-        })?;
+    let lookup = public_addresses(host, false, resolve);
+    let Ok(looked_up) = tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await else {
+        return Err(format!(
+            "the attachment host {host} did not resolve within {}s",
+            LOOKUP_TIMEOUT.as_secs()
+        ));
+    };
+    let public = looked_up.map_err(|refused| match refused {
+        NoAddress::Internal => {
+            "the attachment host resolves only to host-internal addresses".to_owned()
+        }
+        NoAddress::Unresolved(why) => why,
+    })?;
     let addresses = public
         .iter()
         .map(|address| {

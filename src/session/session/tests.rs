@@ -3904,6 +3904,19 @@ async fn a_private_answer_gives_the_fetch_no_address_to_pin() {
     assert!(refused.contains("host-internal"), "{refused}");
 }
 
+/// A resolver that never answers gives up after the lookup timeout, so a
+/// stalled lookup cannot hold the session that is fetching.
+#[tokio::test(start_paused = true)]
+async fn a_lookup_that_never_answers_is_given_up() {
+    let resolve: crate::net::public_address::Resolve =
+        Arc::new(|_host| Box::pin(std::future::pending()));
+    let answer = super::pinned_addresses("cdn.discordapp.com", Some(&resolve)).await;
+    let Err(refused) = answer else {
+        panic!("a lookup that never answered was pinned");
+    };
+    assert!(refused.contains("did not resolve within"), "{refused}");
+}
+
 /// A host named only in the configuration is accepted, so the fetcher uses
 /// the configured allowlist rather than the built-in defaults.
 #[tokio::test(start_paused = true)]
