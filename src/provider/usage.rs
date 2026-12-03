@@ -12,22 +12,34 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use serde_json::Value;
+
+/// How long a spent provider is passed over before it is tried again.
+///
+/// The provider's refusal names its reset in free text, which cannot be read
+/// reliably, and an operator may fix billing at any time. An hour spares
+/// every start in between from failing on its first turn, and costs one
+/// failed turn an hour while the account stays spent.
+pub const SPENT_HOLD: Duration = Duration::from_hours(1);
 
 /// Providers known to have spent their budget, with the message to show.
 ///
 /// A provider's own refusal carries a one-line message naming the reset and
 /// the action to take. Once it has been seen, further starts on that provider
-/// are refused before a sandbox opens. The provider name is the account
-/// identity: a name covers every model served through it.
+/// are refused or sent to a fallback before a sandbox opens, for
+/// [`SPENT_HOLD`]. The provider name is the account identity: a name covers
+/// every model served through it.
 ///
 /// The handle is cloneable so the daemon can both record a refusal from a
 /// session and read it when the next start is considered.
 #[derive(Clone, Default)]
 pub struct SpentAccounts {
-    /// By provider name, the refusal to repeat for a start on that provider.
-    spent: Arc<Mutex<HashMap<String, String>>>,
+    /// By provider name, the refusal to repeat and when it was seen.
+    spent: Arc<Mutex<HashMap<String, (String, Instant)>>>,
 }
 
 impl SpentAccounts {
@@ -39,16 +51,19 @@ impl SpentAccounts {
         self.spent
             .lock()
             .expect("the spent accounts lock")
-            .insert(provider.to_owned(), message);
+            .insert(provider.to_owned(), (message, Instant::now()));
     }
 
-    /// The refusal recorded for `provider`, or nothing when it is not spent.
+    /// The refusal recorded for `provider`, or nothing when it is not spent
+    /// or was recorded longer than [`SPENT_HOLD`] ago.
     pub fn is_spent(&self, provider: &str) -> Option<String> {
-        self.spent
-            .lock()
-            .expect("the spent accounts lock")
-            .get(provider)
-            .cloned()
+        let mut spent = self.spent.lock().expect("the spent accounts lock");
+        let (message, at) = spent.get(provider)?;
+        if at.elapsed() < SPENT_HOLD {
+            return Some(message.clone());
+        }
+        spent.remove(provider);
+        None
     }
 }
 

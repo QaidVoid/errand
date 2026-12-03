@@ -673,9 +673,6 @@ impl SessionManager {
             .and_then(|chosen| chosen.provider.clone())
             .unwrap_or_else(|| default_provider.clone());
         let mut fell_back = None;
-        if let Some(spent) = self.options.spent_accounts.is_spent(&provider_for_window) {
-            return self.refused(spent);
-        }
         if let Some(spent) = self.unavailable(&provider_for_window).await {
             let Some(fallback) = self.fallback().await else {
                 return self.refused(spent);

@@ -38,6 +38,19 @@ fn each_provider_is_spent_on_its_own_and_the_latest_message_wins() {
     assert_eq!(accounts.is_spent("meta"), Some("meta is spent".to_owned()));
 }
 
+/// A spent provider is tried again once the hold has passed, so an account
+/// whose billing was fixed does not wait for a restart.
+#[tokio::test(start_paused = true)]
+async fn a_spent_account_is_tried_again_after_the_hold() {
+    let accounts = SpentAccounts::default();
+    accounts.mark("anthropic", "spent".to_owned());
+
+    tokio::time::advance(super::SPENT_HOLD.saturating_sub(std::time::Duration::from_secs(1))).await;
+    assert_eq!(accounts.is_spent("anthropic"), Some("spent".to_owned()));
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    assert_eq!(accounts.is_spent("anthropic"), None);
+}
+
 fn window(provider: &str, percentage: f64, relative: Option<&str>) -> Window {
     Window {
         provider: provider.to_owned(),

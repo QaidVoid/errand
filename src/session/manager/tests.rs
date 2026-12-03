@@ -2771,11 +2771,11 @@ async fn a_spent_window_falls_back_to_the_first_model_with_room() {
     .await;
 }
 
-/// A provider a session has reported as permanently spent refuses the next
-/// start with that same message, even when a fallback is configured. A
-/// different provider still starts, since the spent account names one.
+/// A spent account sends a new session to the configured fallback, as a
+/// spent usage window does. With no fallback it is refused with the
+/// provider's own message, before a sandbox starts.
 #[tokio::test(start_paused = true)]
-async fn a_spent_account_refuses_without_falling_back() {
+async fn a_spent_account_falls_back_or_refuses() {
     let overrides = json!({
         "agent": {
             "provider": "anthropic",
@@ -2786,40 +2786,34 @@ async fn a_spent_account_refuses_without_falling_back() {
             "fallback": ["meta/muse"],
         },
     });
+    let refusal = "anthropic has spent its budget, so this prompt cannot run; check billing. resets in 2 hours";
 
     with_manager_options(&overrides, None, |harness| {
         Box::pin(async move {
-            let refusal = "anthropic has spent its budget, so this prompt cannot run; check billing. resets in 2 hours";
-            harness
-                .spent_accounts
-                .mark("anthropic", refusal.to_owned());
+            harness.spent_accounts.mark("anthropic", refusal.to_owned());
 
-            let outcome = harness.manager.start(message("just go", "m1")).await;
-            assert_eq!(refused_reason(&outcome), refusal);
-            assert!(harness.sandbox.launched.lock().unwrap().is_empty());
-        })
-    })
-    .await;
-
-    with_manager_options(&overrides, None, |harness| {
-        Box::pin(async move {
-            harness.spent_accounts.mark(
-                "anthropic",
-                "anthropic has spent its budget; check billing".to_owned(),
-            );
-
-            let started = harness
-                .manager
-                .start(message("--model meta/muse just go", "m1"))
-                .await;
+            let started = harness.manager.start(message("just go", "m1")).await;
             assert!(
                 started.is_started(),
-                "a different provider was turned away: {}",
+                "the fallback was not used: {}",
                 refused_reason(&started)
             );
             let launched = harness.sandbox.launched.lock().unwrap()[0].clone();
             assert_eq!(launched.provider, "meta");
             assert_eq!(launched.model.as_deref(), Some("muse"));
+        })
+    })
+    .await;
+
+    let mut alone = overrides.clone();
+    alone["agent"]["fallback"] = json!([]);
+    with_manager_options(&alone, None, |harness| {
+        Box::pin(async move {
+            harness.spent_accounts.mark("anthropic", refusal.to_owned());
+
+            let outcome = harness.manager.start(message("just go", "m1")).await;
+            assert_eq!(refused_reason(&outcome), refusal);
+            assert!(harness.sandbox.launched.lock().unwrap().is_empty());
         })
     })
     .await;
