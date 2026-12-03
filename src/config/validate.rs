@@ -722,22 +722,24 @@ fn validate_route(name: &str, definition: &Value, problems: &mut Problems) {
             }
         }
         // The media tools borrow the provider's route and always send their
-        // key as a bearer token, so a route that takes it in x-api-key alone
-        // would refuse every one of their calls. A placement derived from
-        // `kind: anthropic` is not checked here, since media on such a
-        // provider is refused for its kind already.
-        Ok(policy)
-            if brokered
-                && policy.placement == Placement::ApiKey
-                && definition.get("placement").is_some() =>
-        {
-            if let Some((entry, ..)) = MEDIA_ENTRIES
-                .iter()
-                .find(|(entry, ..)| definition.get(*entry).is_some())
+        // key as a bearer token, so a route that takes it in x-api-key or a
+        // custom header alone would refuse every one of their calls. A
+        // placement derived from `kind: anthropic` is not checked here, since
+        // media on such a provider is refused for its kind already.
+        Ok(policy) if brokered && definition.get("placement").is_some() => {
+            let takes = match &policy.placement {
+                Placement::ApiKey => Some("x-api-key".to_owned()),
+                Placement::Header(header) => Some(format!("the {header} header")),
+                Placement::Bearer | Placement::Either => None,
+            };
+            if let Some(takes) = takes
+                && let Some((entry, ..)) = MEDIA_ENTRIES
+                    .iter()
+                    .find(|(entry, ..)| definition.get(*entry).is_some())
             {
                 problems.add(format!(
                     "agent.providers.{name}.{entry} borrows this provider's brokered route, \
-                     which takes its key in x-api-key, and the {entry} tool sends it as \
+                     which takes its key in {takes}, and the {entry} tool sends it as \
                      Authorization: Bearer"
                 ));
             }

@@ -2177,6 +2177,57 @@ fn a_routes_placement_and_capabilities_are_checked_at_load() {
     ));
 }
 
+/// A custom header route on a provider carrying a media tool is refused the
+/// same way as an x-api-key one: the tool sends a bearer token the route will
+/// not accept. The refusal names the provider and the tool.
+#[test]
+fn a_custom_header_placement_is_refused_on_a_provider_with_a_media_tool() {
+    let with = |placement: &str, entry: &str| {
+        valid(json!({
+            "agent": {
+                "provider": "media-provider",
+                "providers": {
+                    "media-provider": {
+                        "credential": "secret-value",
+                        "baseUrl": "https://media.example/v1",
+                        "placement": placement,
+                        entry: { "model": "draw-1" },
+                    },
+                },
+            },
+        }))
+    };
+
+    for (entry, placement, header) in [
+        (
+            "images",
+            "header:cf-aig-authorization",
+            "the cf-aig-authorization header",
+        ),
+        (
+            "speech",
+            "header:CF-AIG-Authorization",
+            "the cf-aig-authorization header",
+        ),
+        (
+            "music",
+            "header:x-provider-key",
+            "the x-provider-key header",
+        ),
+    ] {
+        let problems = problems_of(&with(placement, entry));
+        let expected = format!(
+            "agent.providers.media-provider.{entry} borrows this provider's brokered route, \
+             which takes its key in {header}, and the {entry} tool sends it as \
+             Authorization: Bearer"
+        );
+        assert!(
+            problems.iter().any(|problem| problem == &expected),
+            "{entry}: {problems:?}"
+        );
+    }
+}
+
 /// An App is read whole: its ids as numbers, its key as an absolute path,
 /// and what each token asks for checked, so a typo is said at load rather
 /// than found as a session that cannot start.

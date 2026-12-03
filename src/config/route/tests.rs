@@ -43,6 +43,105 @@ fn placement_is_declared_or_derived_from_an_explicit_kind() {
     assert!(refused(&json!({ "placement": "cookie" })).contains("placement must be"));
 }
 
+/// A named header placement is kept as its name, in lower case, and a name
+/// written with capitals names the same header.
+#[test]
+fn a_named_header_placement_is_read_and_folded_to_lower_case() {
+    assert_eq!(
+        policy(&json!({ "placement": "header:cf-aig-authorization" })).placement,
+        Placement::Header("cf-aig-authorization".to_owned())
+    );
+    assert_eq!(
+        policy(&json!({ "placement": "header:CF-AIG-Authorization" })).placement,
+        Placement::Header("cf-aig-authorization".to_owned())
+    );
+}
+
+/// A name that is not a token, an empty one, and one that duplicates a header
+/// the broker owns are all refused, with the provider named in each message.
+#[test]
+fn an_invalid_or_reserved_header_name_is_refused() {
+    for (name, detail) in [
+        ("header:", "not a header name"),
+        ("header:x bad", "not a header name"),
+        ("header:x:bad", "not a header name"),
+        ("header:x@bad", "not a header name"),
+        ("header:authorization", "broker uses for its own"),
+        ("header:Authorization", "broker uses for its own"),
+        ("header:x-api-key", "broker uses for its own"),
+        ("header:X-API-Key", "broker uses for its own"),
+        ("header:x-http-method-override", "broker uses for its own"),
+        ("header:X-HTTP-Method-Override", "broker uses for its own"),
+        ("header:Proxy-Authorization", "broker uses for its own"),
+        ("header:Accept-Encoding", "broker uses for its own"),
+        ("header:Content-Length", "broker uses for its own"),
+        ("header:x-method-override", "broker uses for its own"),
+        ("header:x-http-method", "broker uses for its own"),
+        ("header:x-original-url", "broker uses for its own"),
+        ("header:x-rewrite-url", "broker uses for its own"),
+        ("header:proxy-authorization", "broker uses for its own"),
+        ("header:proxy-connection", "broker uses for its own"),
+        ("header:accept-encoding", "broker uses for its own"),
+        ("header:host", "broker uses for its own"),
+        ("header:content-length", "broker uses for its own"),
+        ("header:connection", "broker uses for its own"),
+        ("header:transfer-encoding", "broker uses for its own"),
+        ("header:upgrade", "broker uses for its own"),
+        ("header:keep-alive", "broker uses for its own"),
+        ("header:proxy-authenticate", "broker uses for its own"),
+        ("header:te", "broker uses for its own"),
+        ("header:trailer", "broker uses for its own"),
+    ] {
+        let problem = refused(&json!({ "placement": name }));
+        assert!(
+            problem.contains("agent.providers.p.placement") && problem.contains(detail),
+            "{name}: {problem}"
+        );
+    }
+}
+
+/// A custom header name is case-insensitive: a definition written with
+/// capitals names the same header as one written in lower case. A name the
+/// broker owns is refused with the provider's configuration path, whichever
+/// case it was written in.
+#[test]
+fn a_custom_header_name_is_case_insensitive_and_a_refusal_names_the_provider() {
+    let lower = RoutePolicy::of(
+        "gateway",
+        &json!({ "placement": "header:cf-aig-authorization" }),
+    )
+    .expect("valid")
+    .placement;
+    let upper = RoutePolicy::of(
+        "gateway",
+        &json!({ "placement": "header:CF-AIG-Authorization" }),
+    )
+    .expect("valid")
+    .placement;
+    assert_eq!(lower, upper);
+
+    let problem = RoutePolicy::of("gateway", &json!({ "placement": "header:Authorization" }))
+        .expect_err("refused")
+        .join("\n");
+    assert!(
+        problem.contains("agent.providers.gateway.placement"),
+        "{problem}"
+    );
+}
+
+/// A refusal says which provider and which field carried the bad placement.
+#[test]
+fn a_bad_header_name_is_refused_with_the_provider_named() {
+    let problem = RoutePolicy::of("custom-gateway", &json!({ "placement": "header:bad name" }))
+        .expect_err("refused")
+        .join("\n");
+    assert!(
+        problem.contains("agent.providers.custom-gateway.placement"),
+        "{problem}"
+    );
+    assert!(problem.contains("bad name"), "{problem}");
+}
+
 /// Each state of the table: nothing, `"*"`, a list, and strict only over a
 /// list. An empty list is refused rather than read as either extreme.
 #[test]

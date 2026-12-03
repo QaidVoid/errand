@@ -16,6 +16,7 @@
 //! provider is a separate, terminating path, served on this module's second
 //! listener; this file is the gate.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
@@ -96,7 +97,7 @@ pub struct Forward {
 /// Headers that concern the hop to the broker rather than the origin.
 ///
 /// The framing headers stay, because the body is relayed as it arrived.
-const PROXY_HOP_HEADERS: [&str; 6] = [
+pub const PROXY_HOP_HEADERS: [&str; 6] = [
     "connection",
     "keep-alive",
     "proxy-authorization",
@@ -196,7 +197,7 @@ pub struct ProviderUpstream {
 }
 
 /// Headers that describe one hop and must not be forwarded to the next.
-const HOP_BY_HOP: [&str; 9] = [
+pub const HOP_BY_HOP: [&str; 9] = [
     "connection",
     "keep-alive",
     "proxy-authenticate",
@@ -213,11 +214,11 @@ const HOP_BY_HOP: [&str; 9] = [
 /// An OpenAI-shaped provider reads `Authorization` instead. Which one a route
 /// uses is its placement; a route with none accepts the session's nonce in
 /// either and puts the real credential back into whichever ones it used.
-const API_KEY_HEADER: &str = "x-api-key";
+pub const API_KEY_HEADER: &str = "x-api-key";
 
 /// Headers some frameworks read as the request's real method or path, in
 /// place of the ones the route's capabilities were matched against.
-const REROUTING: [&str; 5] = [
+pub const REROUTING: [&str; 5] = [
     "x-http-method-override",
     "x-method-override",
     "x-http-method",
@@ -271,7 +272,7 @@ fn carries_proxy_credential(head: &str, expected: &str) -> bool {
 /// the route's placement names, or in either when it names none.
 ///
 /// Either form may carry a `Bearer ` prefix, as some clients add one unasked.
-fn carries_nonce(headers: &http::header::HeaderMap, nonce: &str, placement: Placement) -> bool {
+fn carries_nonce(headers: &http::header::HeaderMap, nonce: &str, placement: &Placement) -> bool {
     let nonce_of = |name: http::header::HeaderName| {
         headers
             .get(name)
@@ -290,17 +291,30 @@ fn carries_nonce(headers: &http::header::HeaderMap, nonce: &str, placement: Plac
         Placement::Either => bearer() || key(),
         Placement::Bearer => bearer(),
         Placement::ApiKey => key(),
+        Placement::Header(name) => {
+            same_secret(nonce_of(name.parse().expect("validated name")), nonce)
+        }
     }
 }
 
 /// What a session is told when its key is not where the route takes it.
-fn unauthorized(placement: Placement) -> &'static str {
+///
+/// The text names the lower-case header a chosen placement requires, so the
+/// session can put its key there on the next call. A placement that accepts
+/// either header needs no name and no allocation. A custom one is formatted
+/// with the name kept from the provider definition.
+fn unauthorized(placement: &Placement) -> Cow<'static, str> {
     match placement {
-        Placement::Either => "not this session\n",
-        Placement::Bearer => {
-            "not this session. This provider takes its key as Authorization: Bearer.\n"
+        Placement::Either => Cow::Borrowed("not this session\n"),
+        Placement::Bearer => Cow::Borrowed(
+            "not this session. This provider takes its key as Authorization: Bearer.\n",
+        ),
+        Placement::ApiKey => {
+            Cow::Borrowed("not this session. This provider takes its key in x-api-key.\n")
         }
-        Placement::ApiKey => "not this session. This provider takes its key in x-api-key.\n",
+        Placement::Header(name) => Cow::Owned(format!(
+            "not this session. This provider takes its key in {name}.\n"
+        )),
     }
 }
 
@@ -933,7 +947,7 @@ pub(crate) async fn serve_provider_request(
     );
     // The session proves itself with the nonce this broker gave it, before
     // anything about what the route allows is said.
-    let placement = route.policy.placement;
+    let placement = &route.policy.placement;
     if !carries_nonce(request.headers(), &route.nonce, placement) {
         // A refusal is the end of a request, not of a session that keeps
         // sending them, so it is recorded once a minute with how many went
@@ -1274,11 +1288,22 @@ fn build_forwarded(
     // on a route with no placement, whether the provider is also given it
     // that way below.
     let sends_key = request.headers().contains_key(API_KEY_HEADER);
+    // A custom placement owns its header, so the stand-in sent there is left
+    // out of the copy and replaced once by the credential set below.
+    let custom_key = match &route.policy.placement {
+        Placement::Header(name) => {
+            Some(http::header::HeaderName::from_bytes(name.as_bytes()).expect("validated name"))
+        }
+        _ => None,
+    };
     for (name, value) in request.headers() {
         // Credentials are set on below, replacing whatever the session sent:
         // the nonce is worth nothing past the broker, so it must never reach
         // the provider, whichever header carried it.
-        if name == http::header::AUTHORIZATION || name.as_str() == API_KEY_HEADER {
+        if name == http::header::AUTHORIZATION
+            || name.as_str() == API_KEY_HEADER
+            || custom_key.as_ref() == Some(name)
+        {
             continue;
         }
         // Replaced below: a compressed answer could not be scrubbed.
@@ -1296,7 +1321,7 @@ fn build_forwarded(
     }
     forwarded = forwarded.header(http::header::ACCEPT_ENCODING, "identity");
     let bearer = format!("Bearer {}", route.credential);
-    forwarded = match route.policy.placement {
+    forwarded = match &route.policy.placement {
         Placement::Either if sends_key => forwarded
             .header(http::header::AUTHORIZATION, bearer)
             .header(API_KEY_HEADER, route.credential.clone()),
@@ -1304,6 +1329,10 @@ fn build_forwarded(
             forwarded.header(http::header::AUTHORIZATION, bearer)
         }
         Placement::ApiKey => forwarded.header(API_KEY_HEADER, route.credential.clone()),
+        Placement::Header(name) => forwarded.header(
+            http::header::HeaderName::from_bytes(name.as_bytes()).expect("validated name"),
+            route.credential.clone(),
+        ),
     };
     let sent = Arc::clone(sent);
     let body = request

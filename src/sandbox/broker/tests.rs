@@ -270,6 +270,10 @@ async fn start_upstream(seen: Arc<Mutex<BTreeMap<String, String>>>, key: &'stati
             let mut seen = seen.lock().unwrap();
             seen.insert(key.to_owned(), header("authorization"));
             seen.insert(format!("{key}/x-api-key"), header("x-api-key"));
+            seen.insert(
+                format!("{key}/cf-aig-authorization"),
+                header("cf-aig-authorization"),
+            );
             (
                 [(axum::http::header::CONTENT_TYPE, "application/json")],
                 "{}",
@@ -357,38 +361,90 @@ fn a_nonce_in_either_key_header_is_this_session() {
     assert!(carries_nonce(
         &keyed("authorization", "Bearer n"),
         "n",
-        Placement::Either
+        &Placement::Either
     ));
     assert!(carries_nonce(
         &keyed("authorization", "n"),
         "n",
-        Placement::Either
+        &Placement::Either
     ));
     assert!(carries_nonce(
         &keyed("x-api-key", "n"),
         "n",
-        Placement::Either
+        &Placement::Either
     ));
     assert!(carries_nonce(
         &keyed("x-api-key", "Bearer n"),
         "n",
-        Placement::Either
+        &Placement::Either
     ));
     assert!(!carries_nonce(
         &keyed("authorization", "Bearer x"),
         "n",
-        Placement::Either
+        &Placement::Either
     ));
     assert!(!carries_nonce(
         &keyed("x-api-key", "x"),
         "n",
-        Placement::Either
+        &Placement::Either
     ));
     assert!(!carries_nonce(
         &axum::http::HeaderMap::new(),
         "n",
-        Placement::Either
+        &Placement::Either
     ));
+}
+
+/// A route can name its own header for the stand-in, and the name is compared
+/// without regard to case: the definition folds it to lower case, while a
+/// session sends it as the client wrote it.
+#[test]
+fn accepts_custom_header() {
+    let keyed = |name: &str, value: &str| {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            name.parse::<axum::http::header::HeaderName>()
+                .expect("a header name"),
+            value
+                .parse::<axum::http::header::HeaderValue>()
+                .expect("a value"),
+        );
+        headers
+    };
+
+    let placement = Placement::Header("cf-aig-authorization".to_owned());
+    for name in [
+        "cf-aig-authorization",
+        "CF-AIG-Authorization",
+        "Cf-Aig-Authorization",
+    ] {
+        let headers = keyed(name, "the-session-nonce");
+        assert!(
+            carries_nonce(&headers, "the-session-nonce", &placement),
+            "{name} was not accepted"
+        );
+        assert!(
+            !carries_nonce(&headers, "not-the-nonce", &placement),
+            "{name} accepted a foreign nonce"
+        );
+    }
+
+    let capitalised = Placement::Header("CF-AIG-Authorization".to_owned());
+    assert!(carries_nonce(
+        &keyed("CF-AIG-Authorization", "the-session-nonce"),
+        "the-session-nonce",
+        &capitalised
+    ));
+
+    // The built-in key headers and an empty head are not enough on a route
+    // that takes its key in its own header.
+    for headers in [
+        keyed("authorization", "Bearer the-session-nonce"),
+        keyed("x-api-key", "the-session-nonce"),
+        axum::http::HeaderMap::new(),
+    ] {
+        assert!(!carries_nonce(&headers, "the-session-nonce", &placement));
+    }
 }
 
 /// A session addressing an Anthropic-shaped provider sends its key in
@@ -1294,6 +1350,64 @@ fn provider_forwarding_preserves_authority_path_query_and_replaces_credentials()
     assert_eq!(forwarded.headers()["authorization"], "Bearer operator-key");
     assert_eq!(forwarded.headers()["x-api-key"], "operator-key");
     assert!(!forwarded.headers().contains_key("host"));
+}
+
+/// A custom placement puts the real credential in its own header and nowhere
+/// else: neither built-in key header carries it on the forwarded request.
+#[test]
+fn places_key_in_custom_header() {
+    let mut route = provider_route("/provider/custom", "https://api.example.com/v1");
+    route.policy.placement = Placement::Header("cf-aig-authorization".to_owned());
+    let state = provider_state(vec![route.clone()]);
+    let request = http::Request::builder()
+        .uri("/provider/custom/messages")
+        .header("cf-aig-authorization", "session-nonce")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let target = super::provider_target(&route, "/messages", None).unwrap();
+
+    let forwarded = super::build_forwarded(&state, request, &route, &target, &Arc::default())
+        .build()
+        .unwrap();
+
+    let headers = forwarded.headers();
+    let custom: Vec<_> = headers.get_all("cf-aig-authorization").iter().collect();
+    assert_eq!(custom, ["operator-key"]);
+    assert!(!headers.contains_key(http::header::AUTHORIZATION));
+    assert!(!headers.contains_key("x-api-key"));
+}
+
+/// A stand-in sent in a custom key header stops at the broker: the upstream
+/// gets that header once, holding the real key and nothing from the session.
+#[test]
+fn custom_header_stand_in_is_not_forwarded() {
+    let mut route = provider_route("/provider/custom", "https://api.example.com/v1");
+    route.policy.placement = Placement::Header("x-provider-key".to_owned());
+    let state = provider_state(vec![route.clone()]);
+    let request = http::Request::builder()
+        .uri("/provider/custom/messages")
+        .header("x-provider-key", "session-nonce")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let target = super::provider_target(&route, "/messages", None).unwrap();
+
+    let forwarded = super::build_forwarded(&state, request, &route, &target, &Arc::default())
+        .build()
+        .unwrap();
+
+    let values: Vec<_> = forwarded
+        .headers()
+        .get_all("x-provider-key")
+        .iter()
+        .collect();
+    assert_eq!(values, ["operator-key"]);
+    let stand_in = b"session-nonce";
+    assert!(!forwarded.headers().values().any(|value| {
+        value
+            .as_bytes()
+            .windows(stand_in.len())
+            .any(|window| window == stand_in)
+    }));
 }
 
 /// The upstream is asked for an answer it has not compressed, whatever the
@@ -2451,6 +2565,95 @@ async fn no_capabilities_logs_the_entry_and_a_wildcard_is_quiet() {
     broker.close();
 }
 
+/// A placement derived from an explicit `kind` behaves exactly as the
+/// matching declared placement: `openai` as bearer, `anthropic` as x-api-key,
+/// and neither kind as either header.
+#[tokio::test]
+async fn a_derived_placement_matches_its_declared_counterpart() {
+    for (kind, declared, header, other) in [
+        ("openai", "bearer", "authorization", "x-api-key"),
+        ("anthropic", "x-api-key", "x-api-key", "authorization"),
+        ("", "", "authorization", "x-api-key"),
+    ] {
+        let derived = RoutePolicy::of("derived", &json!({ "kind": kind }))
+            .expect("a derived placement")
+            .placement;
+        let explicit = if declared.is_empty() {
+            Placement::Either
+        } else {
+            RoutePolicy::of("explicit", &json!({ "placement": declared }))
+                .expect("a declared placement")
+                .placement
+        };
+        assert_eq!(derived, explicit, "{kind}");
+        if declared.is_empty() {
+            assert_eq!(derived, Placement::Either);
+            continue;
+        }
+
+        let keyed = |name: &str, value: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                name.parse::<axum::http::header::HeaderName>()
+                    .expect("a header name"),
+                value
+                    .parse::<axum::http::header::HeaderValue>()
+                    .expect("a value"),
+            );
+            headers
+        };
+        assert!(
+            carries_nonce(
+                &keyed(header, "the-session-nonce"),
+                "the-session-nonce",
+                &derived
+            ),
+            "{kind}"
+        );
+        assert!(
+            !carries_nonce(
+                &keyed(other, "the-session-nonce"),
+                "the-session-nonce",
+                &derived
+            ),
+            "{kind} accepted the nonce in {other}"
+        );
+
+        let mut route = provider_route("/provider/derived", "https://api.example.com/v1");
+        route.policy.placement = derived.clone();
+        let request = http::Request::builder()
+            .uri("/provider/derived/messages")
+            .header(
+                header,
+                if header == "authorization" {
+                    "Bearer the-session-nonce"
+                } else {
+                    "the-session-nonce"
+                },
+            )
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let target = super::provider_target(&route, "/messages", None).unwrap();
+        let forwarded = super::build_forwarded(
+            &provider_state(vec![route.clone()]),
+            request,
+            &route,
+            &target,
+            &Arc::default(),
+        )
+        .build()
+        .unwrap();
+        let headers = forwarded.headers();
+        if header == "authorization" {
+            assert_eq!(headers["authorization"], "Bearer operator-key");
+            assert!(!headers.contains_key("x-api-key"));
+        } else {
+            assert_eq!(headers["x-api-key"], "operator-key");
+            assert!(!headers.contains_key("authorization"));
+        }
+    }
+}
+
 /// A declared placement takes the nonce only in its own header, says which
 /// when it is elsewhere, and puts the real key only there, whatever else the
 /// session sent.
@@ -2461,7 +2664,7 @@ async fn a_declared_placement_is_the_only_header_either_way() {
         (Placement::Bearer, "authorization", "x-api-key"),
     ] {
         let (mut broker, port, seen, _) = policed(RoutePolicy {
-            placement,
+            placement: placement.clone(),
             capabilities: Capabilities::Any,
             strict: false,
         })
@@ -2884,6 +3087,73 @@ async fn repeated_calls_without_the_key_are_recorded_once_a_minute() {
         "{}",
         warned[1]
     );
+}
+
+/// A provider declaring `header:cf-aig-authorization`, started through the
+/// session broker template, takes the stand-in in that one header and sends
+/// the real key there alone. The stand-in and any other credential the
+/// session may have sent stay at the broker, and a call keyed elsewhere is
+/// told which header the route takes.
+#[tokio::test]
+async fn custom_header_end_to_end() {
+    let definition = json!({ "placement": "header:cf-aig-authorization" });
+    let policy = RoutePolicy::of("custom", &definition).expect("a custom header route");
+    assert_eq!(
+        policy.placement,
+        Placement::Header("cf-aig-authorization".to_owned())
+    );
+
+    let seen: Arc<Mutex<BTreeMap<String, String>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let upstream_port = start_upstream(Arc::clone(&seen), "custom").await;
+    let mut template = template_for(upstream_port, silent());
+    template.providers[0].policy = policy;
+    let started = template
+        .start("s-custom", None, BrokerListen::Tcp)
+        .await
+        .expect("a broker");
+    let nonce = started.nonces["zai"].clone();
+    let url = format!("http://127.0.0.1:{}/provider/zai/chat", started.port);
+
+    let refused = reqwest::Client::new()
+        .post(&url)
+        .header("authorization", format!("Bearer {nonce}"))
+        .body("{}")
+        .send()
+        .await
+        .expect("answered");
+    assert_eq!(refused.status().as_u16(), 401);
+    assert!(
+        refused
+            .text()
+            .await
+            .expect("a body")
+            .contains("cf-aig-authorization")
+    );
+    assert!(seen.lock().unwrap().is_empty());
+
+    let answered = reqwest::Client::new()
+        .post(&url)
+        .header("cf-aig-authorization", &nonce)
+        .header("authorization", "Bearer another-credential")
+        .header("x-api-key", "another-credential")
+        .body("{}")
+        .send()
+        .await
+        .expect("answered");
+    assert_eq!(answered.status().as_u16(), 200);
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.get("custom").map(String::as_str), Some(""));
+    assert_eq!(seen.get("custom/x-api-key").map(String::as_str), Some(""));
+    assert_eq!(
+        seen.get("custom/cf-aig-authorization").map(String::as_str),
+        Some("the-real-key")
+    );
+    let upstream = format!("{seen:?}");
+    assert!(upstream.contains("the-real-key"), "{upstream}");
+    for leaked in [nonce.as_str(), "another-credential"] {
+        assert!(!upstream.contains(leaked), "{leaked} reached the upstream");
+    }
 }
 
 /// A header value that is not text is forwarded as it was sent, not blanked.

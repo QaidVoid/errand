@@ -3,8 +3,8 @@ name: check
 on:
   push:
     branches: [main]
+  # Every pull request is checked, including one stacked on another branch.
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read

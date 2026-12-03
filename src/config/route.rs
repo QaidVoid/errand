@@ -3,13 +3,17 @@
 //!
 //! Written on a provider as `placement`, the header the key travels in, and
 //! `capabilities`, the calls the key may make, with `strictCapabilities`
-//! turning a declared list from a warning into a refusal.
+//! turning a declared list from a warning into a refusal. A placement written
+//! as `header:<name>` names a custom header; the two built-in spellings and
+//! the ones derived from `kind` keep their meaning.
 
 use serde_json::Value;
 
+use crate::sandbox::broker::{API_KEY_HEADER, HOP_BY_HOP, PROXY_HOP_HEADERS, REROUTING};
+
 /// The header a route's key travels in, both ways: where the session's nonce
 /// is accepted and where the real credential is put.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Placement {
     /// Nothing declared and no `kind` to derive it from: the nonce is
     /// accepted in either header, and the credential goes out as a bearer
@@ -21,6 +25,35 @@ pub enum Placement {
     Bearer,
     /// `x-api-key`, as an Anthropic-shaped provider reads it.
     ApiKey,
+    /// A header named by the provider definition as `header:<name>`.
+    ///
+    /// Header names are case-insensitive, so a name written with capitals
+    /// names the same header as one written in lower case. The name is folded
+    /// to lower case when the definition is read and must not be one the
+    /// broker uses for its own, such as `authorization` or a hop-by-hop
+    /// header. A session that sends its key in another header is told which
+    /// one this route takes it in.
+    Header(String),
+}
+
+/// Whether a header name is one a route may not take its key in.
+///
+/// Built from the headers the broker strips or replaces, so a placement cannot
+/// put the credential where the broker would take it off again. The extra
+/// names are the two built-in key headers, the request target and length, and
+/// the compression header the broker rewrites.
+fn reserved_header(name: &str) -> bool {
+    const EXTRA: [&str; 5] = [
+        "authorization",
+        API_KEY_HEADER,
+        "host",
+        "content-length",
+        "accept-encoding",
+    ];
+    EXTRA.contains(&name)
+        || HOP_BY_HOP.contains(&name)
+        || PROXY_HOP_HEADERS.contains(&name)
+        || REROUTING.contains(&name)
 }
 
 /// One call a route's key may make.
@@ -66,7 +99,9 @@ impl RoutePolicy {
     /// says which shape of client the session is given: `anthropic` sends
     /// `x-api-key` and `openai` a bearer token. A definition with no `kind`
     /// keeps either header, because a built-in provider needs none and errand
-    /// has no list of which header each built-in reads.
+    /// has no list of which header each built-in reads. A placement written
+    /// as `header:<name>` names a header of the operator's choosing, provided
+    /// the broker does not use that header itself.
     ///
     /// Refuses with every problem it finds, named for the provider.
     pub fn of(provider: &str, definition: &Value) -> Result<Self, Vec<String>> {
@@ -80,10 +115,33 @@ impl RoutePolicy {
             },
             Some(Value::String(written)) if written == "bearer" => Placement::Bearer,
             Some(Value::String(written)) if written == "x-api-key" => Placement::ApiKey,
+            Some(Value::String(written)) if written.starts_with("header:") => {
+                let named = &written["header:".len()..];
+                match http::header::HeaderName::from_bytes(named.as_bytes()) {
+                    Ok(name) if !reserved_header(name.as_str()) => {
+                        Placement::Header(name.as_str().to_owned())
+                    }
+                    Ok(_) => {
+                        problems.push(format!(
+                            "{place}.placement names {}, a header the broker uses for its own; \
+                             choose another name after header:",
+                            named.to_lowercase()
+                        ));
+                        Placement::Either
+                    }
+                    Err(_) => {
+                        problems.push(format!(
+                            "{place}.placement names {named:?}, which is not a header name; write \
+                             header:<name> with a name made of token characters"
+                        ));
+                        Placement::Either
+                    }
+                }
+            }
             Some(_) => {
                 problems.push(format!(
-                    "{place}.placement must be \"bearer\" or \"x-api-key\", the header the \
-                     provider reads its key from"
+                    "{place}.placement must be \"bearer\", \"x-api-key\" or \"header:<name>\", \
+                     the header the provider reads its key from"
                 ));
                 Placement::Either
             }
