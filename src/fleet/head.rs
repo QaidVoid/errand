@@ -724,6 +724,16 @@ impl Shared {
             .capacity()
             .try_reserve(&placement.node, thread)
             .ok();
+        if reservation.is_none() {
+            self.options.log.warn(
+                "a kept thread does not fit its node's capacity, so it is kept \
+                     without a slot and the node may run over its limit",
+                &fields([
+                    ("thread", LogValue::from(thread)),
+                    ("node", LogValue::from(placement.node.as_str())),
+                ]),
+            );
+        }
         let mut placed = self.placed(&placement.node, thread, view, reservation);
         placed.applied = placement.applied;
         placed.shown.store(placement.applied, Ordering::Relaxed);
@@ -1048,6 +1058,8 @@ impl Shared {
                 }
             }
             Frame::Heartbeat { .. } => self.reported(node, frame),
+            // A withdrawal starts in chat, where the message is already gone,
+            // so a node echoing one back has nothing left to change here.
             Frame::Hello { .. } | Frame::Withdraw { .. } => {}
             Frame::NodeLost { reason, .. } => return Err(format!("the node reported {reason:?}")),
             Frame::Shutdown { .. } => return Err("the node is shutting down".to_owned()),
