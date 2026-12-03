@@ -263,15 +263,28 @@ async fn threads(args: &[String], env: &Vars, level: LogLevel) -> Result<i32, Co
     .await)
 }
 
-/// Runs the daemon, turning the failures an operator can act on into an exit
-/// code and one line rather than a stack trace.
+/// Runs the startup steps with the process and configuration calls injected.
 ///
-/// A configuration that cannot be read at all is fatal here and only here: a
-/// daemon with nothing to run on cannot serve. The same file failing to
-/// resolve later is not, and the watcher carries on.
-async fn run(env: &Vars, level: LogLevel) -> i32 {
+/// Clearing dumpable has to come before the configuration is read, because the
+/// provider credential is in that file. Injection lets a test prove the order
+/// without changing the permission of the test process.
+async fn run_with<D, L>(env: &Vars, level: LogLevel, set_dumpable: D, load_config: L) -> i32
+where
+    D: Fn(bool) -> nix::Result<()>,
+    L: Fn(&Vars) -> Result<(String, Config, Vec<String>), ConfigError>,
+{
     let log = logger(level);
-    let (path, config, warnings) = match load(env) {
+    if let Err(error) = set_dumpable(false) {
+        log.error(
+            "the daemon failed to start",
+            &fields([(
+                "detail",
+                LogValue::from(format!("cannot clear dumpable: {error}")),
+            )]),
+        );
+        return Exit::Refused.code();
+    }
+    let (path, config, warnings) = match load_config(env) {
         Ok(loaded) => loaded,
         Err(error) => {
             log.error(
@@ -283,6 +296,16 @@ async fn run(env: &Vars, level: LogLevel) -> i32 {
     };
     say_warnings(&warnings, &log);
     serve(config, path, env.clone(), log).await.code()
+}
+
+/// Runs the daemon, turning the failures an operator can act on into an exit
+/// code and one line rather than a stack trace.
+///
+/// A configuration that cannot be read at all is fatal here and only here: a
+/// daemon with nothing to run on cannot serve. The same file failing to
+/// resolve later is not, and the watcher carries on.
+async fn run(env: &Vars, level: LogLevel) -> i32 {
+    run_with(env, level, nix::sys::prctl::set_dumpable, load).await
 }
 
 fn main() -> std::process::ExitCode {
@@ -344,6 +367,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::Arc;
+    use std::sync::Mutex;
 
     use super::grant_pair;
     use super::project_of;
@@ -412,7 +436,54 @@ mod tests {
         );
 
         assert_eq!(
-            super::run(&env, LogLevel::Error).await,
+            super::run_with(&env, LogLevel::Error, |_| Ok(()), super::load).await,
+            Exit::Refused.code()
+        );
+    }
+
+    /// The process is made non-dumpable before the file holding the provider
+    /// credential is read, so a same-uid peer cannot dump that credential.
+    #[tokio::test]
+    async fn set_dumpable_precedes_config_load() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let dumpable_order = Arc::clone(&order);
+        let set_dumpable = move |enabled: bool| {
+            assert!(!enabled, "dumpable must be cleared");
+            dumpable_order
+                .lock()
+                .expect("the order lock")
+                .push("dumpable");
+            Ok::<(), nix::Error>(())
+        };
+        let load_order = Arc::clone(&order);
+        let load_config = move |_: &BTreeMap<String, String>| {
+            load_order.lock().expect("the order lock").push("load");
+            Err(super::ConfigError {
+                problems: vec!["no configuration".to_owned()],
+            })
+        };
+
+        let code =
+            super::run_with(&BTreeMap::new(), LogLevel::Error, set_dumpable, load_config).await;
+
+        assert_eq!(
+            *order.lock().expect("the order lock"),
+            vec!["dumpable", "load"]
+        );
+        assert_eq!(code, Exit::Refused.code());
+    }
+
+    /// A process that cannot be made non-dumpable never reads the credential.
+    #[tokio::test]
+    async fn a_failed_dumpable_call_refuses_without_loading_config() {
+        let set_dumpable = |_| Err(nix::Error::EINVAL);
+        let load_config = |_: &BTreeMap<String, String>| -> Result<
+            (String, crate::config::schema::Config, Vec<String>),
+            super::ConfigError,
+        > { panic!("the configuration was read after dumpable failed") };
+
+        assert_eq!(
+            super::run_with(&BTreeMap::new(), LogLevel::Error, set_dumpable, load_config).await,
             Exit::Refused.code()
         );
     }

@@ -170,6 +170,95 @@ fn scan(file: &str, text: &str) -> Vec<Undocumented> {
     found
 }
 
+/// Whether a word looks like a work-item identifier.
+///
+/// Identifiers never land in docs, so a short word that starts with one of
+/// their known prefixes and carries a digit is treated as a reference.
+fn looks_like_identifier(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    matches!(bytes.first(), Some(b'e' | b's' | b't'))
+        && bytes.len() <= 6
+        && bytes.iter().any(u8::is_ascii_digit)
+}
+
+#[test]
+fn sandboxing_threat_model_follows_the_writing_rules() {
+    let text = std::fs::read_to_string(repo_root().join("docs/operations/sandboxing.md"))
+        .expect("the sandboxing page is readable");
+    let heading = "## The same-uid threat model";
+    let after = text
+        .split_once(heading)
+        .map(|(_, rest)| rest)
+        .expect("the threat model section is present");
+    let section = after.split_once("\n## ").map_or(after, |(body, _)| body);
+    assert!(
+        !section.trim().is_empty(),
+        "the threat model section has text"
+    );
+
+    assert!(
+        section.is_ascii(),
+        "the threat model text must be ASCII only"
+    );
+    assert!(
+        !section.contains('\u{2014}'),
+        "the threat model text must not use em-dashes"
+    );
+
+    let lower = section.to_ascii_lowercase();
+    for (index, _) in lower.match_indices('#') {
+        assert!(
+            !lower[index + 1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit()),
+            "the threat model text must not carry issue references"
+        );
+    }
+    let forbidden = [
+        "task",
+        "tasks",
+        "spec",
+        "specs",
+        "issue",
+        "issues",
+        "epic",
+        "epics",
+        "story",
+        "stories",
+        "review",
+        "reviews",
+        "work item",
+    ];
+    for word in lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        assert!(
+            !forbidden.contains(&word),
+            "the threat model text must not reference {word:?}"
+        );
+        assert!(
+            !looks_like_identifier(word),
+            "the threat model text must not carry identifier {word:?}"
+        );
+    }
+
+    for fact in [
+        "provider key lives in the configuration file",
+        "mode 0600",
+        "outside every path the sandbox grants",
+        "PR_SET_DUMPABLE=0",
+        "environ or its memory",
+        "Root on the host defeats both measures",
+    ] {
+        assert!(
+            section.contains(fact),
+            "the threat model text must state {fact:?}"
+        );
+    }
+}
+
 #[test]
 fn service_documents_the_failed_probe_refusal() {
     let text = std::fs::read_to_string(repo_root().join("docs/operations/service.md"))
