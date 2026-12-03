@@ -228,6 +228,7 @@ impl Dial for FakeDial {
 #[derive(Default)]
 struct FakeView {
     seen: Mutex<Vec<SessionEvent>>,
+    hold: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl FakeView {
@@ -241,8 +242,14 @@ impl SessionView for FakeView {
         &'a self,
         event: &'a SessionEvent,
     ) -> Pin<Box<dyn Future<Output = Result<(), ViewError>> + Send + 'a>> {
-        self.seen.lock().expect("the seen lock").push(event.clone());
-        Box::pin(async { Ok(()) })
+        let hold = self.hold.clone();
+        Box::pin(async move {
+            if let Some(hold) = hold {
+                hold.acquire().await.expect("the hold stays open").forget();
+            }
+            self.seen.lock().expect("the seen lock").push(event.clone());
+            Ok(())
+        })
     }
 }
 
@@ -251,6 +258,7 @@ impl SessionView for FakeView {
 #[derive(Default)]
 struct FakeThreads {
     views: Mutex<BTreeMap<String, Arc<FakeView>>>,
+    hold: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl FakeThreads {
@@ -267,7 +275,10 @@ impl FakeThreads {
 
 impl ThreadFactory for FakeThreads {
     fn create(self: Arc<Self>, message: IncomingMessage, _name: String) -> MadeThread {
-        let view = Arc::new(FakeView::default());
+        let view = Arc::new(FakeView {
+            seen: Mutex::default(),
+            hold: self.hold.clone(),
+        });
         let id = format!("thread-{}", message.id);
         self.views
             .lock()
@@ -1207,22 +1218,28 @@ fn a_thread_that_falls_behind_drops_and_then_says_so() {
         node: "build-1".to_owned(),
         events,
         applied: 0,
+        shown: Arc::default(),
         reservation: None,
         behind: None,
     };
     for n in 0..super::THREAD_BACKLOG {
-        placed.show(post(&n.to_string()), "thread-1", &silent());
+        placed.show(Some(n as u64), post(&n.to_string()), "thread-1", &silent());
     }
-    placed.show(post("lost"), "thread-1", &silent());
-    placed.show(SessionEvent::Busy { busy: true }, "thread-1", &silent());
+    placed.show(None, post("lost"), "thread-1", &silent());
+    placed.show(
+        None,
+        SessionEvent::Busy { busy: true },
+        "thread-1",
+        &silent(),
+    );
     for _ in 0..3 {
         received.try_recv().expect("a queued event");
     }
 
-    placed.show(post("after"), "thread-1", &silent());
+    placed.show(None, post("after"), "thread-1", &silent());
 
     let mut tail = Vec::new();
-    while let Ok(event) = received.try_recv() {
+    while let Ok((_, event)) = received.try_recv() {
         tail.push(event);
     }
     let SessionEvent::Notice { text, .. } = &tail[tail.len() - 2] else {
@@ -1231,6 +1248,43 @@ fn a_thread_that_falls_behind_drops_and_then_says_so() {
     assert!(text.starts_with("1 event was not shown"), "{text}");
     assert!(matches!(&tail[tail.len() - 1], SessionEvent::Post { text, .. } if text == "after"));
     assert!(placed.behind.is_none());
+}
+
+/// What a head writes down is what its threads have shown, not what it has
+/// taken from the node. A head that stops with events still waiting for a
+/// slow chat view leaves them to be replayed, rather than lost.
+#[tokio::test]
+async fn only_what_was_shown_is_written_as_applied() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let state = Arc::new(tempfile::tempdir().expect("a temporary directory"));
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    let threads = Arc::new(FakeThreads {
+        views: Mutex::default(),
+        hold: Some(Arc::clone(&hold)),
+    });
+    let harness = harness_over(&fleet, Nodes::with(&[]), threads, state);
+    harness.start("m-1").await;
+    for seq in 1..=3 {
+        harness
+            .nodes
+            .push("build-1", event("thread-m-1", seq, "waiting"));
+    }
+    hold.add_permits(1);
+    let view = harness.threads.view("thread-m-1");
+    eventually("one event is shown", || posts(&view).len() == 1).await;
+
+    harness.head.shutdown().await;
+
+    let applied = harness
+        .head
+        .shared
+        .options
+        .registry
+        .lock()
+        .expect("the registry lock")
+        .placements()["thread-m-1"]
+        .applied;
+    assert_eq!(applied, 1);
 }
 
 #[tokio::test]

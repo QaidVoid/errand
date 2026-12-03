@@ -30,6 +30,7 @@ enum Kind {
     Post(String),
     Thinking(String),
     Withdraw(String),
+    Gap(u64, u64),
 }
 
 fn sent(frame: Frame) -> Sent {
@@ -64,7 +65,17 @@ fn sent(frame: Frame) -> Sent {
                 kind: Kind::Withdraw(message_id),
             }
         }
-        other => panic!("the writer only sends event and withdrawal frames: {other:?}"),
+        Frame::Gap {
+            thread_id,
+            from_seq,
+            to_seq,
+            ..
+        } => Sent {
+            thread: thread_id,
+            seq: 0,
+            kind: Kind::Gap(from_seq, to_seq),
+        },
+        other => panic!("the writer only sends event, withdrawal and gap frames: {other:?}"),
     }
 }
 
@@ -339,6 +350,36 @@ async fn replay_starts_after_the_applied_sequence() {
     assert_eq!(seqs(&frames), [4, 5, 6]);
 }
 
+/// History the log no longer holds goes out as a gap where it would have
+/// been, so the head knows the hole is real.
+#[tokio::test]
+async fn a_hole_in_the_history_is_reported_as_a_gap() {
+    let mut writer = LinkWriter::new().with_replay(source_for(BTreeMap::from([(
+        "thread".to_owned(),
+        records(&[3, 4, 7]),
+    )])));
+    writer.set_applied_seq("thread", 1);
+    let (_sender, queue) = queue_of(vec![(8, post("live"))]);
+    writer.add("thread", queue.clone());
+    queue.sender().close();
+
+    let frames = run_closed(&mut writer).await;
+    assert_eq!(
+        frames
+            .iter()
+            .map(|item| item.kind.clone())
+            .collect::<Vec<_>>(),
+        [
+            Kind::Gap(2, 2),
+            Kind::Thinking("replay-3".to_owned()),
+            Kind::Thinking("replay-4".to_owned()),
+            Kind::Gap(5, 6),
+            Kind::Thinking("replay-7".to_owned()),
+            Kind::Post("live".to_owned()),
+        ],
+    );
+}
+
 #[tokio::test]
 async fn a_session_without_history_sends_only_live_events() {
     let mut writer = LinkWriter::new().with_replay(source_for(BTreeMap::new()));
@@ -440,10 +481,17 @@ async fn replay_frames_keep_record_sequences_across_a_gap() {
     queue.sender().close();
 
     let frames = run_closed(&mut writer).await;
+    let (gaps, events): (Vec<_>, Vec<_>) = frames
+        .into_iter()
+        .partition(|item| matches!(item.kind, Kind::Gap(..)));
     assert_eq!(
-        seqs(&frames),
+        seqs(&events),
         [4, 7, 9, 10],
         "replays carry the log's own seqs"
+    );
+    assert_eq!(
+        gaps.into_iter().map(|item| item.kind).collect::<Vec<_>>(),
+        [Kind::Gap(1, 3), Kind::Gap(5, 6), Kind::Gap(8, 8)]
     );
 }
 

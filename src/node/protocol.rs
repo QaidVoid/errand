@@ -141,17 +141,10 @@ pub enum RejectReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GapReason {
-    /// The log dropped the events to keep under a cap.
-    Cap,
-    /// The events were lost before a restart.
-    Restart,
-    /// An event could not be written to the log.
-    WriteFailure,
-    /// A sequence was recorded as applied before the frame carrying it was delivered.
-    ///
-    /// The node advances the applied sequence before it sends an event, so a
-    /// crash between the two leaves a recorded sequence the head never saw.
-    Unposted,
+    /// The node's log does not hold the events. It dropped them to stay
+    /// under its cap, lost them in a restart, or could not write them; the
+    /// node's own log says which.
+    NotHeld,
 }
 
 /// Why a node is no longer on the link.

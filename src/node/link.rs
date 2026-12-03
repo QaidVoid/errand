@@ -23,7 +23,7 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::node::protocol::FRAME_VERSION;
-use crate::node::protocol::Frame;
+use crate::node::protocol::{Frame, GapReason};
 use crate::session::event::SessionEvent;
 use crate::session::event_log::{EventRecord, Recorded};
 use crate::session::link_view::LinkQueue;
@@ -237,6 +237,10 @@ impl LinkWriter {
     }
 
     /// Sends one batch of a session's history, in log order.
+    ///
+    /// A record past the next sequence the head expects means the log no
+    /// longer holds what lies between, so that range goes out as a gap first.
+    /// The head then knows the hole is real rather than waiting for it.
     fn send_replay(&mut self, thread_id: &str, sink: &mut dyn FrameSink) -> Result<bool, String> {
         let mut due = Vec::new();
         if let Some(pending) = self.pending_replay.get_mut(thread_id) {
@@ -248,6 +252,17 @@ impl LinkWriter {
         }
         let mut sent_any = false;
         for record in &due {
+            let expected = self.last_sent(thread_id) + 1;
+            if record.seq > expected {
+                sink.send(Frame::Gap {
+                    version: FRAME_VERSION,
+                    thread_id: thread_id.to_owned(),
+                    from_seq: expected,
+                    to_seq: record.seq - 1,
+                    reason: GapReason::NotHeld,
+                })?;
+                sent_any = true;
+            }
             sent_any |= self.send_record(thread_id, record, sink)?;
         }
         Ok(sent_any || !due.is_empty())

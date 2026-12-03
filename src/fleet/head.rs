@@ -18,6 +18,7 @@
 //! naming what it showed, so its threads carry on without a repeat.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -160,8 +161,14 @@ const THREAD_BACKLOG: usize = 1024;
 /// A thread whose session runs on a node.
 struct Placed {
     node: String,
-    events: mpsc::Sender<SessionEvent>,
+    events: mpsc::Sender<(Option<u64>, SessionEvent)>,
+    /// The last sequence handed to the thread's worker. A new link names it,
+    /// since this head will still show everything up to it.
     applied: u64,
+    /// The last sequence the thread's worker has shown in chat. This is what
+    /// is written to disk, so a head that dies repeats rather than loses
+    /// what it had taken but not shown.
+    shown: Arc<AtomicU64>,
     reservation: Option<Reservation>,
     behind: Option<Dropped>,
 }
@@ -180,20 +187,23 @@ impl Placed {
     /// fall is logged once. A live event only shows current state, so losing
     /// one is harmless. Once there is room again, the thread is told how many
     /// of its durable events it did not see, and the log says it caught up.
-    fn show(&mut self, event: SessionEvent, thread: &str, log: &Logger) {
+    fn show(&mut self, seq: Option<u64>, event: SessionEvent, thread: &str, log: &Logger) {
         if let Some(dropped) = self.behind.take() {
             let caught_up = if dropped.durable == 0 {
                 true
             } else {
                 self.events
-                    .try_send(notice(if dropped.durable == 1 {
-                        "1 event was not shown here because this thread fell behind".to_owned()
-                    } else {
-                        format!(
-                            "{} events were not shown here because this thread fell behind",
-                            dropped.durable
-                        )
-                    }))
+                    .try_send((
+                        None,
+                        notice(if dropped.durable == 1 {
+                            "1 event was not shown here because this thread fell behind".to_owned()
+                        } else {
+                            format!(
+                                "{} events were not shown here because this thread fell behind",
+                                dropped.durable
+                            )
+                        }),
+                    ))
                     .is_ok()
             };
             if caught_up {
@@ -209,7 +219,8 @@ impl Placed {
                 self.behind = Some(dropped);
             }
         }
-        let Err(mpsc::error::TrySendError::Full(event)) = self.events.try_send(event) else {
+        let Err(mpsc::error::TrySendError::Full((_, event))) = self.events.try_send((seq, event))
+        else {
             return;
         };
         let dropped = self.behind.get_or_insert_with(|| {
@@ -672,7 +683,7 @@ impl Shared {
                         thread.clone(),
                         Placement {
                             node: placed.node.clone(),
-                            applied: placed.applied,
+                            applied: placed.shown.load(Ordering::Relaxed),
                         },
                     )
                 })
@@ -715,6 +726,7 @@ impl Shared {
             .ok();
         let mut placed = self.placed(&placement.node, thread, view, reservation);
         placed.applied = placement.applied;
+        placed.shown.store(placement.applied, Ordering::Relaxed);
         self.lock().threads.insert(thread.to_owned(), placed);
         Some(placement.node)
     }
@@ -766,12 +778,18 @@ impl Shared {
         view: Arc<dyn SessionView>,
         reservation: Option<Reservation>,
     ) -> Placed {
-        let (events, mut received) = mpsc::channel::<SessionEvent>(THREAD_BACKLOG);
+        let (events, mut received) = mpsc::channel::<(Option<u64>, SessionEvent)>(THREAD_BACKLOG);
+        let shown = Arc::new(AtomicU64::new(0));
+        let showing = Arc::clone(&shown);
         let log = self.options.log.clone();
         let thread = thread.to_owned();
         tokio::spawn(async move {
-            while let Some(event) = received.recv().await {
-                if let Err(error) = view.observe(&event).await {
+            while let Some((seq, event)) = received.recv().await {
+                let result = view.observe(&event).await;
+                if let Some(seq) = seq {
+                    showing.fetch_max(seq, Ordering::Relaxed);
+                }
+                if let Err(error) = result {
                     log.warn(
                         "an event could not be shown in its thread",
                         &fields([
@@ -786,6 +804,7 @@ impl Shared {
             node: node.to_owned(),
             events,
             applied: 0,
+            shown,
             reservation,
             behind: None,
         }
@@ -992,7 +1011,7 @@ impl Shared {
                     Some(placed) if placed.node == node => {
                         if seq > placed.applied {
                             placed.applied = seq;
-                            placed.show(event, &thread_id, &self.options.log);
+                            placed.show(Some(seq), event, &thread_id, &self.options.log);
                         }
                     }
                     _ => {
@@ -1017,19 +1036,16 @@ impl Shared {
                 reason,
                 ..
             } => {
-                match self.lock().threads.get_mut(&thread_id) {
-                    Some(placed) if placed.node == node => {
-                        placed.applied = placed.applied.max(to_seq);
-                    }
-                    _ => return Ok(()),
-                }
-                self.tell(
-                    &thread_id,
-                    format!(
+                if let Some(placed) = self.lock().threads.get_mut(&thread_id)
+                    && placed.node == node
+                {
+                    placed.applied = placed.applied.max(to_seq);
+                    let said = notice(format!(
                         "events {from_seq} to {to_seq} of this session could not be \
                          replayed ({reason:?})"
-                    ),
-                );
+                    ));
+                    placed.show(Some(to_seq), said, &thread_id, &self.options.log);
+                }
             }
             Frame::Heartbeat { .. } => self.reported(node, frame),
             Frame::Hello { .. } | Frame::Withdraw { .. } => {}
@@ -1210,7 +1226,7 @@ impl Shared {
     /// Shows a warning in a thread, in order with its events.
     fn tell(&self, thread: &str, text: String) {
         if let Some(placed) = self.lock().threads.get_mut(thread) {
-            placed.show(notice(text), thread, &self.options.log);
+            placed.show(None, notice(text), thread, &self.options.log);
         }
     }
 
@@ -1218,7 +1234,7 @@ impl Shared {
     fn tell_node(&self, node: &str, text: &str) {
         for (thread, placed) in &mut self.lock().threads {
             if placed.node == node {
-                placed.show(notice(text.to_owned()), thread, &self.options.log);
+                placed.show(None, notice(text.to_owned()), thread, &self.options.log);
             }
         }
     }

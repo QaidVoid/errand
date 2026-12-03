@@ -237,7 +237,7 @@ fn frames() -> Vec<Frame> {
             thread_id: "thread".to_owned(),
             from_seq: 1,
             to_seq: 2,
-            reason: super::GapReason::Cap,
+            reason: super::GapReason::NotHeld,
         },
         Frame::Withdraw {
             version: FRAME_VERSION,
@@ -506,13 +506,13 @@ fn hello_carries_one_applied_sequence_per_session() {
 }
 
 #[test]
-fn an_unposted_gap_names_the_range_the_head_must_skip() {
+fn a_gap_names_the_range_the_head_must_skip() {
     let frame = Frame::Gap {
         version: FRAME_VERSION,
         thread_id: "thread-1".to_owned(),
         from_seq: 4,
         to_seq: 6,
-        reason: super::GapReason::Unposted,
+        reason: super::GapReason::NotHeld,
     };
     let bytes = serde_json::to_string(&frame).expect("the gap serializes");
     let back: Frame = serde_json::from_str(&bytes).expect("the gap deserializes");
@@ -520,7 +520,7 @@ fn an_unposted_gap_names_the_range_the_head_must_skip() {
     let value: Value = serde_json::from_str(&bytes).expect("the gap is JSON");
     assert_eq!(value["fromSeq"], 4);
     assert_eq!(value["toSeq"], 6);
-    assert_eq!(value["reason"], "unposted");
+    assert_eq!(value["reason"], "notHeld");
 }
 
 #[test]
