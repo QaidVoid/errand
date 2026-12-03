@@ -55,6 +55,8 @@ enum Script {
     Admit,
     Refuse(RejectReason),
     Silent,
+    /// Takes the start, then drops the link before answering.
+    Vanish,
     Unreachable,
     OtherVersion,
 }
@@ -158,6 +160,9 @@ impl FrameWriter for FakeWriter {
         };
         if let Some(answer) = answer {
             let _ = self.feed.send(Ok(answer));
+        }
+        if matches!((frame, script), (Frame::Start { .. }, Script::Vanish)) {
+            let _ = self.feed.send(Err("the channel closed".to_owned()));
         }
         Ok(())
     }
@@ -575,6 +580,87 @@ async fn a_node_that_does_not_answer_is_ended_and_the_next_is_tried() {
     let said = notices(&harness.threads.view("thread-m-1"));
     assert!(said.iter().any(|text| text.contains("build-1")), "{said:?}");
     assert!(harness.replies().is_empty());
+}
+
+/// A node given up on that answers late cannot answer for the node asked
+/// after it, which never answered at all.
+#[tokio::test]
+async fn a_late_answer_from_another_node_is_not_taken() {
+    let fleet = fleet(&[("build-1", 2), ("build-2", 2)]);
+    let nodes = Nodes::with(&[("build-1", Script::Silent), ("build-2", Script::Silent)]);
+    let harness = harness(&fleet, Arc::clone(&nodes));
+
+    let late = {
+        let nodes = Arc::clone(&nodes);
+        tokio::spawn(async move {
+            eventually("the second node is asked", || {
+                !starts(&nodes.received("build-2")).is_empty()
+            })
+            .await;
+            nodes.push(
+                "build-1",
+                Frame::Started {
+                    version: FRAME_VERSION,
+                    thread_id: "thread-m-1".to_owned(),
+                },
+            );
+        })
+    };
+    harness.start("m-1").await;
+    late.await.expect("the late answer is sent");
+
+    assert_eq!(harness.replies().len(), 1, "{:?}", harness.replies());
+    assert!(!harness.head.places("thread-m-1"));
+}
+
+/// A link that drops after the start went out leaves the thread on that
+/// node, since it may have started there, and no other node is asked.
+#[tokio::test]
+async fn a_start_whose_answer_was_lost_stays_on_its_node() {
+    let fleet = fleet(&[("build-1", 2), ("build-2", 2)]);
+    let nodes = Nodes::with(&[("build-1", Script::Vanish)]);
+    let harness = harness(&fleet, Arc::clone(&nodes));
+
+    harness.start("m-1").await;
+
+    assert!(
+        nodes.received("build-2").is_empty(),
+        "no second node is asked"
+    );
+    assert!(harness.head.places("thread-m-1"));
+    assert!(harness.replies().is_empty(), "{:?}", harness.replies());
+    let said = notices(&harness.threads.view("thread-m-1"));
+    assert!(
+        said.iter().any(|text| text.contains("stays on build-1")),
+        "{said:?}"
+    );
+}
+
+/// A start still waiting for its answer is kept on disk, so a head that
+/// dies meanwhile still knows which node may be running it.
+#[tokio::test]
+async fn a_waiting_start_is_kept_on_disk() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let nodes = Nodes::with(&[("build-1", Script::Silent)]);
+    let harness = Arc::new(harness(&fleet, nodes));
+    let starting = {
+        let harness = Arc::clone(&harness);
+        tokio::spawn(async move { harness.start("m-1").await })
+    };
+
+    eventually("the waiting start is kept", || {
+        harness
+            .head
+            .shared
+            .options
+            .registry
+            .lock()
+            .expect("the registry lock")
+            .placements()
+            .contains_key("thread-m-1")
+    })
+    .await;
+    starting.await.expect("the start finishes");
 }
 
 #[tokio::test]

@@ -137,7 +137,18 @@ admits the session. A `Rejected` answer records that node's reason and moves
 to the next, as does a node that cannot be reached. A node that has not answered
 within three minutes is told to end the thread, the thread says so, and the
 next node is asked. If no node takes the session, the head reports the last
-node's reason.
+node's reason. Only the node a start was sent to can answer it, so a late
+answer from a node that was given up on is ignored.
+
+A start whose answer may have been lost is not sent anywhere else. That covers
+a link that drops after the start went out, and an end that could not be
+delivered to a node that did not answer. The node may be running the session,
+and a second node would run the same thread twice. The thread stays on that
+node and says so, and the head redials it. If the session started there, its
+events follow once the link is back. If it did not, the next message in the
+thread is refused by the node, which names the reason. A start that is still
+waiting is kept in `placements.json` as well, so a head that restarts
+meanwhile still knows where it may be running.
 
 Before a node is dialled, the head checks the node's advertised caps for
 `maxConcurrentTurns`, `maxLiveSessions` and `maxQueueLength`, and the fleet's

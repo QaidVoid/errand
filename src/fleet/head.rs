@@ -321,6 +321,14 @@ impl Head {
                 .map(|link| link.writer)
                 .collect()
         };
+        let waiting: Vec<Pending> = std::mem::take(&mut self.shared.lock().pending)
+            .into_values()
+            .collect();
+        for pending in waiting {
+            let _ = pending
+                .answer
+                .send(StartAnswer::Lost("the head is shutting down".to_owned()));
+        }
         self.shared.persist();
         for writer in links {
             let _ = write(
@@ -428,37 +436,39 @@ impl Shared {
                 thread_id: thread.to_owned(),
                 spec: spec.clone(),
             };
-            let sent = match self.link(&name).await {
-                Ok(writer) => write(writer, start).await,
-                Err(detail) => Err(detail),
+            let writer = match self.link(&name).await {
+                Ok(writer) => writer,
+                Err(detail) => {
+                    self.abandon(thread);
+                    last = Some(PlacementFailure::LinkFailed { node: name, detail });
+                    continue;
+                }
             };
-            if let Err(detail) = sent {
-                self.abandon(thread);
-                last = Some(PlacementFailure::LinkFailed { node: name, detail });
-                continue;
+            self.persist();
+            if let Err(detail) = write(writer, start).await {
+                self.unconfirmed(thread, &name, &detail, view).await;
+                return Ok(name);
             }
             match tokio::time::timeout(self.options.answer_timeout, answered).await {
-                Ok(Ok(StartAnswer::Started)) => {
-                    self.persist();
-                    return Ok(name);
-                }
+                Ok(Ok(StartAnswer::Started)) => return Ok(name),
                 Ok(Ok(StartAnswer::Rejected(reason))) => {
                     self.abandon(thread);
                     last = Some(PlacementFailure::Rejected { node: name, reason });
                 }
                 Ok(Ok(StartAnswer::Lost(detail))) => {
-                    self.abandon(thread);
-                    last = Some(PlacementFailure::LinkFailed { node: name, detail });
+                    self.unconfirmed(thread, &name, &detail, view).await;
+                    return Ok(name);
                 }
                 Ok(Err(_)) => {
-                    self.abandon(thread);
-                    last = Some(PlacementFailure::LinkFailed {
-                        node: name,
-                        detail: "the start was dropped without an answer".to_owned(),
-                    });
+                    let detail = "the start was dropped without an answer";
+                    self.unconfirmed(thread, &name, detail, view).await;
+                    return Ok(name);
                 }
                 Err(_) => {
-                    self.silent_node(thread, &name, view).await;
+                    if let Err(detail) = self.silent_node(thread, &name, view).await {
+                        self.unconfirmed(thread, &name, &detail, view).await;
+                        return Ok(name);
+                    }
                     last = Some(PlacementFailure::NoAnswer { node: name });
                 }
             }
@@ -469,26 +479,33 @@ impl Shared {
     /// Gives up on a node that did not answer a start, and says so.
     ///
     /// The node may still start the session later, so it is told to end it
-    /// before the next node is asked. Without that, two nodes could end up
-    /// running the same thread.
-    async fn silent_node(self: &Arc<Self>, thread: &str, node: &str, view: &Arc<dyn SessionView>) {
+    /// before the next node is asked. The node handles a thread's frames in
+    /// order, so an `End` that was written lands after the `Start`. An `End`
+    /// that could not be written is returned as an error, and the caller must
+    /// not try another node: two nodes could then run the same thread.
+    async fn silent_node(
+        self: &Arc<Self>,
+        thread: &str,
+        node: &str,
+        view: &Arc<dyn SessionView>,
+    ) -> Result<(), String> {
         let writer = self
             .lock()
             .links
             .get(node)
-            .map(|link| Arc::clone(&link.writer));
+            .map(|link| Arc::clone(&link.writer))
+            .ok_or_else(|| format!("the link to {node} is gone"))?;
+        self.lock().pending.remove(thread);
+        write(
+            writer,
+            Frame::End {
+                version: FRAME_VERSION,
+                thread_id: thread.to_owned(),
+                reason: EndCause::Stopped,
+            },
+        )
+        .await?;
         self.abandon(thread);
-        if let Some(writer) = writer {
-            let _ = write(
-                writer,
-                Frame::End {
-                    version: FRAME_VERSION,
-                    thread_id: thread.to_owned(),
-                    reason: EndCause::Stopped,
-                },
-            )
-            .await;
-        }
         let seconds = self.options.answer_timeout.as_secs();
         self.options.log.warn(
             "a node did not answer a start in time; trying the next node",
@@ -501,6 +518,40 @@ impl Shared {
         let _ = view
             .observe(&notice(format!(
                 "{node} did not answer within {seconds}s; trying the next node"
+            )))
+            .await;
+        Ok(())
+    }
+
+    /// Keeps a thread on a node that may have started its session.
+    ///
+    /// The start reached the node, or may have, but its answer did not come
+    /// back. Asking another node could leave two running the same thread, so
+    /// the thread stays where it is and the link is redialled. If the node
+    /// started the session, its events follow once the link is back; if it
+    /// did not, the next message there is refused by the node and says so.
+    async fn unconfirmed(
+        self: &Arc<Self>,
+        thread: &str,
+        node: &str,
+        detail: &str,
+        view: &Arc<dyn SessionView>,
+    ) {
+        self.lock().pending.remove(thread);
+        self.persist();
+        self.options.log.warn(
+            "a start reached a node but its answer did not come back; the thread stays there",
+            &fields([
+                ("thread", LogValue::from(thread)),
+                ("node", LogValue::from(node)),
+                ("detail", LogValue::from(detail)),
+            ]),
+        );
+        let _ = view
+            .observe(&notice(format!(
+                "the link to {node} dropped before it answered the start, so this thread \
+                 stays on {node}; if the session started there it carries on once the link \
+                 is back, and if not, the next message here says so"
             )))
             .await;
     }
@@ -518,14 +569,16 @@ impl Shared {
         self.persist();
     }
 
-    /// Keeps each admitted thread's node, and how far it was shown, on disk.
+    /// Keeps each thread's node, and how far it was shown, on disk.
+    ///
+    /// A start still waiting for its answer is kept too: the node may have
+    /// started it, and a head that restarts must still know where it is.
     fn persist(&self) {
         let placements = {
             let state = self.lock();
             state
                 .threads
                 .iter()
-                .filter(|(thread, _)| !state.pending.contains_key(*thread))
                 .map(|(thread, placed)| {
                     (
                         thread.clone(),
@@ -808,12 +861,12 @@ impl Shared {
         }
         match frame {
             Frame::Started { thread_id, .. } => {
-                self.answer(&thread_id, StartAnswer::Started);
+                self.answer(node, &thread_id, StartAnswer::Started);
             }
             Frame::Rejected {
                 thread_id, reason, ..
             } => {
-                if !self.answer(&thread_id, StartAnswer::Rejected(reason)) {
+                if !self.answer(node, &thread_id, StartAnswer::Rejected(reason)) {
                     self.tell(
                         &thread_id,
                         format!("the node could not take that message: {reason:?}"),
@@ -859,8 +912,11 @@ impl Shared {
                 reason,
                 ..
             } => {
-                if let Some(placed) = self.lock().threads.get_mut(&thread_id) {
-                    placed.applied = placed.applied.max(to_seq);
+                match self.lock().threads.get_mut(&thread_id) {
+                    Some(placed) if placed.node == node => {
+                        placed.applied = placed.applied.max(to_seq);
+                    }
+                    _ => return Ok(()),
                 }
                 self.tell(
                     &thread_id,
@@ -1027,15 +1083,23 @@ impl Shared {
     }
 
     /// Hands a start its answer, and reports whether one was waiting.
-    fn answer(&self, thread: &str, answer: StartAnswer) -> bool {
-        let pending = self.lock().pending.remove(thread);
-        match pending {
-            Some(pending) => {
-                let _ = pending.answer.send(answer);
-                true
-            }
-            None => false,
+    ///
+    /// Only the node the start was sent to can answer it. A late answer from
+    /// a node that was given up on names the same thread, and must not be
+    /// taken for the answer of the node asked after it.
+    fn answer(&self, node: &str, thread: &str, answer: StartAnswer) -> bool {
+        let mut state = self.lock();
+        if state
+            .pending
+            .get(thread)
+            .is_none_or(|pending| pending.node != node)
+        {
+            return false;
         }
+        let pending = state.pending.remove(thread).expect("the start is waiting");
+        drop(state);
+        let _ = pending.answer.send(answer);
+        true
     }
 
     /// Shows a warning in a thread, in order with its events.
