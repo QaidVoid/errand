@@ -348,6 +348,15 @@ pub enum Frame {
         /// The id the chat service gave the message.
         message_id: String,
     },
+    /// Asks a node to ask its providers for their models again.
+    ///
+    /// The node's catalog is replaced when the asks come back, and the next
+    /// heartbeat carries what they listed, so the head learns the answer the
+    /// way it learns every other thing a node reports.
+    RefreshModels {
+        /// The format version of this frame.
+        version: u8,
+    },
     /// Carries one sequenced event from a session.
     Event {
         /// The format version of this frame.

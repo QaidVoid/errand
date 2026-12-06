@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::{FakeThreads, limits, posts, raw};
+use super::{FakeThreads, config, limits, posts, raw};
 use crate::chat::inbound::InboundDecision;
 use crate::config::schema::{EgressMode, FleetConfig, NodeConfig};
 use crate::fleet::head::{Head, HeadOptions};
@@ -198,6 +198,7 @@ fn head(
     registry.load();
     let replies = Arc::clone(replies);
     Head::new(HeadOptions {
+        config: config(),
         placer: Arc::new(Placer::new(Some(fleet))),
         dial: Arc::new(SshDial::new(head_state, said())),
         threads: Arc::clone(threads) as Arc<dyn ThreadFactory>,
@@ -232,6 +233,7 @@ fn serve_node(node_state: &str) -> Arc<ScriptedSessions> {
         admission: Arc::new(Admission::new(["acme"], EgressMode::Proxy)),
         catalog: crate::provider::discover::Catalog::default(),
         usage: Arc::default(),
+        refresh_models: None,
         log: said(),
     }));
     let listener = socket::listen(node_state, &said()).expect("the node socket binds");

@@ -27,6 +27,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::chat::inbound::{InboundDecision, RawMessage};
 use crate::chat::render::thread_name;
 use crate::chat::render::{listed_models, model_pages, usage_card};
+use crate::config::live::LiveConfig;
 use crate::daemon::{ReplyInChannel, SlashCommand};
 use crate::fleet::placement::{
     Channel, ConfiguredNode, Dial, FrameReader, FrameWriter, PlacementFailure, Placer, Reservation,
@@ -79,6 +80,8 @@ pub const LINK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What a head needs to place and drive sessions.
 pub struct HeadOptions {
+    /// The configuration in force, read for who counts as an operator.
+    pub config: LiveConfig,
     /// The configured nodes and their capacity.
     pub placer: Arc<Placer>,
     /// Opens a channel to a node.
@@ -331,7 +334,10 @@ impl Head {
                 }
                 if is_addressed_to_bot(&message.content) {
                     if is_command(&message.content) {
-                        let answer = self.shared.answer_in_channel(&message.content);
+                        let answer = self
+                            .shared
+                            .answer_in_channel(&message.content, &message.author_id)
+                            .await;
                         self.shared.reply(message, answer).await;
                     }
                     return;
@@ -355,7 +361,11 @@ impl Head {
             .as_deref()
             .is_some_and(|thread_id| self.places(thread_id));
         if !placed {
-            return self.shared.answer_in_channel(&command.content).words();
+            return self
+                .shared
+                .answer_in_channel(&command.content, &command.user_id)
+                .await
+                .words();
         }
         let thread_id = command
             .thread_id
@@ -484,7 +494,9 @@ impl Shared {
             return;
         }
         if is_addressed_to_bot(&message.content) {
-            let answer = self.answer_in_channel(&message.content);
+            let answer = self
+                .answer_in_channel(&message.content, &message.author_id)
+                .await;
             self.reply(message, answer).await;
             return;
         }
@@ -1112,7 +1124,10 @@ impl Shared {
             Frame::Hello { .. } | Frame::Withdraw { .. } => {}
             Frame::NodeLost { reason, .. } => return Err(format!("the node reported {reason:?}")),
             Frame::Shutdown { .. } => return Err("the node is shutting down".to_owned()),
-            Frame::Start { .. } | Frame::Deliver { .. } | Frame::End { .. } => {
+            Frame::Start { .. }
+            | Frame::Deliver { .. }
+            | Frame::End { .. }
+            | Frame::RefreshModels { .. } => {
                 self.options.log.warn(
                     "a node sent a frame meant for a node",
                     &fields([("node", LogValue::from(node))]),
@@ -1122,11 +1137,24 @@ impl Shared {
         Ok(())
     }
 
+    /// Whether this account may ask the providers again, under the
+    /// configuration in force.
+    fn is_operator(&self, author_id: &str) -> bool {
+        self.options
+            .config
+            .get()
+            .chat
+            .as_ref()
+            .is_some_and(|chat| chat.operator_user_ids.iter().any(|id| id == author_id))
+    }
+
     /// Answers a command typed in the channel from what the nodes reported.
     ///
-    /// Nothing here waits on a node. A command that acts on a node's host,
-    /// rather than describing the fleet, is refused with where to ask.
-    fn answer_in_channel(&self, content: &str) -> Answer {
+    /// Nothing here waits on a node's answer. A command that acts on a
+    /// node's host, rather than describing the fleet, is refused with where
+    /// to ask; `!models refresh` is the one that reaches every node, since
+    /// each keeps its own catalog.
+    async fn answer_in_channel(self: &Arc<Self>, content: &str, author_id: &str) -> Answer {
         if let Some(card) = answer_without_session(content) {
             return Answer::Card(card);
         }
@@ -1156,10 +1184,58 @@ impl Shared {
             "!usage" => Answer::Text(
                 "a head shows the windows its nodes last read; say `!usage` alone".to_owned(),
             ),
+            "!models" if argument_of(content, "!models") != "refresh" => Answer::Text(
+                "say `!models refresh` to ask every node's providers for their models again"
+                    .to_owned(),
+            ),
+            "!models" => self.refresh_nodes_models(author_id).await,
             _ => Answer::Text(
                 "that command runs on a node, so say it inside a session thread".to_owned(),
             ),
         }
+    }
+
+    /// Asks every node to ask its providers for their models again.
+    ///
+    /// Each node rebuilds its own catalog, and what they listed reaches the
+    /// head on the next heartbeat, so the answer here is only what the
+    /// asking came to.
+    async fn refresh_nodes_models(self: &Arc<Self>, author_id: &str) -> Answer {
+        if !self.is_operator(author_id) {
+            return Answer::Text("only an operator may ask the providers again".to_owned());
+        }
+        let mut asked = 0_usize;
+        let mut unreachable = Vec::new();
+        for node in self.options.placer.nodes() {
+            let name = node.name.clone();
+            let sent = match self.link(&name).await {
+                Ok(writer) => write(
+                    writer,
+                    Frame::RefreshModels {
+                        version: FRAME_VERSION,
+                    },
+                    self.options.link_timeout,
+                )
+                .await
+                .is_ok(),
+                Err(_) => false,
+            };
+            if sent {
+                asked += 1;
+            } else {
+                unreachable.push(name);
+            }
+        }
+        let mut said = format!(
+            "asked {asked} node{} to ask their providers for their models again; \
+             `!model` shows what they report",
+            if asked == 1 { "" } else { "s" }
+        );
+        if !unreachable.is_empty() {
+            use std::fmt::Write as _;
+            let _ = write!(said, "; could not reach {}", unreachable.join(", "));
+        }
+        Answer::Text(said)
     }
 
     /// Each configured node's state and load, as the registry last saw it.

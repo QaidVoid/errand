@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use super::{Head, HeadOptions};
 use crate::chat::inbound::{InboundDecision, RawMessage};
+use crate::config::live::LiveConfig;
 use crate::config::schema::{FleetConfig, LimitsConfig, NodeConfig};
+use crate::config::validate::validate_config;
 use crate::daemon::SlashCommand;
 use crate::fleet::placement::{Channel, ConfiguredNode, Dial, FrameReader, FrameWriter, Placer};
 use crate::fleet::registry::NodeRegistry;
@@ -19,6 +21,7 @@ use crate::session::event::{Answer, SessionEvent};
 use crate::session::manager::{CreatedThread, FoundView, MadeThread, ThreadFactory};
 use crate::session::session::IncomingMessage;
 use crate::session::views::{SessionView, ViewError};
+use serde_json::json;
 
 fn silent() -> Logger {
     Logger::new(LogFields::new(), Arc::new(|_level, _line| {}))
@@ -32,6 +35,28 @@ fn limits(sessions: u32) -> LimitsConfig {
         max_queue_wait_ms: 1_000,
         allowed_attachment_hosts: Vec::new(),
     }
+}
+
+/// A valid configuration whose operator is the author every scripted
+/// message carries.
+fn config() -> LiveConfig {
+    LiveConfig::new(
+        validate_config(&json!({
+            "chat": {
+                "token": "a.token.value",
+                "channelId": "chan",
+                "allowedUserIds": ["owner"],
+                "operatorUserIds": ["owner"],
+            },
+            "agent": {
+                "provider": "zai",
+                "providers": { "zai": { "credential": "a-credential" } },
+            },
+            "projectRoot": "/tmp/p",
+            "stateDir": "/tmp/s",
+        }))
+        .expect("the test configuration is accepted"),
+    )
 }
 
 fn fleet(nodes: &[(&str, u32)]) -> FleetConfig {
@@ -339,6 +364,7 @@ fn harness_over(
     let replies = Arc::new(Mutex::new(Vec::new()));
     let kept = Arc::clone(&replies);
     let head = Head::new(HeadOptions {
+        config: config(),
         placer: Arc::new(Placer::new(Some(fleet))),
         dial: Arc::new(FakeDial(Arc::clone(&nodes))),
         threads: Arc::clone(&threads) as Arc<dyn ThreadFactory>,
@@ -388,9 +414,13 @@ impl Harness {
 }
 
 fn raw(id: &str, content: &str) -> RawMessage {
+    raw_as("owner", id, content)
+}
+
+fn raw_as(author_id: &str, id: &str, content: &str) -> RawMessage {
     RawMessage {
         id: id.to_owned(),
-        author_id: "owner".to_owned(),
+        author_id: author_id.to_owned(),
         author_name: Some("OctoCat".to_owned()),
         author_is_bot: false,
         channel_id: "channel".to_owned(),
@@ -1093,6 +1123,79 @@ async fn channel_commands_are_answered_from_node_reports() {
         starts(&harness.nodes.received("build-2")),
         Vec::<String>::new()
     );
+}
+
+/// `!models refresh` is the one channel command that reaches the nodes,
+/// since each keeps its own catalog; a node that cannot be dialled is
+/// named in the answer rather than silently skipped.
+#[tokio::test]
+async fn models_refresh_reaches_every_node() {
+    let fleet = fleet(&[("build-1", 2), ("build-2", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[("build-2", Script::Unreachable)]));
+
+    harness
+        .head
+        .handle(raw("m-1", "!models refresh"), InboundDecision::Start)
+        .await;
+
+    let refreshed = |node: &str| {
+        harness
+            .nodes
+            .received(node)
+            .iter()
+            .any(|frame| matches!(frame, Frame::RefreshModels { .. }))
+    };
+    assert!(refreshed("build-1"));
+    assert!(!refreshed("build-2"));
+    let said = harness.replies();
+    assert!(
+        said.iter().any(|reply| reply.contains("asked 1 node")),
+        "{said:?}"
+    );
+    assert!(
+        said.iter()
+            .any(|reply| reply.contains("could not reach build-2")),
+        "{said:?}"
+    );
+}
+
+/// Asking the providers again is an operator's, and `!models` alone only
+/// points at the refresh rather than asking.
+#[tokio::test]
+async fn models_refresh_is_an_operators_ask() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+
+    harness
+        .head
+        .handle(
+            raw_as("stranger", "m-1", "!models refresh"),
+            InboundDecision::Start,
+        )
+        .await;
+    assert!(
+        harness
+            .replies()
+            .iter()
+            .any(|reply| reply.contains("only an operator")),
+        "{:?}",
+        harness.replies()
+    );
+    assert!(harness.nodes.dialed().is_empty());
+
+    harness
+        .head
+        .handle(raw("m-2", "!models"), InboundDecision::Start)
+        .await;
+    assert!(
+        harness
+            .replies()
+            .iter()
+            .any(|reply| reply.contains("!models refresh")),
+        "{:?}",
+        harness.replies()
+    );
+    assert!(harness.nodes.dialed().is_empty());
 }
 
 #[tokio::test]

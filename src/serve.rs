@@ -48,7 +48,7 @@ use crate::config::watch::{AfterReload, POLL, watch};
 use crate::daemon::SlashCommand;
 use crate::daemon::StartError;
 use crate::daemon::maintenance::Restarter;
-use crate::daemon::{Daemon, DaemonOptions, ReplyInChannel, ReplyWithFile};
+use crate::daemon::{Daemon, DaemonOptions, RefreshModels, ReplyInChannel, ReplyWithFile};
 use crate::daemon::{create_sandbox, probe_sandbox};
 use crate::fleet::head::{
     HEARTBEAT_EVERY, Head, HeadOptions, LINK_TIMEOUT, REDIAL_FIRST, START_ANSWER_TIMEOUT,
@@ -1577,6 +1577,7 @@ async fn run_head(
         None => (config.agent.provider.clone(), String::new()),
     };
     let head = Arc::new(Head::new(HeadOptions {
+        config: live.clone(),
         placer: Arc::new(Placer::new(config.fleet.as_ref())),
         dial: Arc::new(SshDial::new(&config.state_dir, log.clone())),
         threads,
@@ -2139,6 +2140,33 @@ async fn run(
         live.clone(),
         log.clone(),
     );
+    // Cloned here rather than moved into this closure, because the
+    // watcher below derives the catalog from the same values when the
+    // file changes. The node daemon holds the same ask, so a head's
+    // `!models refresh` reaches the providers through either role.
+    let refresh_models: RefreshModels = {
+        let store = store.clone();
+        let catalog = catalog.clone();
+        let live = live.clone();
+        let log = log.clone();
+        Arc::new(move || {
+            let (live, store, log, catalog) =
+                (live.clone(), store.clone(), log.clone(), catalog.clone());
+            Box::pin(async move {
+                let config = live.get();
+                let outcomes = rebuild_catalog(
+                    &config.agent,
+                    |_| true,
+                    store.as_deref(),
+                    &log,
+                    &catalog,
+                    provider_fetch_ms(&config.timeouts),
+                )
+                .await;
+                models_refreshed(&outcomes)
+            }) as Pin<Box<dyn Future<Output = String> + Send>>
+        })
+    };
     let daemon = Arc::new(Daemon::new(DaemonOptions {
         config: live.clone(),
         deployment: deployment.to_owned(),
@@ -2207,32 +2235,7 @@ async fn run(
         public_url: config.web.as_ref().and_then(|web| web.public_url.clone()),
         operator_ids: Some(operator_ids),
         catalog: catalog.clone(),
-        refresh_models: Some({
-            // Cloned here rather than moved into this closure, because the
-            // watcher below derives the catalog from the same values when the
-            // file changes.
-            let store = store.clone();
-            let catalog = catalog.clone();
-            let live = live.clone();
-            let log = log.clone();
-            Arc::new(move || {
-                let (live, store, log, catalog) =
-                    (live.clone(), store.clone(), log.clone(), catalog.clone());
-                Box::pin(async move {
-                    let config = live.get();
-                    let outcomes = rebuild_catalog(
-                        &config.agent,
-                        |_| true,
-                        store.as_deref(),
-                        &log,
-                        &catalog,
-                        provider_fetch_ms(&config.timeouts),
-                    )
-                    .await;
-                    models_refreshed(&outcomes)
-                }) as Pin<Box<dyn Future<Output = String> + Send>>
-            })
-        }),
+        refresh_models: Some(refresh_models.clone()),
         delegate_base_url,
         unavailable,
         spent_accounts,
@@ -2276,6 +2279,7 @@ async fn run(
             admission: Arc::new(Admission::from_config(config)),
             catalog: catalog.clone(),
             usage: keep_usage(&sources),
+            refresh_models: Some(refresh_models),
             log: log.clone(),
         }));
         let listener = match socket::listen(&config.state_dir, log) {

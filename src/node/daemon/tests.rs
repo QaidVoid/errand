@@ -7,6 +7,7 @@ use super::{
     Admission, BoxFuture, Message, NodeDaemon, NodeDaemonOptions, RejectReason, SessionOps, Spec,
 };
 use crate::config::schema::EgressMode;
+use crate::daemon::RefreshModels;
 use crate::log::{LogFields, Logger};
 use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, Limits};
 use crate::provider::usage::Provider429Counter;
@@ -139,6 +140,7 @@ fn daemon(ops: Arc<FakeOps>) -> NodeDaemon {
         admission: Arc::new(Admission::new(["acme"], EgressMode::Proxy)),
         catalog: crate::provider::discover::Catalog::default(),
         usage: Arc::default(),
+        refresh_models: None,
         log: silent(),
     })
 }
@@ -480,6 +482,7 @@ async fn a_heartbeat_reports_the_models_served_and_the_usage_read() {
         admission: Arc::new(Admission::new(["acme"], EgressMode::Proxy)),
         catalog,
         usage: Arc::new(std::sync::Mutex::new(vec![window.clone()])),
+        refresh_models: None,
         log: silent(),
     });
     node.attach(BTreeMap::new());
@@ -503,4 +506,48 @@ async fn a_heartbeat_reports_the_models_served_and_the_usage_read() {
         }]
     );
     assert_eq!(usage, &[window]);
+}
+
+/// A refresh ask runs the injected ask beside the link, so the frames
+/// behind it are not held for the providers' answers.
+#[tokio::test]
+async fn a_refresh_models_frame_asks_the_providers_again() {
+    let ops = Arc::new(FakeOps::default());
+    let (asked, asked_rx) = tokio::sync::oneshot::channel::<()>();
+    let asked = Arc::new(Mutex::new(Some(asked)));
+    let refresh_models: RefreshModels = {
+        let asked = Arc::clone(&asked);
+        Arc::new(move || {
+            let asked = Arc::clone(&asked);
+            Box::pin(async move {
+                if let Some(asked) = asked.lock().expect("the asked lock").take() {
+                    let _ = asked.send(());
+                }
+                "asked".to_owned()
+            })
+        })
+    };
+    let node = NodeDaemon::new(NodeDaemonOptions {
+        node: "node-1".to_owned(),
+        ops,
+        limits: limits(),
+        provider429: Provider429Counter::default(),
+        admission: Arc::new(Admission::new(["acme"], EgressMode::Proxy)),
+        catalog: crate::provider::discover::Catalog::default(),
+        usage: Arc::default(),
+        refresh_models: Some(refresh_models),
+        log: silent(),
+    });
+
+    let frames = node
+        .handle(Frame::RefreshModels {
+            version: FRAME_VERSION,
+        })
+        .await
+        .expect("the frame is handled");
+    assert!(frames.is_empty());
+    tokio::time::timeout(std::time::Duration::from_secs(5), asked_rx)
+        .await
+        .expect("the providers were asked")
+        .expect("the ask was signalled");
 }

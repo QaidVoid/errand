@@ -116,6 +116,7 @@ fn node(ops: Arc<FakeOps>) -> NodeDaemon {
         admission: Arc::new(Admission::new(["acme"], EgressMode::Proxy)),
         catalog: crate::provider::discover::Catalog::default(),
         usage: Arc::default(),
+        refresh_models: None,
         log: silent(),
     })
 }

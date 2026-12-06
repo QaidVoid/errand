@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::schema::{Config, EgressMode, NetworkMode};
+use crate::daemon::RefreshModels;
 use crate::log::{LogValue, Logger, fields};
 use crate::node::protocol::{
     EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, ServedModel, Spec, UsageWindow,
@@ -169,6 +170,8 @@ pub struct NodeDaemonOptions {
     pub catalog: Catalog,
     /// Each provider's usage window as last read, reported on each heartbeat.
     pub usage: Arc<Mutex<Vec<UsageWindow>>>,
+    /// Asks the providers for their models again when the head asks.
+    pub refresh_models: Option<RefreshModels>,
     /// Where the daemon reports link and session transitions.
     pub log: Logger,
 }
@@ -318,6 +321,23 @@ impl NodeDaemon {
                     "a message was taken back",
                     &fields([("thread", LogValue::from(thread_id))]),
                 );
+                Ok(Vec::new())
+            }
+            Frame::RefreshModels { .. } => {
+                // The asks are network calls that can take a while, so they
+                // run beside the link rather than holding its frames. The
+                // catalog they replace reaches the head on the next
+                // heartbeat.
+                if let Some(refresh) = self.options.refresh_models.clone() {
+                    let log = self.options.log.clone();
+                    tokio::spawn(async move {
+                        let said = refresh().await;
+                        log.info(
+                            "the providers were asked for their models again",
+                            &fields([("detail", LogValue::from(said))]),
+                        );
+                    });
+                }
                 Ok(Vec::new())
             }
             Frame::Hello { .. } | Frame::Heartbeat { .. } => {
@@ -503,6 +523,7 @@ fn frame_version(frame: &Frame) -> u8 {
         | Frame::Heartbeat { version, .. }
         | Frame::Gap { version, .. }
         | Frame::Withdraw { version, .. }
+        | Frame::RefreshModels { version }
         | Frame::Event { version, .. }
         | Frame::Shutdown { version }
         | Frame::NodeLost { version, .. } => *version,
