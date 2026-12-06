@@ -1344,6 +1344,46 @@ async fn a_turn_that_failed_after_speaking_says_why() {
     .await;
 }
 
+/// An error the agent reports mid-turn is a notice of its own, not a
+/// paragraph of the answer, so the thread shows it separately rather than
+/// running it into the words around it.
+#[tokio::test(start_paused = true)]
+async fn an_agent_error_is_a_notice_not_an_answer_paragraph() {
+    with_session(SessionTestCase::default(), |harness| {
+        Box::pin(async move {
+            let controls = harness.controls();
+            controls.update(&json!({
+                "sessionUpdate": "_kage/turn", "phase": "start" }));
+            controls.update(&json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Looking." } }));
+            controls.update(&json!({
+                "sessionUpdate": "_kage/notice",
+                "text": "provider error (rate limited)" }));
+            settle().await;
+
+            let notices = harness.thread.notices();
+            assert!(
+                notices.iter().any(|(text, level)| {
+                    *level == NoticeLevel::Warning
+                        && text.contains("the agent reported an error")
+                        && text.contains("rate limited")
+                }),
+                "{notices:?}"
+            );
+            assert!(
+                !harness
+                    .thread
+                    .posts()
+                    .iter()
+                    .any(|text| text.contains("rate limited")),
+                "the error must not join the answer's posts"
+            );
+        })
+    })
+    .await;
+}
+
 /// A provider 429 that reaches the retry path is counted, so the node can
 /// report it on its heartbeat. A quota 429 is permanent and does not count.
 #[tokio::test(start_paused = true)]

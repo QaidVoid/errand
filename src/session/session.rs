@@ -1185,32 +1185,40 @@ impl Running {
                         // as the one its settle reacts on.
                         self.options.scheduler.release(&ticket);
                         self.views.send(SessionEvent::Waiting { text: None }).await;
-                        self.say(&spent.unwrap_or_default()).await;
+                        self.notify(&spent.unwrap_or_default(), NoticeLevel::Warning)
+                            .await;
                         self.react(&message.id, ReactionOutcome::Failed).await;
                     } else {
                         self.ticket = Some(ticket);
                         self.current_message_id = Some(message.id);
                         self.views.send(SessionEvent::Waiting { text: None }).await;
-                        self.say(&spent.unwrap_or_default()).await;
+                        self.notify(&spent.unwrap_or_default(), NoticeLevel::Warning)
+                            .await;
                         self.settle_turn(ReactionOutcome::Failed).await;
                     }
                 }
                 Signal::Expired { message_id, said } => {
                     self.views.send(SessionEvent::Waiting { text: None }).await;
-                    self.say(&format!(
-                        "this message waited longer than the queue allows and was not sent: {said}"
-                    ))
+                    self.notify(
+                        &format!(
+                            "this message waited longer than the queue allows and was not sent: {said}"
+                        ),
+                        NoticeLevel::Warning,
+                    )
                     .await;
                     self.react(&message_id, ReactionOutcome::Failed).await;
                 }
                 Signal::Ungranted { host } => {
                     if !self.ended {
-                        self.say(&format!(
-                            "this session tried to reach `{host}`, which is not on the egress \
-                             allowlist or granted. `!grant {host}` lets its next connection \
-                             through, and `!grant {host} 10m` or `!grant {host} always` lets \
-                             it through for longer"
-                        ))
+                        self.notify(
+                            &format!(
+                                "this session tried to reach `{host}`, which is not on the egress \
+                                 allowlist or granted. `!grant {host}` lets its next connection \
+                                 through, and `!grant {host} 10m` or `!grant {host} always` lets \
+                                 it through for longer"
+                            ),
+                            NoticeLevel::Warning,
+                        )
                         .await;
                     }
                 }
@@ -1278,8 +1286,11 @@ impl Running {
                         "the agent reported an error",
                         &fields([("detail", LogValue::from(detail.as_str()))]),
                     );
-                    self.say(&format!("the agent reported an error: {detail}"))
-                        .await;
+                    self.notify(
+                        &format!("the agent reported an error: {detail}"),
+                        NoticeLevel::Warning,
+                    )
+                    .await;
                 }
                 Signal::CommandRejected { command, detail } => {
                     // A prompt answered with an error is a run that failed,
@@ -1303,7 +1314,7 @@ impl Running {
                     // this. Reporting and settling here is what keeps the
                     // thread from going quiet and the admission slot from
                     // leaking.
-                    self.say(&line).await;
+                    self.notify(&line, NoticeLevel::Warning).await;
                     self.settle_turn(ReactionOutcome::Failed).await;
                     self.start_pending_turn().await;
                 }
@@ -1335,7 +1346,7 @@ impl Running {
                             ("detail", LogValue::from(detail.as_str())),
                         ]),
                     );
-                    self.say(&message).await;
+                    self.notify(&message, NoticeLevel::Warning).await;
                     self.settle_turn(ReactionOutcome::Failed).await;
                     self.start_pending_turn().await;
                 }
@@ -1351,15 +1362,19 @@ impl Running {
                         .await;
                 }
                 Signal::DialogTimeout => {
-                    self.say(
+                    self.notify(
                         "the question went unanswered for too long and was cancelled; the session is still running",
+                        NoticeLevel::Warning,
                     )
                     .await;
                 }
                 Signal::UnsupportedDialog => {
-                    self.say(&warning_line(
-                        "the agent asked for a text editor, which a thread cannot provide; it was told to carry on without one",
-                    ))
+                    self.notify(
+                        &warning_line(
+                            "the agent asked for a text editor, which a thread cannot provide; it was told to carry on without one",
+                        ),
+                        NoticeLevel::Warning,
+                    )
                     .await;
                 }
                 Signal::ProtocolViolation(detail) => {
@@ -1415,8 +1430,9 @@ impl Running {
                 if self.abort_in_flight {
                     self.abort_in_flight = false;
                     self.abort_timer = None;
-                    self.say(
+                    self.notify(
                         "the agent did not confirm the interruption, so the session was force stopped",
+                        NoticeLevel::Warning,
                     )
                     .await;
                     self.end_because(
@@ -1519,10 +1535,13 @@ impl Running {
         );
         self.grants = Some(Arc::new(store));
         if let Some(why) = problem {
-            self.say(&format!(
-                "the hosts granted to this thread could not be read, so it starts with none \
-                 granted: {why}"
-            ))
+            self.notify(
+                &format!(
+                    "the hosts granted to this thread could not be read, so it starts with none \
+                     granted: {why}"
+                ),
+                NoticeLevel::Warning,
+            )
             .await;
         }
     }
@@ -1605,8 +1624,11 @@ impl Running {
         self.sandbox = match (self.options.launcher)(launch).await {
             Ok(sandbox) => Some(sandbox),
             Err(error) => {
-                self.say(&format!("could not start this session: {}", reason(&error)))
-                    .await;
+                self.notify(
+                    &format!("could not start this session: {}", reason(&error)),
+                    NoticeLevel::Warning,
+                )
+                .await;
                 self.finish(EndReason::StartupFailed).await;
                 return false;
             }
@@ -1750,8 +1772,11 @@ impl Running {
         if let Some(reason) = exit_report {
             self.report_gone(&reason).await;
         } else {
-            self.say(&format!("this session could not start: {error}"))
-                .await;
+            self.notify(
+                &format!("this session could not start: {error}"),
+                NoticeLevel::Warning,
+            )
+            .await;
         }
         self.finish(EndReason::StartupFailed).await;
     }
@@ -1800,6 +1825,21 @@ impl Running {
         }
     }
 
+    /// Reports something the daemon did while the session runs.
+    ///
+    /// A notice rather than [`Self::say`]: the thread shows it as its own
+    /// message, so it never joins the answer still being written the way a
+    /// posted line would.
+    async fn notify(&self, text: &str, level: NoticeLevel) {
+        self.views
+            .send(SessionEvent::Notice {
+                text: text.to_owned(),
+                level,
+                card: None,
+            })
+            .await;
+    }
+
     async fn react(&self, message_id: &str, outcome: ReactionOutcome) {
         self.views
             .send(SessionEvent::Reaction {
@@ -1841,10 +1881,13 @@ impl Running {
         .await;
 
         for refusal in &outcome.refused {
-            self.say(&warning_line(&format!(
-                "`{}` was not taken: {}",
-                refusal.name, refusal.reason
-            )))
+            self.notify(
+                &warning_line(&format!(
+                    "`{}` was not taken: {}",
+                    refusal.name, refusal.reason
+                )),
+                NoticeLevel::Warning,
+            )
             .await;
         }
 
@@ -1887,7 +1930,8 @@ impl Running {
                     "could not describe an attached image",
                     &fields([("detail", LogValue::from(error.clone()))]),
                 );
-                self.say(&warning_line(&error)).await;
+                self.notify(&warning_line(&error), NoticeLevel::Warning)
+                    .await;
                 Attached {
                     note,
                     images: Vec::new(),
@@ -1916,10 +1960,13 @@ impl Running {
             self.react(&message.id, ReactionOutcome::Accepted).await;
             return;
         }
-        self.say(&question_line(&format!(
-            "that did not answer the question. {}",
-            dialog_lines(dialog)
-        )))
+        self.notify(
+            &question_line(&format!(
+                "that did not answer the question. {}",
+                dialog_lines(dialog)
+            )),
+            NoticeLevel::Warning,
+        )
         .await;
     }
 
@@ -1957,7 +2004,7 @@ impl Running {
         // a spent window is answered with when to come back rather than with
         // a turn that starts and then fails against the provider.
         if let Some(spent) = self.check_unavailable().await {
-            self.say(&spent).await;
+            self.notify(&spent, NoticeLevel::Warning).await;
             self.react(&message.id, ReactionOutcome::Failed).await;
             return;
         }
@@ -1974,8 +2021,9 @@ impl Running {
         // One held prompt at a time: the pending one starts the moment the
         // running turn settles, so a second held one would never run at all.
         if self.pending_turn.is_some() {
-            self.say(
+            self.notify(
                 "a prompt is already waiting for the running turn to settle, so this one was not taken",
+                NoticeLevel::Warning,
             )
             .await;
             self.react(&message.id, ReactionOutcome::Failed).await;
@@ -2036,7 +2084,7 @@ impl Running {
                     .await;
             }
             SubmitOutcome::Rejected { reason } => {
-                self.say(&reason).await;
+                self.notify(&reason, NoticeLevel::Warning).await;
                 self.react(&message.id, ReactionOutcome::Failed).await;
             }
             SubmitOutcome::Queued { position } => {
@@ -2068,8 +2116,9 @@ impl Running {
                     // from: a second would replace the first and never run.
                     self.options.scheduler.release(&ticket);
                     self.views.send(SessionEvent::Waiting { text: None }).await;
-                    self.say(
+                    self.notify(
                         "a prompt is already waiting for the running turn to settle, so this one was not taken",
+                        NoticeLevel::Warning,
                     )
                     .await;
                     self.react(&message.id, ReactionOutcome::Failed).await;
@@ -2129,8 +2178,11 @@ impl Running {
             )
         });
         if !sent {
-            self.say("the agent is not accepting prompts; this session has ended")
-                .await;
+            self.notify(
+                "the agent is not accepting prompts; this session has ended",
+                NoticeLevel::Warning,
+            )
+            .await;
             self.settle_turn(ReactionOutcome::Failed).await;
             self.finish(EndReason::Crashed).await;
         }
@@ -2174,8 +2226,11 @@ impl Running {
             client.steer(&introduced, (!images.is_empty()).then(|| images.clone()))
         });
         if !sent {
-            self.say("the agent is not accepting anything further; this session has ended")
-                .await;
+            self.notify(
+                "the agent is not accepting anything further; this session has ended",
+                NoticeLevel::Warning,
+            )
+            .await;
             self.react(&message.id, ReactionOutcome::Failed).await;
         }
     }
