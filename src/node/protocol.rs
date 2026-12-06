@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::provider::discover::ProviderRefresh;
 use crate::session::event::SessionEvent;
 
 /// The version written into every new frame.
@@ -227,6 +228,17 @@ pub struct UsageWindow {
     pub resets_at: Option<i64>,
 }
 
+/// What a node's catalog rebuild came to, carried once on the heartbeat
+/// after the rebuild finished.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsRefresh {
+    /// The ask the head sent, echoed so its answer can be matched.
+    pub nonce: u64,
+    /// One entry per provider the node asked.
+    pub providers: Vec<ProviderRefresh>,
+}
+
 /// One message on the link between a head and a node.
 ///
 /// The tag names the message and every variant carries its own format
@@ -325,6 +337,10 @@ pub enum Frame {
         /// `!usage` asked on the head.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         usage: Vec<UsageWindow>,
+        /// The catalog rebuild a refresh ask produced, sent once on the
+        /// heartbeat after it finished.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh: Option<ModelsRefresh>,
     },
     /// Reports a range of sequences that can no longer be replayed.
     Gap {
@@ -356,6 +372,10 @@ pub enum Frame {
     RefreshModels {
         /// The format version of this frame.
         version: u8,
+        /// Names this ask, so the report the node sends back can be matched
+        /// to it when several are in flight.
+        #[serde(default)]
+        nonce: u64,
     },
     /// Carries one sequenced event from a session.
     Event {

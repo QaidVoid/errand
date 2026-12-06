@@ -523,7 +523,7 @@ async fn a_refresh_models_frame_asks_the_providers_again() {
                 if let Some(asked) = asked.lock().expect("the asked lock").take() {
                     let _ = asked.send(());
                 }
-                "asked".to_owned()
+                Vec::new()
             })
         })
     };
@@ -542,6 +542,7 @@ async fn a_refresh_models_frame_asks_the_providers_again() {
     let frames = node
         .handle(Frame::RefreshModels {
             version: FRAME_VERSION,
+            nonce: 7,
         })
         .await
         .expect("the frame is handled");
@@ -550,4 +551,32 @@ async fn a_refresh_models_frame_asks_the_providers_again() {
         .await
         .expect("the providers were asked")
         .expect("the ask was signalled");
+
+    // What the ask came to rides the next heartbeat, once.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let answer = node
+        .handle(Frame::Hello {
+            version: FRAME_VERSION,
+            applied_seq: BTreeMap::new(),
+        })
+        .await
+        .expect("the frame is handled");
+    let [Frame::Heartbeat { refresh, .. }] = answer.as_slice() else {
+        panic!("a heartbeat answers a hello: {answer:?}");
+    };
+    let report = refresh.as_ref().expect("the heartbeat carries the report");
+    assert_eq!(report.nonce, 7);
+    assert!(report.providers.is_empty());
+
+    let answer = node
+        .handle(Frame::Hello {
+            version: FRAME_VERSION,
+            applied_seq: BTreeMap::new(),
+        })
+        .await
+        .expect("the frame is handled");
+    let [Frame::Heartbeat { refresh, .. }] = answer.as_slice() else {
+        panic!("a heartbeat answers a hello: {answer:?}");
+    };
+    assert!(refresh.is_none(), "the report is sent once");
 }

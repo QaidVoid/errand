@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use crate::admission::scheduler::{Scheduler, SystemClock};
 use crate::chat::budget::BudgetClass;
 use crate::chat::inbound::{InboundDecision, RawMessage};
-use crate::chat::render::{listed_models, model_pages};
+use crate::chat::render::{listed_models, model_pages, models_refresh_report};
 use crate::chat::threads::ChatBudget;
 use crate::config::duration::parse_duration;
 use crate::config::live::LiveConfig;
@@ -26,7 +26,7 @@ use crate::config::schema::{
 use crate::log::now_ms;
 use crate::log::{LogValue, Logger, fields};
 use crate::memory::store::{MemoryStore, Scope};
-use crate::provider::discover::Catalog;
+use crate::provider::discover::{Catalog, ProviderRefresh};
 use crate::provider::images::{Picture, endpoint_with_effort};
 use crate::provider::speech;
 use crate::sandbox::Backend;
@@ -337,9 +337,9 @@ pub type PowerOff =
 pub type DescribeUsage =
     Arc<dyn Fn(bool) -> Pin<Box<dyn Future<Output = Card> + Send>> + Send + Sync>;
 
-/// Asks the providers for their models again, and says what came of it.
+/// Asks the providers for their models again, and says what each came to.
 pub type RefreshModels =
-    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = String> + Send>> + Send + Sync>;
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Vec<ProviderRefresh>> + Send>> + Send + Sync>;
 
 /// Posts an answer back to the channel, outside any thread.
 pub type ReplyInChannel =
@@ -942,7 +942,7 @@ impl Daemon {
         }
         match &self.options.refresh_models {
             None => Some("no provider is set to be asked for its models".to_owned()),
-            Some(refresh) => Some(refresh().await),
+            Some(refresh) => Some(models_refresh_report(&refresh().await)),
         }
     }
 

@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use futures_util::future::join_all;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::models::{AvailableModel, available_models};
@@ -120,6 +121,36 @@ pub fn with_discovered(definition: &Value, found: &[Value]) -> Value {
 /// What asking one provider came to: how many models it listed, or why it
 /// could not be asked.
 pub type Outcome = (String, Result<usize, String>);
+
+/// What asking one provider for its models again came to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderRefresh {
+    /// The provider's configured name.
+    pub provider: String,
+    /// How the ask came out.
+    pub result: ProviderRefreshResult,
+}
+
+/// How asking one provider for its models again came out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderRefreshResult {
+    /// The provider listed; these are the counts that moved.
+    Listed {
+        /// How many models the listing now holds.
+        total: u32,
+        /// How many the listing gained.
+        added: u32,
+        /// How many the listing lost.
+        removed: u32,
+    },
+    /// The ask failed, and the last listing stayed.
+    Failed {
+        /// Why the provider could not be asked.
+        reason: String,
+    },
+}
 
 /// Asks the providers `ask` names, whose definitions say to.
 ///

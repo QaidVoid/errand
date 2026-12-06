@@ -228,6 +228,7 @@ fn frames() -> Vec<Frame> {
             models: Vec::new(),
             aliases: BTreeMap::new(),
             usage: Vec::new(),
+            refresh: None,
         },
         Frame::Gap {
             version: FRAME_VERSION,
@@ -564,6 +565,7 @@ fn a_heartbeat_without_models_or_usage_omits_them() {
         models: Vec::new(),
         aliases: BTreeMap::new(),
         usage: Vec::new(),
+        refresh: None,
     };
     let value = serde_json::to_value(&frame).expect("the frame serializes");
     assert!(value.get("models").is_none());

@@ -29,7 +29,7 @@ use crate::chat::gateway_budget::{
 use crate::chat::inbound::{InboundDecision, RawMessage};
 use crate::chat::pager::Pager;
 use crate::chat::render::{
-    MESSAGE_LIMIT, models_refreshed, split_message, usage_card, when_relative, when_relative_plain,
+    MESSAGE_LIMIT, split_message, usage_card, when_relative, when_relative_plain,
 };
 use crate::chat::threads::card as card_message;
 use crate::chat::threads::plain;
@@ -74,12 +74,15 @@ use crate::node::runtime::{NodeThreads, SessionManagerOps};
 use crate::node::server as node_server;
 use crate::node::socket;
 use crate::node::ssh::SshDial;
-use crate::provider::discover::{Catalog, Outcome, discover};
+use crate::provider::discover::{
+    Catalog, Outcome, ProviderRefresh, ProviderRefreshResult, discover,
+};
 use crate::provider::gateway::fetch_gateway_usage;
 use crate::provider::images::{Drawn, Endpoint as ImageEndpoint, HttpPost as HttpImagePost, draw};
 use crate::provider::mapped::fetch_mapped;
 use crate::provider::models::{
-    agent_directory, common_base_url, model_by_id, read_models, read_store, store_entries,
+    AvailableModel, agent_directory, common_base_url, model_by_id, read_models, read_store,
+    store_entries,
 };
 use crate::provider::speech::{
     Endpoint as SpeechEndpoint, HttpPost as HttpSpeechPost, Spoken, speak,
@@ -315,6 +318,47 @@ async fn rebuild_catalog(
     report_discovery(log, &outcomes);
     catalog.replace(providers, switchable, agent.aliases.clone());
     outcomes
+}
+
+/// What each provider a rebuild asked came to, with what its listing of
+/// switchable models gained and lost.
+///
+/// The diff is over the catalog's models rather than a provider's raw
+/// listing, since those are the ones `!model` can name.
+fn provider_refreshes(
+    before: &[AvailableModel],
+    after: &[AvailableModel],
+    outcomes: &[Outcome],
+) -> Vec<ProviderRefresh> {
+    fn ids<'a>(models: &'a [AvailableModel], provider: &str) -> BTreeSet<&'a str> {
+        models
+            .iter()
+            .filter(|model| model.provider == provider)
+            .map(|model| model.id.as_str())
+            .collect()
+    }
+    outcomes
+        .iter()
+        .map(|(provider, outcome)| {
+            let result = if let Err(reason) = outcome {
+                ProviderRefreshResult::Failed {
+                    reason: reason.clone(),
+                }
+            } else {
+                let old = ids(before, provider);
+                let new = ids(after, provider);
+                ProviderRefreshResult::Listed {
+                    total: u32::try_from(new.len()).unwrap_or(u32::MAX),
+                    added: u32::try_from(new.difference(&old).count()).unwrap_or(u32::MAX),
+                    removed: u32::try_from(old.difference(&new).count()).unwrap_or(u32::MAX),
+                }
+            };
+            ProviderRefresh {
+                provider: provider.clone(),
+                result,
+            }
+        })
+        .collect()
 }
 
 /// Says in the log what asking each provider for its models came to.
@@ -2154,6 +2198,7 @@ async fn run(
                 (live.clone(), store.clone(), log.clone(), catalog.clone());
             Box::pin(async move {
                 let config = live.get();
+                let before = catalog.models();
                 let outcomes = rebuild_catalog(
                     &config.agent,
                     |_| true,
@@ -2163,8 +2208,8 @@ async fn run(
                     provider_fetch_ms(&config.timeouts),
                 )
                 .await;
-                models_refreshed(&outcomes)
-            }) as Pin<Box<dyn Future<Output = String> + Send>>
+                provider_refreshes(&before, &catalog.models(), &outcomes)
+            }) as Pin<Box<dyn Future<Output = Vec<ProviderRefresh>> + Send>>
         })
     };
     let daemon = Arc::new(Daemon::new(DaemonOptions {

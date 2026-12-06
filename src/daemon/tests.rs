@@ -2720,7 +2720,16 @@ async fn only_an_operator_may_ask_the_providers_for_their_models_again() {
     let counted = Arc::clone(&asked);
     let refresh: super::RefreshModels = Arc::new(move || {
         counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async { "`gateway`: 2 models".to_owned() })
+        Box::pin(async {
+            vec![crate::provider::discover::ProviderRefresh {
+                provider: "gateway".to_owned(),
+                result: crate::provider::discover::ProviderRefreshResult::Listed {
+                    total: 2,
+                    added: 0,
+                    removed: 0,
+                },
+            }]
+        })
     });
     let as_operator = json!({
         "chat": {
@@ -2768,7 +2777,16 @@ async fn a_change_to_the_file_reaches_a_decision_the_daemon_already_made() {
     let counted = Arc::clone(&asked);
     let refresh: super::RefreshModels = Arc::new(move || {
         counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async { "`gateway`: 2 models".to_owned() })
+        Box::pin(async {
+            vec![crate::provider::discover::ProviderRefresh {
+                provider: "gateway".to_owned(),
+                result: crate::provider::discover::ProviderRefreshResult::Listed {
+                    total: 2,
+                    added: 0,
+                    removed: 0,
+                },
+            }]
+        })
     });
 
     with_daemon(

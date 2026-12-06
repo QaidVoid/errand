@@ -17,8 +17,8 @@ use crate::config::schema::{Config, EgressMode, NetworkMode};
 use crate::daemon::RefreshModels;
 use crate::log::{LogValue, Logger, fields};
 use crate::node::protocol::{
-    EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, ServedModel, Spec, UsageWindow,
-    events_behind,
+    EndCause, FRAME_VERSION, Frame, Limits, Message, ModelsRefresh, RejectReason, ServedModel,
+    Spec, UsageWindow, events_behind,
 };
 use crate::provider::discover::Catalog;
 use crate::provider::usage::Provider429Counter;
@@ -199,6 +199,9 @@ pub struct NodeDaemon {
     options: NodeDaemonOptions,
     state: Mutex<State>,
     writer: Mutex<Option<Writer>>,
+    /// The catalog rebuild a refresh ask produced, sent once on the next
+    /// heartbeat and then dropped.
+    refresh_report: Arc<Mutex<Option<ModelsRefresh>>>,
 }
 
 impl NodeDaemon {
@@ -212,6 +215,7 @@ impl NodeDaemon {
                 generation: 0,
             }),
             writer: Mutex::new(None),
+            refresh_report: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -323,18 +327,21 @@ impl NodeDaemon {
                 );
                 Ok(Vec::new())
             }
-            Frame::RefreshModels { .. } => {
+            Frame::RefreshModels { nonce, .. } => {
                 // The asks are network calls that can take a while, so they
-                // run beside the link rather than holding its frames. The
-                // catalog they replace reaches the head on the next
-                // heartbeat.
+                // run beside the link rather than holding its frames. What
+                // they came to rides the next heartbeat, which the head
+                // asked for on its own period.
                 if let Some(refresh) = self.options.refresh_models.clone() {
                     let log = self.options.log.clone();
+                    let report = Arc::clone(&self.refresh_report);
                     tokio::spawn(async move {
-                        let said = refresh().await;
+                        let providers = refresh().await;
+                        *report.lock().expect("the refresh report lock") =
+                            Some(ModelsRefresh { nonce, providers });
                         log.info(
                             "the providers were asked for their models again",
-                            &fields([("detail", LogValue::from(said))]),
+                            &fields([]),
                         );
                     });
                 }
@@ -507,6 +514,11 @@ impl NodeDaemon {
                 .collect(),
             aliases: self.options.catalog.aliases(),
             usage: self.options.usage.lock().expect("the usage lock").clone(),
+            refresh: self
+                .refresh_report
+                .lock()
+                .expect("the refresh report lock")
+                .take(),
         }
     }
 }
@@ -523,7 +535,7 @@ fn frame_version(frame: &Frame) -> u8 {
         | Frame::Heartbeat { version, .. }
         | Frame::Gap { version, .. }
         | Frame::Withdraw { version, .. }
-        | Frame::RefreshModels { version }
+        | Frame::RefreshModels { version, .. }
         | Frame::Event { version, .. }
         | Frame::Shutdown { version }
         | Frame::NodeLost { version, .. } => *version,

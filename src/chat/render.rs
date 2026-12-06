@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::agent::protocol::DialogMethod;
 use crate::agent::protocol::DialogRequest;
 use crate::chat::chars::{PrefixKey, prefixed};
-use crate::provider::discover::Outcome;
+use crate::provider::discover::{ProviderRefresh, ProviderRefreshResult};
 use crate::provider::models::AvailableModel;
 use crate::provider::usage::{Quota, is_spent};
 use crate::session::event::Card;
@@ -1116,17 +1116,39 @@ fn left_of(quota: &Quota) -> String {
     }
 }
 
-/// What `!models refresh` found, one line per provider asked.
-pub fn models_refreshed(outcomes: &[Outcome]) -> String {
-    if outcomes.is_empty() {
+/// What asking the providers for their models again came to, one line per
+/// provider, with what its listing gained and lost.
+pub fn models_refresh_report(providers: &[ProviderRefresh]) -> String {
+    if providers.is_empty() {
         return "no provider is set to be asked for its models; set `discover` on one".to_owned();
     }
-    outcomes
+    providers
         .iter()
-        .map(|(provider, outcome)| match outcome {
-            Ok(1) => format!("`{provider}`: 1 model"),
-            Ok(count) => format!("`{provider}`: {count} models"),
-            Err(why) => format!("`{provider}`: kept the models it names, since {why}"),
+        .map(|refresh| {
+            let moved = match &refresh.result {
+                ProviderRefreshResult::Listed {
+                    total,
+                    added,
+                    removed,
+                } => {
+                    let mut parts = Vec::new();
+                    if *added > 0 {
+                        parts.push(format!("+{added} added"));
+                    }
+                    if *removed > 0 {
+                        parts.push(format!("-{removed} removed"));
+                    }
+                    if parts.is_empty() {
+                        format!("{total} models")
+                    } else {
+                        format!("{total} models ({})", parts.join(", "))
+                    }
+                }
+                ProviderRefreshResult::Failed { reason } => {
+                    format!("kept the models it names, since {reason}")
+                }
+            };
+            format!("`{}`: {moved}", refresh.provider)
         })
         .collect::<Vec<_>>()
         .join("\n")

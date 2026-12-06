@@ -16,8 +16,9 @@ use crate::daemon::SlashCommand;
 use crate::fleet::placement::{Channel, ConfiguredNode, Dial, FrameReader, FrameWriter, Placer};
 use crate::fleet::registry::NodeRegistry;
 use crate::log::{LogFields, Logger};
-use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, RejectReason};
-use crate::session::event::{Answer, SessionEvent};
+use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, ModelsRefresh, RejectReason};
+use crate::provider::discover::{ProviderRefresh, ProviderRefreshResult};
+use crate::session::event::{Answer, Card, CardColor, SessionEvent};
 use crate::session::manager::{CreatedThread, FoundView, MadeThread, ThreadFactory};
 use crate::session::session::IncomingMessage;
 use crate::session::views::{SessionView, ViewError};
@@ -338,6 +339,7 @@ struct Harness {
     nodes: Arc<Nodes>,
     threads: Arc<FakeThreads>,
     replies: Arc<Mutex<Vec<String>>>,
+    cards: Arc<Mutex<Vec<Card>>>,
     state: Arc<tempfile::TempDir>,
 }
 
@@ -362,13 +364,18 @@ fn harness_over(
     );
     registry.load();
     let replies = Arc::new(Mutex::new(Vec::new()));
+    let cards = Arc::new(Mutex::new(Vec::new()));
     let kept = Arc::clone(&replies);
+    let drawn = Arc::clone(&cards);
     let head = Head::new(HeadOptions {
         config: config(),
         placer: Arc::new(Placer::new(Some(fleet))),
         dial: Arc::new(FakeDial(Arc::clone(&nodes))),
         threads: Arc::clone(&threads) as Arc<dyn ThreadFactory>,
         reply_in_channel: Arc::new(move |_, answer: Answer| {
+            if let Answer::Card(card) = &answer {
+                drawn.lock().expect("the card lock").push(card.clone());
+            }
             kept.lock().expect("the reply lock").push(answer.words());
             Box::pin(async {})
         }),
@@ -386,6 +393,7 @@ fn harness_over(
         nodes,
         threads,
         replies,
+        cards,
         state,
     }
 }
@@ -410,6 +418,10 @@ impl Harness {
 
     fn replies(&self) -> Vec<String> {
         self.replies.lock().expect("the reply lock").clone()
+    }
+
+    fn cards(&self) -> Vec<Card> {
+        self.cards.lock().expect("the card lock").clone()
     }
 }
 
@@ -930,6 +942,7 @@ async fn an_unreachable_node_is_retried_and_marked_lost() {
             models: Vec::new(),
             aliases: BTreeMap::new(),
             usage: Vec::new(),
+            refresh: None,
         },
     );
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1097,6 +1110,7 @@ async fn channel_commands_are_answered_from_node_reports() {
                 percentage: Some(40.0),
                 resets_at: None,
             }],
+            refresh: None,
         },
     );
     eventually("the report is kept", || {
@@ -1127,7 +1141,9 @@ async fn channel_commands_are_answered_from_node_reports() {
 
 /// `!models refresh` is the one channel command that reaches the nodes,
 /// since each keeps its own catalog; a node that cannot be dialled is
-/// named in the answer rather than silently skipped.
+/// named in the answer rather than silently skipped, and what each
+/// provider gained and lost arrives on the node's next heartbeat as a
+/// card in the channel.
 #[tokio::test]
 async fn models_refresh_reaches_every_node() {
     let fleet = fleet(&[("build-1", 2), ("build-2", 2)]);
@@ -1157,6 +1173,56 @@ async fn models_refresh_reaches_every_node() {
             .any(|reply| reply.contains("could not reach build-2")),
         "{said:?}"
     );
+
+    let nonce = {
+        let state = harness.head.shared.lock();
+        *state
+            .refreshes
+            .keys()
+            .next()
+            .expect("one ask is waiting for its report")
+    };
+    harness.nodes.push(
+        "build-1",
+        Frame::Heartbeat {
+            version: FRAME_VERSION,
+            node: "build-1".to_owned(),
+            sessions: 0,
+            queue: 0,
+            events_behind: 0,
+            provider_429: 0,
+            limits: crate::node::protocol::Limits {
+                max_concurrent_turns: 2,
+                max_live_sessions: 2,
+                max_queue_length: 4,
+            },
+            models: Vec::new(),
+            aliases: BTreeMap::new(),
+            usage: Vec::new(),
+            refresh: Some(ModelsRefresh {
+                nonce,
+                providers: vec![ProviderRefresh {
+                    provider: "acme".to_owned(),
+                    result: ProviderRefreshResult::Listed {
+                        total: 3,
+                        added: 1,
+                        removed: 0,
+                    },
+                }],
+            }),
+        },
+    );
+
+    eventually("the card is posted", || !harness.cards().is_empty()).await;
+    let card = &harness.cards()[0];
+    assert_eq!(card.title, "models refreshed");
+    assert!(
+        card.description.contains("`acme`: 3 models (+1 added)"),
+        "{}",
+        card.description
+    );
+    assert!(card.description.contains("build-2:\ndid not answer"));
+    assert!(matches!(card.color, CardColor::Warning));
 }
 
 /// Asking the providers again is an operator's, and `!models` alone only

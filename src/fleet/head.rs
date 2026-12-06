@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::chat::inbound::{InboundDecision, RawMessage};
 use crate::chat::render::thread_name;
-use crate::chat::render::{listed_models, model_pages, usage_card};
+use crate::chat::render::{listed_models, model_pages, models_refresh_report, usage_card};
 use crate::config::live::LiveConfig;
 use crate::daemon::{ReplyInChannel, SlashCommand};
 use crate::fleet::placement::{
@@ -35,8 +35,8 @@ use crate::fleet::placement::{
 use crate::fleet::registry::{NodeRegistry, Placement};
 use crate::log::{LogValue, Logger, fields};
 use crate::node::protocol::{
-    Attachment, EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, ServedModel,
-    SessionViewClass, Spec, UsageWindow, class_of,
+    Attachment, EndCause, FRAME_VERSION, Frame, Limits, Message, ModelsRefresh, RejectReason,
+    ServedModel, SessionViewClass, Spec, UsageWindow, class_of,
 };
 use crate::node::ssh::Stop;
 use crate::provider::models::AvailableModel;
@@ -77,6 +77,11 @@ pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(15);
 ///
 /// A link that has not managed either by then is stopped and redialled.
 pub const LINK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a refresh ask waits for a node's report before the card says
+/// it did not answer. A rebuild is bounded by the provider fetch timeout,
+/// and the report rides the next heartbeat after it, so this is generous.
+const REFRESH_ANSWER_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// What a head needs to place and drive sessions.
 pub struct HeadOptions {
@@ -127,6 +132,9 @@ struct State {
     pending: BTreeMap<String, Pending>,
     lost: BTreeSet<String>,
     reports: BTreeMap<String, Report>,
+    /// Refresh asks in flight, by the nonce each node echoes back.
+    refreshes: BTreeMap<u64, (String, oneshot::Sender<Result<ModelsRefresh, String>>)>,
+    refresh_nonce: u64,
     generation: u64,
     closing: bool,
 }
@@ -334,10 +342,7 @@ impl Head {
                 }
                 if is_addressed_to_bot(&message.content) {
                     if is_command(&message.content) {
-                        let answer = self
-                            .shared
-                            .answer_in_channel(&message.content, &message.author_id)
-                            .await;
+                        let answer = self.shared.answer_in_channel(&message).await;
                         self.shared.reply(message, answer).await;
                     }
                     return;
@@ -354,6 +359,15 @@ impl Head {
             .split_whitespace()
             .next()
             .unwrap_or_default();
+        let incoming = IncomingMessage {
+            id: format!("slash-{}", command.user_id),
+            author_id: command.user_id.clone(),
+            channel_id: String::new(),
+            author_name: Some(command.user_name.clone()),
+            content: command.content.clone(),
+            attachments: Vec::new(),
+            from_interface: false,
+        };
         // A command asked in the channel, or in a thread no session runs
         // in, is answered from what the nodes reported rather than delivered.
         let placed = command
@@ -361,11 +375,7 @@ impl Head {
             .as_deref()
             .is_some_and(|thread_id| self.places(thread_id));
         if !placed {
-            return self
-                .shared
-                .answer_in_channel(&command.content, &command.user_id)
-                .await
-                .words();
+            return self.shared.answer_in_channel(&incoming).await.words();
         }
         let thread_id = command
             .thread_id
@@ -494,9 +504,7 @@ impl Shared {
             return;
         }
         if is_addressed_to_bot(&message.content) {
-            let answer = self
-                .answer_in_channel(&message.content, &message.author_id)
-                .await;
+            let answer = self.answer_in_channel(&message).await;
             self.reply(message, answer).await;
             return;
         }
@@ -1154,7 +1162,8 @@ impl Shared {
     /// node's host, rather than describing the fleet, is refused with where
     /// to ask; `!models refresh` is the one that reaches every node, since
     /// each keeps its own catalog.
-    async fn answer_in_channel(self: &Arc<Self>, content: &str, author_id: &str) -> Answer {
+    async fn answer_in_channel(self: &Arc<Self>, message: &IncomingMessage) -> Answer {
+        let content = message.content.as_str();
         if let Some(card) = answer_without_session(content) {
             return Answer::Card(card);
         }
@@ -1188,7 +1197,7 @@ impl Shared {
                 "say `!models refresh` to ask every node's providers for their models again"
                     .to_owned(),
             ),
-            "!models" => self.refresh_nodes_models(author_id).await,
+            "!models" => self.refresh_nodes_models(message).await,
             _ => Answer::Text(
                 "that command runs on a node, so say it inside a session thread".to_owned(),
             ),
@@ -1197,22 +1206,31 @@ impl Shared {
 
     /// Asks every node to ask its providers for their models again.
     ///
-    /// Each node rebuilds its own catalog, and what they listed reaches the
-    /// head on the next heartbeat, so the answer here is only what the
-    /// asking came to.
-    async fn refresh_nodes_models(self: &Arc<Self>, author_id: &str) -> Answer {
-        if !self.is_operator(author_id) {
+    /// Each node rebuilds its own catalog and reports what came of it on
+    /// its next heartbeat, matched by the nonce sent with the ask. The
+    /// answer here is only that the asking began; a card with what each
+    /// provider gained and lost follows in the channel when they answer.
+    async fn refresh_nodes_models(self: &Arc<Self>, message: &IncomingMessage) -> Answer {
+        if !self.is_operator(&message.author_id) {
             return Answer::Text("only an operator may ask the providers again".to_owned());
         }
         let mut asked = 0_usize;
         let mut unreachable = Vec::new();
+        let mut waiting = Vec::new();
         for node in self.options.placer.nodes() {
             let name = node.name.clone();
+            let nonce = {
+                let mut state = self.lock();
+                state.refresh_nonce += 1;
+                state.refresh_nonce
+            };
+            let (answer, answered) = oneshot::channel();
             let sent = match self.link(&name).await {
                 Ok(writer) => write(
                     writer,
                     Frame::RefreshModels {
                         version: FRAME_VERSION,
+                        nonce,
                     },
                     self.options.link_timeout,
                 )
@@ -1221,14 +1239,22 @@ impl Shared {
                 Err(_) => false,
             };
             if sent {
+                self.lock().refreshes.insert(nonce, (name.clone(), answer));
                 asked += 1;
+                waiting.push((name, answered));
             } else {
                 unreachable.push(name);
             }
         }
+        let shared = Arc::clone(self);
+        let message = message.clone();
+        let missed = unreachable.clone();
+        tokio::spawn(async move {
+            shared.collect_refresh(message, waiting, missed).await;
+        });
         let mut said = format!(
             "asked {asked} node{} to ask their providers for their models again; \
-             `!model` shows what they report",
+             the card follows when they answer",
             if asked == 1 { "" } else { "s" }
         );
         if !unreachable.is_empty() {
@@ -1236,6 +1262,49 @@ impl Shared {
             let _ = write!(said, "; could not reach {}", unreachable.join(", "));
         }
         Answer::Text(said)
+    }
+
+    /// Posts the card a refresh ask comes to, once every node has answered
+    /// or the wait has run out.
+    async fn collect_refresh(
+        self: &Arc<Self>,
+        message: IncomingMessage,
+        waiting: Vec<(String, oneshot::Receiver<Result<ModelsRefresh, String>>)>,
+        unreachable: Vec<String>,
+    ) {
+        let mut sections = Vec::new();
+        let mut failed = !unreachable.is_empty();
+        for node in &unreachable {
+            sections.push(format!("{node}:\ndid not answer"));
+        }
+        for (node, answered) in waiting {
+            let report = match tokio::time::timeout(REFRESH_ANSWER_TIMEOUT, answered).await {
+                Ok(Ok(Ok(report))) => Some(report),
+                _ => None,
+            };
+            if let Some(report) = report {
+                sections.push(format!(
+                    "{node}:\n{}",
+                    models_refresh_report(&report.providers)
+                ));
+            } else {
+                failed = true;
+                sections.push(format!("{node}:\ndid not answer"));
+            }
+        }
+        let card = Card {
+            color: if failed {
+                CardColor::Warning
+            } else {
+                CardColor::Ready
+            },
+            title: "models refreshed".to_owned(),
+            description: sections.join("\n\n"),
+            fields: Vec::new(),
+            footer: Some("`!model` lists what each node now serves".to_owned()),
+            pages: Vec::new(),
+        };
+        (self.options.reply_in_channel)(message, Answer::Card(card)).await;
     }
 
     /// Each configured node's state and load, as the registry last saw it.
@@ -1337,6 +1406,7 @@ impl Shared {
             ref mut models,
             ref mut aliases,
             ref mut usage,
+            ref mut refresh,
             ..
         } = frame
         else {
@@ -1348,7 +1418,16 @@ impl Shared {
             aliases: std::mem::take(aliases),
             usage: std::mem::take(usage),
         };
+        let answered = refresh.take().and_then(|refresh| {
+            self.lock()
+                .refreshes
+                .remove(&refresh.nonce)
+                .map(|(_, answer)| (refresh, answer))
+        });
         self.lock().reports.insert(node.to_owned(), report);
+        if let Some((refresh, answer)) = answered {
+            let _ = answer.send(Ok(refresh));
+        }
         self.options.placer.capacity().set_limits(node, limits);
         {
             let mut registry = self.options.registry.lock().expect("the registry lock");
@@ -1419,6 +1498,17 @@ impl Shared {
                 .filter(|(_, pending)| pending.node == node)
                 .map(|(thread, _)| thread.clone())
                 .collect();
+            let unanswered: Vec<u64> = state
+                .refreshes
+                .iter()
+                .filter(|(_, (name, _))| name == node)
+                .map(|(nonce, _)| *nonce)
+                .collect();
+            for nonce in unanswered {
+                if let Some((_, answer)) = state.refreshes.remove(&nonce) {
+                    let _ = answer.send(Err(detail.clone()));
+                }
+            }
             waiting
                 .into_iter()
                 .filter_map(|thread| state.pending.remove(&thread))
@@ -1592,6 +1682,7 @@ fn ping(node: &str) -> Frame {
         models: Vec::new(),
         aliases: BTreeMap::new(),
         usage: Vec::new(),
+        refresh: None,
     }
 }
 

@@ -253,6 +253,7 @@ async fn a_session_survives_the_link_that_started_it() {
                     models: Vec::new(),
                     aliases: BTreeMap::new(),
                     usage: Vec::new(),
+                    refresh: None,
                 })
                 .expect("the Heartbeat is written");
             client.link.read_frame().expect("the report arrives")

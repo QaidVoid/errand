@@ -194,6 +194,7 @@ fn a_heartbeat_writes_every_field_from_its_producer() {
         models: Vec::new(),
         aliases: BTreeMap::new(),
         usage: Vec::new(),
+        refresh: None,
     };
     head.record_heartbeat(&frame);
 
@@ -566,6 +567,7 @@ fn a_lost_node_keeps_its_report_until_a_heartbeat_clears_it() {
         models: Vec::new(),
         aliases: BTreeMap::new(),
         usage: Vec::new(),
+        refresh: None,
     });
     assert!(!head.nodes()[0].lost);
 }
