@@ -795,6 +795,31 @@ async fn a_thread_message_is_delivered_over_the_nodes_link() {
     assert_eq!(delivered, [("thread-m-1".to_owned(), "again".to_owned())]);
 }
 
+/// A thread the head never placed is not its conversation: a message there
+/// gets no reply and no frame, and a command is answered as if asked in
+/// the channel.
+#[tokio::test]
+async fn a_thread_with_no_session_is_left_alone() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+
+    harness.say("thread-other", "m-9", "hello").await;
+
+    assert!(harness.replies().is_empty());
+    assert!(harness.nodes.received("build-1").is_empty());
+
+    let status = harness
+        .head
+        .run_command(&SlashCommand {
+            thread_id: Some("thread-other".to_owned()),
+            user_id: "owner".to_owned(),
+            user_name: "OctoCat".to_owned(),
+            content: "!status".to_owned(),
+        })
+        .await;
+    assert!(status.contains("build-1"), "{status}");
+}
+
 /// A link that drops is dialled again on the next message, and the new
 /// `Hello` names what the head already showed, so the node replays nothing
 /// twice.

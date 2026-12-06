@@ -348,9 +348,19 @@ impl Head {
             .split_whitespace()
             .next()
             .unwrap_or_default();
-        let Some(thread_id) = command.thread_id.as_deref() else {
+        // A command asked in the channel, or in a thread no session runs
+        // in, is answered from what the nodes reported rather than delivered.
+        let placed = command
+            .thread_id
+            .as_deref()
+            .is_some_and(|thread_id| self.places(thread_id));
+        if !placed {
             return self.shared.answer_in_channel(&command.content).words();
-        };
+        }
+        let thread_id = command
+            .thread_id
+            .as_deref()
+            .expect("a placed session names its thread");
         if word == "!stop" {
             return match self.shared.end_thread(thread_id, EndCause::Stopped).await {
                 Ok(()) => "the session was stopped".to_owned(),
@@ -859,6 +869,17 @@ impl Shared {
                 "the session is still starting; say that again in a moment".to_owned(),
             )
             .await;
+            return;
+        }
+        if !self.lock().threads.contains_key(&thread_id) {
+            // A thread this head never placed is not its conversation: people
+            // open threads under the channel for their own talk, and a
+            // session the head lost track of is the node's to resume, not a
+            // reason to answer.
+            self.options.log.debug(
+                "a message arrived for a thread with no session",
+                &fields([("thread", LogValue::from(thread_id.as_str()))]),
+            );
             return;
         }
         let frame = Frame::Deliver {
