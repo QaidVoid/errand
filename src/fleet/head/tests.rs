@@ -343,9 +343,7 @@ fn harness_over(
         dial: Arc::new(FakeDial(Arc::clone(&nodes))),
         threads: Arc::clone(&threads) as Arc<dyn ThreadFactory>,
         reply_in_channel: Arc::new(move |_, answer: Answer| {
-            if let Answer::Text(text) = answer {
-                kept.lock().expect("the reply lock").push(text);
-            }
+            kept.lock().expect("the reply lock").push(answer.words());
             Box::pin(async {})
         }),
         registry: Arc::new(Mutex::new(registry)),

@@ -348,7 +348,7 @@ impl Head {
             .next()
             .unwrap_or_default();
         let Some(thread_id) = command.thread_id.as_deref() else {
-            return self.shared.answer_in_channel(&command.content);
+            return self.shared.answer_in_channel(&command.content).words();
         };
         if word == "!stop" {
             return match self.shared.end_thread(thread_id, EndCause::Stopped).await {
@@ -466,6 +466,17 @@ impl Shared {
     }
 
     async fn start(self: &Arc<Self>, message: IncomingMessage) {
+        // The same gate a combined daemon applies before opening a thread:
+        // an aside is people talking, and a `!` word is a command the head
+        // answers itself or refuses, never a prompt for a session.
+        if is_aside(&message.content) {
+            return;
+        }
+        if is_addressed_to_bot(&message.content) {
+            let answer = self.answer_in_channel(&message.content);
+            self.reply(message, answer).await;
+            return;
+        }
         let name = thread_name(&message.content);
         let created = match Arc::clone(&self.options.threads)
             .create(message.clone(), name)
@@ -1093,28 +1104,39 @@ impl Shared {
     ///
     /// Nothing here waits on a node. A command that acts on a node's host,
     /// rather than describing the fleet, is refused with where to ask.
-    fn answer_in_channel(&self, content: &str) -> String {
+    fn answer_in_channel(&self, content: &str) -> Answer {
         if let Some(card) = answer_without_session(content) {
-            return card.words();
+            return Answer::Card(card);
         }
         match first_word(content) {
-            "!status" => self.fleet_status(),
+            "!status" => Answer::Card(Card {
+                color: CardColor::Ready,
+                title: "fleet".to_owned(),
+                description: self.fleet_status(),
+                fields: Vec::new(),
+                footer: None,
+                pages: Vec::new(),
+            }),
             "!model" if argument_of(content, "!model").is_empty() => self.fleet_models(),
-            "!model" => "a session runs on one model at a time, so switch it inside a session \
-                         thread with `!model <name>`"
-                .to_owned(),
+            "!model" => Answer::Text(
+                "a session runs on one model at a time, so switch it inside a session \
+                 thread with `!model <name>`"
+                    .to_owned(),
+            ),
             "!usage" if argument_of(content, "!usage").is_empty() => {
                 let rows = self.fleet_usage();
                 if rows.is_empty() {
-                    "no node has reported a usage window yet".to_owned()
+                    Answer::Text("no node has reported a usage window yet".to_owned())
                 } else {
-                    usage_card(&rows).words()
+                    Answer::Card(usage_card(&rows))
                 }
             }
-            "!usage" => {
-                "a head shows the windows its nodes last read; say `!usage` alone".to_owned()
-            }
-            _ => "that command runs on a node, so say it inside a session thread".to_owned(),
+            "!usage" => Answer::Text(
+                "a head shows the windows its nodes last read; say `!usage` alone".to_owned(),
+            ),
+            _ => Answer::Text(
+                "that command runs on a node, so say it inside a session thread".to_owned(),
+            ),
         }
     }
 
@@ -1143,7 +1165,7 @@ impl Shared {
 
     /// Every model some node serves, listed the way a combined daemon lists
     /// its own.
-    fn fleet_models(&self) -> String {
+    fn fleet_models(&self) -> Answer {
         let mut available: Vec<AvailableModel> = Vec::new();
         for report in self.lock().reports.values() {
             for model in &report.models {
@@ -1160,7 +1182,7 @@ impl Shared {
             }
         }
         if available.is_empty() {
-            return "no node has reported its models yet".to_owned();
+            return Answer::Text("no node has reported its models yet".to_owned());
         }
         let shown = if self.options.model.is_empty() {
             "each node's default".to_owned()
@@ -1173,13 +1195,12 @@ impl Shared {
             &self.options.model,
             &BTreeMap::new(),
         );
-        Card::paged(
+        Answer::Card(Card::paged(
             CardColor::Ready,
             "models on this fleet".to_owned(),
             model_pages(&format!("a new session runs on {shown}"), &list),
             Some("switch with `!model <name>` in a session thread".to_owned()),
-        )
-        .words()
+        ))
     }
 
     /// One usage window per provider, as the first node to report it read it.
@@ -1364,8 +1385,8 @@ impl Shared {
         });
     }
 
-    async fn reply(&self, message: IncomingMessage, text: String) {
-        (self.options.reply_in_channel)(message, Answer::Text(text)).await;
+    async fn reply(&self, message: IncomingMessage, answer: impl Into<Answer>) {
+        (self.options.reply_in_channel)(message, answer.into()).await;
     }
 }
 
