@@ -250,6 +250,7 @@ async fn a_session_survives_the_link_that_started_it() {
                         max_queue_length: 2,
                     },
                     models: Vec::new(),
+                    aliases: BTreeMap::new(),
                     usage: Vec::new(),
                 })
                 .expect("the Heartbeat is written");

@@ -485,6 +485,7 @@ impl NodeDaemon {
                     id: model.id,
                 })
                 .collect(),
+            aliases: self.options.catalog.aliases(),
             usage: self.options.usage.lock().expect("the usage lock").clone(),
         }
     }

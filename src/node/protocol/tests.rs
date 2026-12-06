@@ -226,6 +226,7 @@ fn frames() -> Vec<Frame> {
             provider_429: 5,
             limits: limits(),
             models: Vec::new(),
+            aliases: BTreeMap::new(),
             usage: Vec::new(),
         },
         Frame::Gap {
@@ -544,7 +545,7 @@ fn a_card_is_still_only_event_data() {
     }
 }
 
-/// A heartbeat with no models and no usage leaves both keys out, and one
+/// A heartbeat with no models, aliases, or usage leaves the keys out, and one
 /// without them reads back as empty, so an idle node's heartbeat stays small.
 #[test]
 fn a_heartbeat_without_models_or_usage_omits_them() {
@@ -561,10 +562,12 @@ fn a_heartbeat_without_models_or_usage_omits_them() {
             max_queue_length: 1,
         },
         models: Vec::new(),
+        aliases: BTreeMap::new(),
         usage: Vec::new(),
     };
     let value = serde_json::to_value(&frame).expect("the frame serializes");
     assert!(value.get("models").is_none());
+    assert!(value.get("aliases").is_none());
     assert!(value.get("usage").is_none());
     let back: Frame = serde_json::from_value(value).expect("the frame reads back");
     assert_eq!(back, frame);

@@ -317,6 +317,10 @@ pub enum Frame {
         /// The models the node serves, for `!model` asked on the head.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         models: Vec<ServedModel>,
+        /// The short names the node's catalog expands, so the head can show
+        /// them beside the models they stand for.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        aliases: BTreeMap<String, String>,
         /// Each provider's usage window as the node last read it, for
         /// `!usage` asked on the head.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

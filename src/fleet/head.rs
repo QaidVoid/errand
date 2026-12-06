@@ -148,6 +148,7 @@ struct Link {
 #[derive(Default)]
 struct Report {
     models: Vec<ServedModel>,
+    aliases: BTreeMap<String, String>,
     usage: Vec<UsageWindow>,
 }
 
@@ -1167,7 +1168,13 @@ impl Shared {
     /// its own.
     fn fleet_models(&self) -> Answer {
         let mut available: Vec<AvailableModel> = Vec::new();
+        let mut aliases = BTreeMap::new();
         for report in self.lock().reports.values() {
+            for (short, target) in &report.aliases {
+                aliases
+                    .entry(short.clone())
+                    .or_insert_with(|| target.clone());
+            }
             for model in &report.models {
                 if !available
                     .iter()
@@ -1193,7 +1200,7 @@ impl Shared {
             &available,
             &self.options.provider,
             &self.options.model,
-            &BTreeMap::new(),
+            &aliases,
         );
         Answer::Card(Card::paged(
             CardColor::Ready,
@@ -1231,6 +1238,7 @@ impl Shared {
             node: ref mut named,
             limits,
             ref mut models,
+            ref mut aliases,
             ref mut usage,
             ..
         } = frame
@@ -1240,6 +1248,7 @@ impl Shared {
         node.clone_into(named);
         let report = Report {
             models: std::mem::take(models),
+            aliases: std::mem::take(aliases),
             usage: std::mem::take(usage),
         };
         self.lock().reports.insert(node.to_owned(), report);
@@ -1484,6 +1493,7 @@ fn ping(node: &str) -> Frame {
             max_queue_length: 0,
         },
         models: Vec::new(),
+        aliases: BTreeMap::new(),
         usage: Vec::new(),
     }
 }

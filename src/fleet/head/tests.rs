@@ -873,6 +873,7 @@ async fn an_unreachable_node_is_retried_and_marked_lost() {
                 max_queue_length: 2,
             },
             models: Vec::new(),
+            aliases: BTreeMap::new(),
             usage: Vec::new(),
         },
     );
@@ -1035,6 +1036,7 @@ async fn channel_commands_are_answered_from_node_reports() {
                 provider: "acme".to_owned(),
                 id: "muse-lite".to_owned(),
             }],
+            aliases: BTreeMap::from([("muse".to_owned(), "acme/muse-lite".to_owned())]),
             usage: vec![crate::node::protocol::UsageWindow {
                 provider: "acme".to_owned(),
                 percentage: Some(40.0),
@@ -1049,6 +1051,7 @@ async fn channel_commands_are_answered_from_node_reports() {
 
     let models = harness.head.run_command(&channel("!model")).await;
     assert!(models.contains("muse-lite"), "{models}");
+    assert!(models.contains("`muse`"), "{models}");
     let usage = harness.head.run_command(&channel("!usage")).await;
     assert!(usage.contains("acme"), "{usage}");
     let status = harness.head.run_command(&channel("!status")).await;
