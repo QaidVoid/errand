@@ -929,11 +929,14 @@ pub async fn serve(config: Config, path: String, env: Environment, log: Logger) 
         }
     };
 
+    // ChannelId rejects zero, and a node has no chat to name a channel from.
+    // The value is never read without a chat: reply_callbacks returns before
+    // touching it.
     let mut served_channel = config
         .chat
         .as_ref()
         .and_then(|chat| chat.channel_id.parse().ok())
-        .map_or(ChannelId::new(0), ChannelId::new);
+        .map_or(ChannelId::new(1), ChannelId::new);
     let deployment =
         match crate::fleet::registry::NodeRegistry::deployment_id_for(&config.state_dir, &log) {
             Ok(deployment) => deployment,
