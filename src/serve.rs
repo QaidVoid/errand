@@ -1564,14 +1564,26 @@ async fn run_head(
     );
     registry.load();
     let registry = Arc::new(std::sync::Mutex::new(registry));
+    // The configured model may be an alias or name its own provider, so it
+    // is resolved here the way a combined daemon resolves it: the node is
+    // sent a provider and model it can look up, not the raw config values.
+    let (provider, model) = match configured_model(&config.agent) {
+        Some(chosen) => (
+            chosen
+                .provider
+                .unwrap_or_else(|| config.agent.provider.clone()),
+            chosen.model,
+        ),
+        None => (config.agent.provider.clone(), String::new()),
+    };
     let head = Arc::new(Head::new(HeadOptions {
         placer: Arc::new(Placer::new(config.fleet.as_ref())),
         dial: Arc::new(SshDial::new(&config.state_dir, log.clone())),
         threads,
         reply_in_channel,
         registry: Arc::clone(&registry),
-        provider: config.agent.provider.clone(),
-        model: config.agent.model.clone().unwrap_or_default(),
+        provider,
+        model,
         answer_timeout: START_ANSWER_TIMEOUT,
         redial_first: REDIAL_FIRST,
         link_timeout: LINK_TIMEOUT,
