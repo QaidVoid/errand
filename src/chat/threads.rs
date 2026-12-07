@@ -1888,6 +1888,10 @@ impl<T: ThreadTransport> SessionView for ChatThread<T> {
             Ok(())
         })
     }
+
+    fn delivered(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        Box::pin(self.outbox.settled())
+    }
 }
 
 /// The service's mentions in `text`, each once and in order, and the words

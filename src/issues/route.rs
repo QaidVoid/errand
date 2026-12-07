@@ -213,6 +213,10 @@ impl SessionView for Both {
             chat
         })
     }
+
+    fn delivered(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        self.chat.delivered()
+    }
 }
 
 #[cfg(test)]

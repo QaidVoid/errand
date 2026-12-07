@@ -89,6 +89,8 @@ struct Inner {
     dropped: usize,
     announced: usize,
     closed: bool,
+    /// Tasks ever queued, which a wait for delivery counts up to.
+    enqueued: u64,
 }
 
 /// An ordered, buffered work queue for one thread.
@@ -96,6 +98,9 @@ pub struct Outbox {
     state: Arc<Mutex<Inner>>,
     /// Woken when the outbox closes, so a follower stops watching with it.
     closed_signal: Arc<Notify>,
+    /// Tasks that are over: run, given up on, or discarded. Never more than
+    /// were queued.
+    finished: Arc<watch::Sender<u64>>,
     // Held while a drain runs, so a flush waits for one already in flight
     // rather than starting a second.
     draining: Arc<AsyncMutex<()>>,
@@ -110,6 +115,7 @@ impl Clone for Outbox {
         Self {
             state: Arc::clone(&self.state),
             closed_signal: Arc::clone(&self.closed_signal),
+            finished: Arc::clone(&self.finished),
             draining: Arc::clone(&self.draining),
             log: self.log.clone(),
             announce_drops: Arc::clone(&self.announce_drops),
@@ -134,8 +140,10 @@ impl Outbox {
                 dropped: 0,
                 announced: 0,
                 closed: false,
+                enqueued: 0,
             })),
             closed_signal: Arc::new(Notify::new()),
+            finished: Arc::new(watch::channel(0).0),
             draining: Arc::new(AsyncMutex::new(())),
             log,
             announce_drops,
@@ -180,8 +188,10 @@ impl Outbox {
         while state.buffer.len() >= self.max_buffered {
             state.buffer.pop_front();
             state.dropped += 1;
+            self.finish();
         }
 
+        state.enqueued += 1;
         state.buffer.push_back(task);
         drop(state);
         self.drain_soon();
@@ -237,14 +247,34 @@ impl Outbox {
         self.drain().await;
     }
 
+    /// A wait for every task queued before this call to be over: run, given
+    /// up on, or discarded.
+    ///
+    /// The tasks are counted when this is called, not when the wait is first
+    /// polled, so work queued afterwards is not waited for. A task that keeps
+    /// failing for a passing reason is not over, so neither is the wait.
+    pub fn settled(&self) -> impl Future<Output = ()> + Send + 'static {
+        let target = self.state.lock().expect("the outbox lock").enqueued;
+        let mut finished = self.finished.subscribe();
+        async move {
+            let _ = finished.wait_for(|count| *count >= target).await;
+        }
+    }
+
     /// Stops accepting work and discards anything still queued.
     pub fn close(&self) {
         {
             let mut state = self.state.lock().expect("the outbox lock");
             state.closed = true;
             state.buffer.clear();
+            self.finished.send_replace(state.enqueued);
         }
         self.closed_signal.notify_waiters();
+    }
+
+    /// Counts one task as over.
+    fn finish(&self) {
+        self.finished.send_modify(|count| *count += 1);
     }
 
     /// Starts a drain in the background, if one is not already running.
@@ -329,6 +359,7 @@ impl Outbox {
                         "a thread action cannot succeed, so it is dropped and the rest go on",
                         &fields([("detail", LogValue::from(error.to_string()))]),
                     );
+                    self.finish();
                     if let Err(notice) = (self.announce_failed)(error.to_string()).await {
                         self.log.warn(
                             "saying the dropped action failed could not be posted",
@@ -353,6 +384,7 @@ impl Outbox {
                 wait = self.back_off(wait).await;
                 continue;
             }
+            self.finish();
             wait = RETRY_FIRST;
         }
     }

@@ -480,6 +480,65 @@ async fn a_followed_outbox_picks_back_up_when_the_connection_returns() {
     );
 }
 
+/// A wait for delivery covers what was queued before it and nothing after,
+/// and ends once that work is over, including work given up on for good.
+#[tokio::test]
+async fn settling_waits_for_what_was_queued_before_it() {
+    let (box_, _gaps, _notes, _lines) = outbox(DEFAULT_MAX_BUFFERED);
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let release = Arc::new(Notify::new());
+    box_.enqueue(recording_slow(&ran, &release));
+    box_.enqueue(task(|| async {
+        Err(Box::new(super::PermanentFailure("refused".to_owned())) as TaskError)
+    }));
+    let settled = tokio::spawn(box_.settled());
+    let later = release.clone();
+    box_.enqueue(task(move || {
+        let later = Arc::clone(&later);
+        async move {
+            later.notified().await;
+            Ok(())
+        }
+    }));
+    settle().await;
+    assert!(!settled.is_finished(), "the slow task is not over yet");
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), settled)
+        .await
+        .expect("the wait ends without the task queued after it")
+        .expect("the wait does not panic");
+    assert_eq!(*ran.lock().unwrap(), ["slow".to_owned()]);
+}
+
+/// A task that keeps failing for a passing reason is not delivered, so a
+/// wait on it does not end.
+#[tokio::test(start_paused = true)]
+async fn settling_does_not_count_a_task_still_being_retried() {
+    let (box_, _gaps, _notes, _lines) = outbox(DEFAULT_MAX_BUFFERED);
+    box_.enqueue(task(|| async { failed("the request timed out") }));
+    let settled = tokio::spawn(box_.settled());
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert!(!settled.is_finished());
+
+    box_.close();
+    settled.await.expect("a closed outbox ends the wait");
+}
+
+/// Work dropped because the buffer was full is over, so a wait on it ends.
+#[tokio::test]
+async fn settling_counts_work_dropped_from_a_full_buffer() {
+    let (box_, _gaps, _notes, _lines) = outbox(1);
+    box_.set_connected(false);
+    box_.enqueue(task(|| async { Ok(()) }));
+    let settled = tokio::spawn(box_.settled());
+    box_.enqueue(task(|| async { Ok(()) }));
+    tokio::time::timeout(Duration::from_secs(1), settled)
+        .await
+        .expect("the dropped task is over")
+        .expect("the wait does not panic");
+}
+
 #[tokio::test]
 async fn a_closed_outbox_stops_following() {
     let (connection, watching) = tokio::sync::watch::channel(true);

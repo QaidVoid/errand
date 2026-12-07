@@ -252,6 +252,9 @@ impl Placed {
     }
 }
 
+/// A view's wait for what it was shown to reach the thread.
+type Delivered = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
 /// A start waiting for its node's answer.
 struct Pending {
     node: String,
@@ -847,9 +850,11 @@ impl Shared {
 
     /// Registers a thread on a node, with a task that shows its events in order.
     ///
-    /// A sequence counts as shown once its view has finished with it, failed
-    /// or not. Once the head is closing nothing more is shown, so what was
-    /// queued and not yet shown is replayed by the next head.
+    /// A sequence counts as shown once what its view did for it has reached
+    /// the thread, or been given up on there. That is waited for on a second
+    /// task, in order, so a slow delivery does not hold up showing the events
+    /// behind it. Once the head is closing nothing more is shown, so what was
+    /// queued and not yet delivered is replayed by the next head.
     fn placed(
         &self,
         node: &str,
@@ -863,6 +868,13 @@ impl Shared {
         let log = self.options.log.clone();
         let thread = thread.to_owned();
         let closing = Arc::clone(&self.closing);
+        let (deliveries, mut delivering) = mpsc::unbounded_channel::<(u64, Delivered)>();
+        tokio::spawn(async move {
+            while let Some((seq, delivered)) = delivering.recv().await {
+                delivered.await;
+                showing.fetch_max(seq, Ordering::SeqCst);
+            }
+        });
         tokio::spawn(async move {
             while let Some((seq, event)) = received.recv().await {
                 if closing.load(Ordering::SeqCst) {
@@ -870,7 +882,7 @@ impl Shared {
                 }
                 let result = view.observe(&event).await;
                 if let Some(seq) = seq {
-                    showing.fetch_max(seq, Ordering::Relaxed);
+                    let _ = deliveries.send((seq, view.delivered()));
                 }
                 if let Err(error) = result {
                     log.warn(

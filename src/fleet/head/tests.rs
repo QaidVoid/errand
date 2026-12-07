@@ -258,6 +258,9 @@ struct FakeView {
     /// A post with these words is never finished, like a chat call that
     /// does not answer.
     stall_on: Mutex<Option<String>>,
+    /// While set, what the view was shown has not reached the thread, as if
+    /// its posts were still queued.
+    withheld: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl FakeView {
@@ -267,6 +270,13 @@ impl FakeView {
 
     fn stall_on(&self, text: &str) {
         *self.stall_on.lock().expect("the stall lock") = Some(text.to_owned());
+    }
+
+    /// Holds back delivery of everything shown from now until released.
+    fn withhold(&self) -> Arc<tokio::sync::Notify> {
+        let release = Arc::new(tokio::sync::Notify::new());
+        *self.withheld.lock().expect("the withheld lock") = Some(Arc::clone(&release));
+        release
     }
 }
 
@@ -289,6 +299,15 @@ impl SessionView for FakeView {
                 std::future::pending::<()>().await;
             }
             Ok(())
+        })
+    }
+
+    fn delivered(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let withheld = self.withheld.lock().expect("the withheld lock").clone();
+        Box::pin(async move {
+            if let Some(release) = withheld {
+                release.notified().await;
+            }
         })
     }
 }
@@ -319,6 +338,7 @@ impl ThreadFactory for FakeThreads {
             seen: Mutex::default(),
             hold: self.hold.clone(),
             stall_on: Mutex::default(),
+            withheld: Mutex::default(),
         });
         let id = format!("thread-{}", message.id);
         self.views
@@ -1581,6 +1601,35 @@ async fn a_restarted_head_replays_what_a_stuck_thread_never_showed() {
         .push("build-1", event("thread-m-1", 3, "behind"));
     eventually("the replay is shown", || posts(&view).len() == 4).await;
     assert_eq!(posts(&view), ["shown", "stuck", "stuck", "behind"]);
+}
+
+/// An event is kept as shown only once what its view did for it reached
+/// the thread, and a slow delivery does not hold up the events behind it.
+#[tokio::test]
+async fn an_event_counts_as_shown_once_it_is_delivered() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    harness.start("m-1").await;
+    let view = harness.threads.view("thread-m-1");
+    let release = view.withhold();
+    harness
+        .nodes
+        .push("build-1", event("thread-m-1", 1, "queued"));
+    harness
+        .nodes
+        .push("build-1", event("thread-m-1", 2, "behind"));
+    eventually("both events are shown", || posts(&view).len() == 2).await;
+    let shown = || {
+        harness.head.shared.lock().threads["thread-m-1"]
+            .shown
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    assert_eq!(shown(), 0, "nothing has reached the thread yet");
+
+    release.notify_one();
+    eventually("the first delivery completes", || shown() == 1).await;
+    release.notify_one();
+    eventually("the second delivery completes", || shown() == 2).await;
 }
 
 #[tokio::test]

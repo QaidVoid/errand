@@ -89,6 +89,16 @@ pub trait SessionView: Send + Sync {
         self.observe(event)
     }
 
+    /// A wait for everything this view was shown before this call to reach
+    /// its surface, or to be given up on there.
+    ///
+    /// What was shown is fixed when this is called, so the wait can be held
+    /// apart from showing and does not hold showing up. A view that shows
+    /// everything before `observe` returns has nothing to wait for.
+    fn delivered(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        Box::pin(std::future::ready(()))
+    }
+
     /// Sees an event as the session's log numbers it.
     ///
     /// Called under the fan-out's lock, in log order, before any view is
