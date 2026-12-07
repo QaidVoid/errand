@@ -1645,7 +1645,7 @@ async fn run_head(
         heartbeat_every: HEARTBEAT_EVERY,
         log: log.clone(),
     }));
-    head.resume().await;
+    head.resume();
     let _ = holder.set(Arc::clone(&head));
     let polled = Arc::new(std::sync::Mutex::new(PollCounters::default()));
     let _ = path;

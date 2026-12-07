@@ -326,7 +326,7 @@ async fn two_sessions_survive_a_cut_link_and_a_head_restart() {
     first.shutdown().await;
     sessions.say("thread-m-1", "while restarting");
     let second = head(&fleet, &head_state, &threads, &replies);
-    second.resume().await;
+    second.resume();
     say(&second, "thread-m-2", "m-5", "c").await;
     within("the restarted head catches up", || {
         posts(&one).len() == 4 && posts(&two).len() == 4

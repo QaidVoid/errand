@@ -18,7 +18,7 @@ use crate::fleet::registry::NodeRegistry;
 use crate::log::{LogFields, Logger};
 use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, ModelsRefresh, RejectReason};
 use crate::provider::discover::{ProviderRefresh, ProviderRefreshResult};
-use crate::session::event::{Answer, Card, CardColor, SessionEvent};
+use crate::session::event::{Answer, Card, CardColor, EndReason, SessionEvent};
 use crate::session::manager::{CreatedThread, FoundView, MadeThread, ThreadFactory};
 use crate::session::session::IncomingMessage;
 use crate::session::views::{SessionView, ViewError};
@@ -250,7 +250,8 @@ impl Dial for FakeDial {
     }
 }
 
-/// A view that records what it was shown.
+/// A view that records what it was shown, and like a real one drops
+/// everything after its session closes.
 #[derive(Default)]
 struct FakeView {
     seen: Mutex<Vec<SessionEvent>>,
@@ -266,6 +267,12 @@ struct FakeView {
 impl FakeView {
     fn seen(&self) -> Vec<SessionEvent> {
         self.seen.lock().expect("the seen lock").clone()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.seen()
+            .iter()
+            .any(|event| matches!(event, SessionEvent::Close { .. }))
     }
 
     fn stall_on(&self, text: &str) {
@@ -285,6 +292,9 @@ impl SessionView for FakeView {
         &'a self,
         event: &'a SessionEvent,
     ) -> Pin<Box<dyn Future<Output = Result<(), ViewError>> + Send + 'a>> {
+        if self.is_closed() {
+            return Box::pin(async { Ok(()) });
+        }
         let hold = self.hold.clone();
         let stalls = matches!(
             (event, self.stall_on.lock().expect("the stall lock").as_deref()),
@@ -313,11 +323,13 @@ impl SessionView for FakeView {
 }
 
 /// A thread factory that names each thread after the message that opened
-/// it, and keeps the view it gave each one.
+/// it, and keeps the view it gave each one. A thread is ported to its kept
+/// view until that view closes, and to a fresh one after.
 #[derive(Default)]
 struct FakeThreads {
     views: Mutex<BTreeMap<String, Arc<FakeView>>>,
     hold: Option<Arc<tokio::sync::Semaphore>>,
+    ported: Mutex<Vec<String>>,
 }
 
 impl FakeThreads {
@@ -358,12 +370,17 @@ impl ThreadFactory for FakeThreads {
     }
 
     fn port_for(self: Arc<Self>, thread_id: String) -> FoundView {
-        let view = self
-            .views
+        self.ported
             .lock()
-            .expect("the views lock")
-            .get(&thread_id)
-            .map(|view| Arc::clone(view) as Arc<dyn SessionView>);
+            .expect("the ported lock")
+            .push(thread_id.clone());
+        let mut views = self.views.lock().expect("the views lock");
+        let view = views.get_mut(&thread_id).map(|view| {
+            if view.is_closed() {
+                *view = Arc::new(FakeView::default());
+            }
+            Arc::clone(view) as Arc<dyn SessionView>
+        });
         Box::pin(async move { view })
     }
 }
@@ -1037,7 +1054,7 @@ async fn a_restarted_head_keeps_its_threads_working() {
         Arc::clone(&first.threads),
         Arc::clone(&first.state),
     );
-    second.head.resume().await;
+    second.head.resume();
     second.say("thread-m-1", "m-3", "again").await;
     second.say("thread-m-2", "m-4", "and again").await;
     second.nodes.push("build-1", event("thread-m-2", 9, "two"));
@@ -1064,13 +1081,84 @@ async fn a_restarted_head_keeps_its_threads_working() {
     assert!(second.replies().is_empty(), "{:?}", second.replies());
 }
 
+/// A restarted head reaches for a kept thread only once it has something
+/// to show there, since reaching for an archived thread reopens it.
+#[tokio::test]
+async fn a_restarted_head_reaches_a_thread_only_to_show_it_something() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let first = harness(&fleet, Nodes::with(&[]));
+    first.start("m-1").await;
+    first.start("m-2").await;
+    first.head.shutdown().await;
+
+    let nodes = Nodes::with(&[]);
+    let second = harness_over(
+        &fleet,
+        Arc::clone(&nodes),
+        Arc::clone(&first.threads),
+        Arc::clone(&first.state),
+    );
+    second.head.resume();
+    second.say("thread-m-1", "m-3", "again").await;
+    let ported = || {
+        first
+            .threads
+            .ported
+            .lock()
+            .expect("the ported lock")
+            .clone()
+    };
+    assert!(ported().is_empty(), "{:?}", ported());
+
+    second
+        .nodes
+        .push("build-1", event("thread-m-1", 1, "shown"));
+    eventually("the event is shown", || {
+        posts(&first.threads.view("thread-m-1")) == ["shown"]
+    })
+    .await;
+    assert_eq!(ported(), ["thread-m-1"]);
+}
+
+/// A session resumed in the thread it closed in is shown in a fresh view,
+/// since the closed one drops whatever it is given.
+#[tokio::test]
+async fn a_resumed_session_is_shown_after_its_close() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    harness.start("m-1").await;
+    let closed = harness.threads.view("thread-m-1");
+    harness
+        .nodes
+        .push("build-1", event("thread-m-1", 1, "before"));
+    harness.nodes.push(
+        "build-1",
+        Frame::Event {
+            version: FRAME_VERSION,
+            thread_id: "thread-m-1".to_owned(),
+            seq: 2,
+            event: SessionEvent::Close {
+                reason: EndReason::Idle,
+            },
+        },
+    );
+    harness
+        .nodes
+        .push("build-1", event("thread-m-1", 3, "after"));
+    eventually("the resumed session is shown", || {
+        posts(&harness.threads.view("thread-m-1")) == ["after"]
+    })
+    .await;
+    assert_eq!(posts(&closed), ["before"]);
+}
+
 /// The head asks its nodes for heartbeats on its own, and keeps how far
 /// each thread was shown on disk without waiting to stop.
 #[tokio::test]
 async fn heartbeats_are_asked_for_and_placements_are_kept() {
     let fleet = fleet(&[("build-1", 2)]);
     let harness = harness(&fleet, Nodes::with(&[]));
-    harness.head.resume().await;
+    harness.head.resume();
     harness.start("m-1").await;
     harness
         .nodes
@@ -1518,6 +1606,7 @@ async fn only_what_was_shown_is_written_as_applied() {
     let threads = Arc::new(FakeThreads {
         views: Mutex::default(),
         hold: Some(Arc::clone(&hold)),
+        ported: Mutex::default(),
     });
     let harness = harness_over(&fleet, Nodes::with(&[]), threads, state);
     harness.start("m-1").await;
@@ -1590,7 +1679,7 @@ async fn a_restarted_head_replays_what_a_stuck_thread_never_showed() {
         Arc::clone(&first.state),
     );
     view.stall_on("nothing stalls now");
-    second.head.resume().await;
+    second.head.resume();
     second.say("thread-m-1", "m-2", "again").await;
     let frames = nodes.received("build-1");
     let Some(Frame::Hello { applied_seq, .. }) = frames.first() else {

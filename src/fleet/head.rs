@@ -284,14 +284,15 @@ impl Head {
 
     /// Picks up the threads a previous head placed, then keeps them current.
     ///
-    /// Each kept thread gets its chat view back before this returns, so a
-    /// message to it is delivered rather than refused. Its node is dialled in
-    /// the background, naming the last sequence shown, so the node sends only
-    /// what the thread has not seen. A thread whose node is no longer
-    /// configured, or whose chat thread is gone, is forgotten and logged. A
+    /// Each kept thread is registered before this returns, so a message to
+    /// it is delivered rather than refused. Its chat view is fetched only
+    /// once it has something to show, because fetching reopens an archived
+    /// thread. Its node is dialled in the background, naming the last
+    /// sequence shown, so the node sends only what the thread has not seen.
+    /// A thread whose node is no longer configured is forgotten and logged. A
     /// node that cannot be reached is redialled as a lost one. From then on,
     /// every linked node is asked for a heartbeat on a fixed period.
-    pub async fn resume(&self) {
+    pub fn resume(&self) {
         let shared = &self.shared;
         let kept = shared
             .options
@@ -302,7 +303,7 @@ impl Head {
             .clone();
         let mut nodes = BTreeSet::new();
         for (thread, placement) in kept {
-            if let Some(node) = shared.restore(&thread, placement).await {
+            if let Some(node) = shared.restore(&thread, placement) {
                 nodes.insert(node);
             }
         }
@@ -587,7 +588,7 @@ impl Shared {
                 let mut state = self.lock();
                 state.threads.insert(
                     thread.to_owned(),
-                    self.placed(&name, thread, Arc::clone(view), Some(reservation)),
+                    self.placed(&name, thread, Some(Arc::clone(view)), Some(reservation)),
                 );
                 state.pending.insert(
                     thread.to_owned(),
@@ -765,27 +766,17 @@ impl Shared {
     }
 
     /// Registers a thread a previous head placed, and names its node.
-    async fn restore(&self, thread: &str, placement: Placement) -> Option<String> {
-        let forget = |why: &str| {
+    fn restore(&self, thread: &str, placement: Placement) -> Option<String> {
+        if self.options.placer.node(&placement.node).is_none() {
             self.options.log.warn(
-                why,
+                "a kept thread names a node that is no longer configured; it is forgotten",
                 &fields([
                     ("thread", LogValue::from(thread)),
                     ("node", LogValue::from(placement.node.as_str())),
                 ]),
             );
-        };
-        if self.options.placer.node(&placement.node).is_none() {
-            forget("a kept thread names a node that is no longer configured; it is forgotten");
             return None;
         }
-        let Some(view) = Arc::clone(&self.options.threads)
-            .port_for(thread.to_owned())
-            .await
-        else {
-            forget("a kept thread is no longer in chat; it is forgotten");
-            return None;
-        };
         let reservation = self
             .options
             .placer
@@ -802,7 +793,7 @@ impl Shared {
                 ]),
             );
         }
-        let mut placed = self.placed(&placement.node, thread, view, reservation);
+        let mut placed = self.placed(&placement.node, thread, None, reservation);
         placed.applied = placement.applied;
         placed.shown.store(placement.applied, Ordering::Relaxed);
         self.lock().threads.insert(thread.to_owned(), placed);
@@ -850,6 +841,11 @@ impl Shared {
 
     /// Registers a thread on a node, with a task that shows its events in order.
     ///
+    /// Without a view, one is fetched when the first event arrives. A view
+    /// is dropped once its session closes, because a closed view drops
+    /// whatever it is given and the session can be resumed in the same
+    /// thread.
+    ///
     /// A sequence counts as shown once what its view did for it has reached
     /// the thread, or been given up on there. That is waited for on a second
     /// task, in order, so a slow delivery does not hold up showing the events
@@ -859,7 +855,7 @@ impl Shared {
         &self,
         node: &str,
         thread: &str,
-        view: Arc<dyn SessionView>,
+        mut view: Option<Arc<dyn SessionView>>,
         reservation: Option<Reservation>,
     ) -> Placed {
         let (events, mut received) = mpsc::channel::<(Option<u64>, SessionEvent)>(THREAD_BACKLOG);
@@ -868,6 +864,7 @@ impl Shared {
         let log = self.options.log.clone();
         let thread = thread.to_owned();
         let closing = Arc::clone(&self.closing);
+        let threads = Arc::clone(&self.options.threads);
         let (deliveries, mut delivering) = mpsc::unbounded_channel::<(u64, Delivered)>();
         tokio::spawn(async move {
             while let Some((seq, delivered)) = delivering.recv().await {
@@ -880,9 +877,22 @@ impl Shared {
                 if closing.load(Ordering::SeqCst) {
                     return;
                 }
-                let result = view.observe(&event).await;
+                if view.is_none() {
+                    view = Arc::clone(&threads).port_for(thread.clone()).await;
+                }
+                let Some(showing) = view.as_ref() else {
+                    log.warn(
+                        "an event could not be shown; its thread could not be reached",
+                        &fields([("thread", LogValue::from(thread.as_str()))]),
+                    );
+                    continue;
+                };
+                let result = showing.observe(&event).await;
                 if let Some(seq) = seq {
-                    let _ = deliveries.send((seq, view.delivered()));
+                    let _ = deliveries.send((seq, showing.delivered()));
+                }
+                if matches!(event, SessionEvent::Close { .. }) {
+                    view = None;
                 }
                 if let Err(error) = result {
                     log.warn(

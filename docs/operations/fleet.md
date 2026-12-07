@@ -173,13 +173,17 @@ node.
 
 A head keeps which node runs each thread, and the last event it showed
 there, in `placements.json` in its state directory, written owner-only under
-a temporary name and renamed into place. A restarted head reads it, finds
-each thread in chat again and dials its node naming what it showed, so the
-threads carry on and nothing is shown twice. The head asks every linked
-node for a heartbeat every 15 seconds, which keeps fleet status current and
-writes the file again. A head that dies without stopping may repeat up to
-that much in each thread. A thread whose node is no longer configured, or
-whose chat thread is gone, is logged and forgotten.
+a temporary name and renamed into place. A restarted head reads it and
+dials each node naming what it showed, so the threads carry on and nothing
+is shown twice. It looks a thread up in chat only when that thread has
+something to show, because looking up an archived thread reopens it. The
+head asks every linked node for a heartbeat every 15 seconds, which keeps
+fleet status current and writes the file again. A head that dies without
+stopping may repeat up to that much in each thread. A thread whose node is
+no longer configured is logged and forgotten.
+
+A session that ends and is resumed in the same thread is shown in a fresh
+view of that thread, since the view it ended in no longer posts.
 
 ## Commands in the channel
 
