@@ -15,15 +15,21 @@
 //! disconnect, and for bounding memory.
 //!
 //! A task that fails for a reason other than the service refusing it stays
-//! at the head of the queue and is tried again after a growing wait. Only
+//! at the head of the queue and is tried again after a growing wait. Each
+//! attempt runs knowing which task it is, so a message it sends can carry a
+//! key that is the same on every attempt, and the service can tell a retry
+//! of a message it already took from a new one. Only
 //! the gateway going down pauses the queue: a failed request with the
 //! gateway up says nothing about when the gateway will next change, so
 //! waiting for that change could hold a thread silent for good.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::future::Future;
+use std::hash::{BuildHasher, Hash, RandomState};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
@@ -68,6 +74,43 @@ const RETRY_FIRST: Duration = Duration::from_secs(1);
 /// The longest wait between two tries of a failed task.
 const RETRY_MAX: Duration = Duration::from_secs(60);
 
+/// Numbers every task any outbox in this process queues.
+static NEXT_TASK: AtomicU64 = AtomicU64::new(1);
+
+tokio::task_local! {
+    /// The queued task an attempt belongs to, and how many messages this
+    /// attempt has asked a key for.
+    static ATTEMPT: (u64, Cell<u64>);
+}
+
+/// A key for the next message the running outbox task sends, or nothing
+/// outside one.
+///
+/// The key is the same on every attempt of that task for the message at the
+/// same place with the same `content`, and differs otherwise. A task's ids
+/// restart with the process, so the key is also salted per process, and a
+/// key from before a restart cannot match one after it.
+pub fn message_key(content: &impl Hash) -> Option<u64> {
+    static SALT: OnceLock<RandomState> = OnceLock::new();
+    ATTEMPT
+        .try_with(|(task, sent)| {
+            let place = sent.get();
+            sent.set(place + 1);
+            SALT.get_or_init(RandomState::new)
+                .hash_one((*task, place, content))
+        })
+        .ok()
+}
+
+/// Runs one attempt of task `id`, so what it sends can ask for its keys.
+async fn attempt<F: Future>(id: u64, run: F) -> F::Output {
+    ATTEMPT.scope((id, Cell::new(0)), run).await
+}
+
+fn next_task() -> u64 {
+    NEXT_TASK.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Announces a gap to the thread, so a truncated conversation is never passed
 /// off as a complete one.
 pub type AnnounceDrops =
@@ -84,13 +127,16 @@ pub type AnnounceFailed = Arc<
 >;
 
 struct Inner {
-    buffer: VecDeque<OutboxTask>,
+    buffer: VecDeque<(u64, OutboxTask)>,
     connected: bool,
     dropped: usize,
     announced: usize,
     closed: bool,
     /// Tasks ever queued, which a wait for delivery counts up to.
     enqueued: u64,
+    /// The task number the gap being announced runs under, kept across its
+    /// retries.
+    gap_task: Option<u64>,
 }
 
 /// An ordered, buffered work queue for one thread.
@@ -141,6 +187,7 @@ impl Outbox {
                 announced: 0,
                 closed: false,
                 enqueued: 0,
+                gap_task: None,
             })),
             closed_signal: Arc::new(Notify::new()),
             finished: Arc::new(watch::channel(0).0),
@@ -192,7 +239,7 @@ impl Outbox {
         }
 
         state.enqueued += 1;
-        state.buffer.push_back(task);
+        state.buffer.push_back((next_task(), task));
         drop(state);
         self.drain_soon();
     }
@@ -299,22 +346,24 @@ impl Outbox {
         let mut wait = RETRY_FIRST;
         loop {
             let gap = {
-                let state = self.state.lock().expect("the outbox lock");
+                let mut state = self.state.lock().expect("the outbox lock");
                 if state.closed || !state.connected {
                     return;
                 }
                 if state.dropped > state.announced {
-                    Some(state.dropped - state.announced)
+                    let id = *state.gap_task.get_or_insert_with(next_task);
+                    Some((id, state.dropped - state.announced))
                 } else {
                     None
                 }
             };
 
-            if let Some(gap) = gap {
-                match (self.announce_drops)(gap).await {
+            if let Some((id, gap)) = gap {
+                match attempt(id, (self.announce_drops)(gap)).await {
                     Ok(()) => {
                         let mut state = self.state.lock().expect("the outbox lock");
                         state.announced = state.dropped;
+                        state.gap_task = None;
                         wait = RETRY_FIRST;
                     }
                     Err(error) => {
@@ -328,6 +377,7 @@ impl Outbox {
                             );
                             let mut state = self.state.lock().expect("the outbox lock");
                             state.announced = state.dropped;
+                            state.gap_task = None;
                         } else {
                             self.log.warn(
                                 "reporting dropped messages failed; it is tried again",
@@ -349,8 +399,8 @@ impl Outbox {
                 .expect("the outbox lock")
                 .buffer
                 .pop_front();
-            let Some(task) = head else { return };
-            if let Err(error) = task().await {
+            let Some((id, task)) = head else { return };
+            if let Err(error) = attempt(id, task()).await {
                 if error.is::<PermanentFailure>() {
                     // Running it again would fail the same way, so it is
                     // dropped rather than left to hold up every task behind
@@ -380,7 +430,7 @@ impl Outbox {
                     .lock()
                     .expect("the outbox lock")
                     .buffer
-                    .push_front(task);
+                    .push_front((id, task));
                 wait = self.back_off(wait).await;
                 continue;
             }

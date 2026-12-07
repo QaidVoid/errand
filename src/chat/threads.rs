@@ -26,6 +26,7 @@ use serenity::builder::{
 use serenity::model::channel::Channel;
 use serenity::model::channel::ChannelType;
 use serenity::model::channel::MessageFlags;
+use serenity::model::channel::Nonce;
 use serenity::model::channel::ReactionType;
 use serenity::model::id::{ChannelId, MessageId};
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -38,7 +39,7 @@ use crate::chat::budget::{
 use crate::chat::chars::reaction;
 use crate::chat::diff::FileDiff;
 use crate::chat::diff::render_diff;
-use crate::chat::outbox::{DEFAULT_MAX_BUFFERED, Outbox, PermanentFailure, TaskError};
+use crate::chat::outbox::{self, DEFAULT_MAX_BUFFERED, Outbox, PermanentFailure, TaskError};
 use crate::chat::pager::{self, Pager};
 use crate::chat::render::{
     MESSAGE_LIMIT, delegation_line, split_message, split_tables, table_card, thought_card,
@@ -766,6 +767,20 @@ impl ThreadTransport for SerenityThread {
                 }
                 None => plain(&message.content),
             };
+            // The service keeps the first message a nonce created for a few
+            // minutes and hands it back for a repeat, so a retry of a send
+            // whose answer was lost does not post the message twice.
+            let card_words = message
+                .card
+                .as_ref()
+                .map(|card| serde_json::to_string(card).unwrap_or_default());
+            if let Some(key) =
+                outbox::message_key(&(&message.content, &card_words, &message.attachment))
+            {
+                sent_message = sent_message
+                    .nonce(Nonce::String(format!("{key:016x}")))
+                    .enforce_nonce(true);
+            }
             if let Some((name, bytes)) = message.attachment {
                 sent_message = sent_message.files(vec![CreateAttachment::bytes(bytes, name)]);
             }

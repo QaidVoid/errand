@@ -539,6 +539,53 @@ async fn settling_counts_work_dropped_from_a_full_buffer() {
         .expect("the wait does not panic");
 }
 
+/// A message keeps its key across retries of its task, so the service can
+/// tell a repeat from a new message, and two different messages never share
+/// one.
+#[tokio::test(start_paused = true)]
+async fn a_retried_task_asks_for_the_same_keys_again() {
+    let (box_, _gaps, _notes, _lines) = outbox(DEFAULT_MAX_BUFFERED);
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let tries = Arc::new(Mutex::new(0_usize));
+
+    let first_keys = Arc::clone(&keys);
+    box_.enqueue(task(move || {
+        let keys = Arc::clone(&first_keys);
+        let tries = Arc::clone(&tries);
+        async move {
+            let pair = (super::message_key(&"part"), super::message_key(&"part"));
+            keys.lock().unwrap().push(pair);
+            let mut count = tries.lock().unwrap();
+            *count += 1;
+            if *count == 1 {
+                return failed("the answer was lost");
+            }
+            Ok(())
+        }
+    }));
+    let other_keys = Arc::clone(&keys);
+    box_.enqueue(task(move || {
+        let keys = Arc::clone(&other_keys);
+        async move {
+            keys.lock()
+                .unwrap()
+                .push((super::message_key(&"part"), None));
+            Ok(())
+        }
+    }));
+    box_.flush().await;
+
+    let keys = keys.lock().unwrap().clone();
+    let [(first, second), (retried_first, retried_second), (other, _)] = keys[..] else {
+        panic!("three attempts ran: {keys:?}");
+    };
+    assert!(first.is_some());
+    assert_eq!((first, second), (retried_first, retried_second));
+    assert_ne!(first, second, "two messages of one task differ");
+    assert_ne!(first, other, "the same words from another task differ");
+    assert_eq!(super::message_key(&"part"), None, "no key outside a task");
+}
+
 #[tokio::test]
 async fn a_closed_outbox_stops_following() {
     let (connection, watching) = tokio::sync::watch::channel(true);
