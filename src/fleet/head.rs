@@ -18,7 +18,7 @@
 //! naming what it showed, so its threads carry on without a repeat.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -123,6 +123,9 @@ struct Shared {
     options: HeadOptions,
     state: Mutex<State>,
     dialing: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Set once shutdown begins. Each thread's task reads it too, so nothing
+    /// is shown after the last shown sequences are written.
+    closing: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -136,7 +139,6 @@ struct State {
     refreshes: BTreeMap<u64, (String, oneshot::Sender<Result<ModelsRefresh, String>>)>,
     refresh_nonce: u64,
     generation: u64,
-    closing: bool,
 }
 
 /// The write half of one node's link.
@@ -272,6 +274,7 @@ impl Head {
                 options,
                 state: Mutex::new(State::default()),
                 dialing: Mutex::new(BTreeMap::new()),
+                closing: Arc::new(AtomicBool::new(false)),
             }),
         }
     }
@@ -463,7 +466,7 @@ impl Head {
     pub async fn shutdown(&self) {
         let links: Vec<Writer> = {
             let mut state = self.shared.lock();
-            state.closing = true;
+            self.shared.closing.store(true, Ordering::SeqCst);
             std::mem::take(&mut state.links)
                 .into_values()
                 .map(|link| link.writer)
@@ -815,7 +818,7 @@ impl Shared {
                 every.tick().await;
                 let links: Vec<(String, Writer)> = {
                     let state = shared.lock();
-                    if state.closing {
+                    if shared.closing.load(Ordering::SeqCst) {
                         return;
                     }
                     state
@@ -843,6 +846,10 @@ impl Shared {
     }
 
     /// Registers a thread on a node, with a task that shows its events in order.
+    ///
+    /// A sequence counts as shown once its view has finished with it, failed
+    /// or not. Once the head is closing nothing more is shown, so what was
+    /// queued and not yet shown is replayed by the next head.
     fn placed(
         &self,
         node: &str,
@@ -855,8 +862,12 @@ impl Shared {
         let showing = Arc::clone(&shown);
         let log = self.options.log.clone();
         let thread = thread.to_owned();
+        let closing = Arc::clone(&self.closing);
         tokio::spawn(async move {
             while let Some((seq, event)) = received.recv().await {
+                if closing.load(Ordering::SeqCst) {
+                    return;
+                }
                 let result = view.observe(&event).await;
                 if let Some(seq) = seq {
                     showing.fetch_max(seq, Ordering::Relaxed);
@@ -971,7 +982,7 @@ impl Shared {
             if let Some(link) = state.links.get(node) {
                 return Ok(Arc::clone(&link.writer));
             }
-            if state.closing {
+            if self.closing.load(Ordering::SeqCst) {
                 return Err("the head is shutting down".to_owned());
             }
             state
@@ -1059,7 +1070,7 @@ impl Shared {
         frame: Frame,
         strangers: &mut BTreeSet<String>,
     ) -> Result<(), String> {
-        if self.lock().closing {
+        if self.closing.load(Ordering::SeqCst) {
             return Err("the head is closing its links".to_owned());
         }
         match frame {
@@ -1083,7 +1094,7 @@ impl Shared {
                 ..
             } => {
                 let mut state = self.lock();
-                if state.closing {
+                if self.closing.load(Ordering::SeqCst) {
                     return Err("the head is closing its links".to_owned());
                 }
                 match state.threads.get_mut(&thread_id) {
@@ -1489,7 +1500,7 @@ impl Shared {
                 return;
             }
             state.links.remove(node);
-            if state.closing {
+            if self.closing.load(Ordering::SeqCst) {
                 return;
             }
             let waiting: Vec<String> = state
@@ -1559,7 +1570,10 @@ impl Shared {
                 {
                     let state = shared.lock();
                     let wanted = state.threads.values().any(|placed| placed.node == node);
-                    if state.closing || !state.lost.contains(&node) || !wanted {
+                    if shared.closing.load(Ordering::SeqCst)
+                        || !state.lost.contains(&node)
+                        || !wanted
+                    {
                         return;
                     }
                 }

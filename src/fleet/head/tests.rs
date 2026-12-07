@@ -255,11 +255,18 @@ impl Dial for FakeDial {
 struct FakeView {
     seen: Mutex<Vec<SessionEvent>>,
     hold: Option<Arc<tokio::sync::Semaphore>>,
+    /// A post with these words is never finished, like a chat call that
+    /// does not answer.
+    stall_on: Mutex<Option<String>>,
 }
 
 impl FakeView {
     fn seen(&self) -> Vec<SessionEvent> {
         self.seen.lock().expect("the seen lock").clone()
+    }
+
+    fn stall_on(&self, text: &str) {
+        *self.stall_on.lock().expect("the stall lock") = Some(text.to_owned());
     }
 }
 
@@ -269,11 +276,18 @@ impl SessionView for FakeView {
         event: &'a SessionEvent,
     ) -> Pin<Box<dyn Future<Output = Result<(), ViewError>> + Send + 'a>> {
         let hold = self.hold.clone();
+        let stalls = matches!(
+            (event, self.stall_on.lock().expect("the stall lock").as_deref()),
+            (SessionEvent::Post { text, .. }, Some(stall)) if text == stall
+        );
         Box::pin(async move {
             if let Some(hold) = hold {
                 hold.acquire().await.expect("the hold stays open").forget();
             }
             self.seen.lock().expect("the seen lock").push(event.clone());
+            if stalls {
+                std::future::pending::<()>().await;
+            }
             Ok(())
         })
     }
@@ -304,6 +318,7 @@ impl ThreadFactory for FakeThreads {
         let view = Arc::new(FakeView {
             seen: Mutex::default(),
             hold: self.hold.clone(),
+            stall_on: Mutex::default(),
         });
         let id = format!("thread-{}", message.id);
         self.views
@@ -1502,6 +1517,70 @@ async fn only_what_was_shown_is_written_as_applied() {
         .placements()["thread-m-1"]
         .applied;
     assert_eq!(applied, 1);
+}
+
+/// What a thread received but never finished showing is not kept as shown,
+/// so a restarted head has the node replay it rather than losing it.
+#[tokio::test]
+async fn a_restarted_head_replays_what_a_stuck_thread_never_showed() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let first = harness(&fleet, Nodes::with(&[]));
+    first.start("m-1").await;
+    let view = first.threads.view("thread-m-1");
+    view.stall_on("stuck");
+    first.nodes.push("build-1", event("thread-m-1", 1, "shown"));
+    first.nodes.push("build-1", event("thread-m-1", 2, "stuck"));
+    first
+        .nodes
+        .push("build-1", event("thread-m-1", 3, "behind"));
+    eventually("the stuck event is reached", || posts(&view).len() == 2).await;
+    eventually("every event is received", || {
+        first
+            .head
+            .shared
+            .lock()
+            .threads
+            .get("thread-m-1")
+            .is_some_and(|placed| placed.applied == 3)
+    })
+    .await;
+    first.head.shutdown().await;
+
+    let kept = first
+        .head
+        .shared
+        .options
+        .registry
+        .lock()
+        .expect("the registry lock")
+        .placements()["thread-m-1"]
+        .applied;
+    assert_eq!(kept, 1, "only what was finished is kept as shown");
+
+    let nodes = Nodes::with(&[]);
+    let second = harness_over(
+        &fleet,
+        Arc::clone(&nodes),
+        Arc::clone(&first.threads),
+        Arc::clone(&first.state),
+    );
+    view.stall_on("nothing stalls now");
+    second.head.resume().await;
+    second.say("thread-m-1", "m-2", "again").await;
+    let frames = nodes.received("build-1");
+    let Some(Frame::Hello { applied_seq, .. }) = frames.first() else {
+        panic!("the link opens with a Hello: {frames:?}");
+    };
+    assert_eq!(applied_seq, &BTreeMap::from([("thread-m-1".to_owned(), 1)]));
+
+    second
+        .nodes
+        .push("build-1", event("thread-m-1", 2, "stuck"));
+    second
+        .nodes
+        .push("build-1", event("thread-m-1", 3, "behind"));
+    eventually("the replay is shown", || posts(&view).len() == 4).await;
+    assert_eq!(posts(&view), ["shown", "stuck", "stuck", "behind"]);
 }
 
 #[tokio::test]
