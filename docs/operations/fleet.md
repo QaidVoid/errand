@@ -162,12 +162,14 @@ node later advertises more. A node or fleet with no room is skipped as if it
 had refused, so no link opens for a start that cannot be admitted. An admitted
 session holds one slot on its node and on the fleet until it ends.
 
-When a node's link drops, each thread on that node is told once, the node is
-marked lost, and the head dials it again. The first redial waits one second
-and each failure doubles the wait, up to one minute. The new link names what
-the head has already shown, so the node replays only the rest, and each thread
-is told when the node is back. The sessions keep their slots meanwhile,
-because they are still running on the node.
+When a node's link drops, the head logs it, marks the node lost, and dials it
+again. The first redial waits one second and each failure doubles the wait,
+up to one minute. The new link names what the head has already shown, so the
+node replays only the rest. Nothing is posted to the node's threads, since
+most of them are idle and a post would reopen them. A message sent to one of
+them while the node is away is answered that it did not reach the node. The
+sessions keep their slots meanwhile, because they are still running on the
+node.
 
 A head keeps which node runs each thread, and the last event it showed
 there, in `placements.json` in its state directory, written owner-only under

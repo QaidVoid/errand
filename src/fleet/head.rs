@@ -1035,12 +1035,13 @@ impl Shared {
             (generation, state.lost.remove(node))
         };
         self.options.log.info(
-            "a node link is open",
+            if restored {
+                "a lost node link is open again"
+            } else {
+                "a node link is open"
+            },
             &fields([("node", LogValue::from(node))]),
         );
-        if restored {
-            self.tell_node(node, &format!("reconnected to {node}"));
-        }
         self.read(node.to_owned(), generation, channel.reader);
         Ok(writer)
     }
@@ -1502,20 +1503,11 @@ impl Shared {
         }
     }
 
-    /// Shows a warning in every thread placed on a node.
-    fn tell_node(&self, node: &str, text: &str) {
-        for (thread, placed) in &mut self.lock().threads {
-            if placed.node == node {
-                placed.show(None, notice(text.to_owned()), thread, &self.options.log);
-            }
-        }
-    }
-
     /// Handles a link that ended, unless a newer link already replaced it.
     ///
-    /// Starts waiting on the link are answered as failed. The node's threads
-    /// are told once, the node is marked lost, and a redial begins. The
-    /// sessions are still running on the node, so their slots stay held.
+    /// Starts waiting on the link are answered as failed, the node is marked
+    /// lost, and a redial begins. The sessions are still running on the node,
+    /// so their slots stay held.
     fn lost(self: &Arc<Self>, node: &str, generation: u64, detail: String) {
         let pending = {
             let mut state = self.lock();
@@ -1558,7 +1550,12 @@ impl Shared {
         self.went_away(node, detail, "a node link was lost; redialing");
     }
 
-    /// Marks a node lost, tells its threads once, and starts redialing it.
+    /// Marks a node lost and starts redialing it.
+    ///
+    /// Its threads are not told. The head keeps every thread it ever placed,
+    /// most of them long idle, and a post reopens an archived thread. Someone
+    /// who writes to one meanwhile is answered that the message did not reach
+    /// the node.
     fn went_away(self: &Arc<Self>, node: &str, detail: String, what: &str) {
         if !self.lock().lost.insert(node.to_owned()) {
             return;
@@ -1575,12 +1572,6 @@ impl Shared {
             .lock()
             .expect("the registry lock")
             .mark_lost(node);
-        self.tell_node(
-            node,
-            &format!(
-                "lost the link to {node}; the session keeps running there while the head reconnects"
-            ),
-        );
         self.redial(node.to_owned());
     }
 

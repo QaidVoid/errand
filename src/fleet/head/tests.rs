@@ -931,8 +931,8 @@ async fn a_lost_link_is_redialled_with_what_was_applied() {
     );
 }
 
-/// A dropped link is redialled without waiting for a message, and each
-/// thread on the node is told once that it was lost and once that it is back.
+/// A dropped link is redialled without waiting for a message, and nothing
+/// is posted to the node's threads about it.
 #[tokio::test]
 async fn a_lost_link_is_redialled_in_the_background() {
     let fleet = fleet(&[("build-1", 2)]);
@@ -945,11 +945,16 @@ async fn a_lost_link_is_redialled_in_the_background() {
         harness.nodes.dialed().len() == 2
     })
     .await;
+    eventually("the node is linked again", || {
+        harness.head.shared.lock().links.contains_key("build-1")
+    })
+    .await;
     let view = harness.threads.view("thread-m-1");
-    eventually("the thread hears it is back", || notices(&view).len() == 2).await;
-    let said = notices(&view);
-    assert!(said[0].contains("lost the link to build-1"), "{said:?}");
-    assert!(said[1].contains("reconnected to build-1"), "{said:?}");
+    assert!(
+        notices(&view).is_empty(),
+        "a thread is not told, so an idle one is not reopened: {:?}",
+        notices(&view)
+    );
 }
 
 /// While a node cannot be reached the head keeps trying, and the node is
