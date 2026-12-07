@@ -66,7 +66,8 @@ fn age(ms: Option<u64>) -> String {
 #[must_use]
 pub fn render_status(registry: &NodeRegistry, clock: &dyn Clock) -> String {
     let mut lines = vec![
-        "node          state        age  sessions  queue   log behind  provider429".to_owned(),
+        "node          state        age  sessions  queue   log behind      unshown  provider429"
+            .to_owned(),
     ];
     for status in registry.nodes() {
         let heartbeat_age = status.heartbeat_age_ms(clock);
@@ -78,13 +79,14 @@ pub fn render_status(registry: &NodeRegistry, clock: &dyn Clock) -> String {
             "down"
         };
         lines.push(format!(
-            "{:<12}  {:<7}  {:>7}  {:>8}  {:>5}  {:>11}  {:>11}",
+            "{:<12}  {:<7}  {:>7}  {:>8}  {:>5}  {:>11}  {:>11}  {:>11}",
             status.name,
             state,
             age(heartbeat_age),
             status.sessions,
             status.queue,
             status.events_behind,
+            status.unshown,
             status.provider429,
         ));
     }
@@ -176,6 +178,7 @@ mod tests {
             sessions: 0,
             queue: 0,
             events_behind: 0,
+            unshown: 0,
             provider429: 0,
             limits: Limits {
                 max_concurrent_turns: 0,
@@ -281,7 +284,7 @@ mod tests {
 
         assert_eq!(rows.len(), 3);
         for (row, name) in rows.iter().zip(["node-a", "node-b", "node-c"]) {
-            assert_eq!(row, &vec![name, "down", "never", "0", "0", "0", "0"]);
+            assert_eq!(row, &vec![name, "down", "never", "0", "0", "0", "0", "0"]);
         }
         assert!(report.contains("epoch 7  deployment 11111111-2222-3333-4444-555555555555"));
     }
@@ -294,6 +297,7 @@ mod tests {
         active.sessions = 3;
         active.queue = 4;
         active.events_behind = 512;
+        active.unshown = 9;
         active.provider429 = 7;
         let head = registry(9, &[active]);
         let report = render_status(&head, &FixedClock(1_700_000_007_000));
@@ -304,7 +308,7 @@ mod tests {
             .expect("the node has a row");
         assert_eq!(
             row.split_whitespace().collect::<Vec<_>>(),
-            vec!["node-a", "up", "7s", "3", "4", "512", "7"]
+            vec!["node-a", "up", "7s", "3", "4", "512", "9", "7"]
         );
         assert!(report.contains("epoch 9  deployment 11111111-2222-3333-4444-555555555555"));
     }
@@ -354,7 +358,7 @@ mod tests {
             .expect("the node has a row");
         assert_eq!(
             row.split_whitespace().collect::<Vec<_>>(),
-            vec!["node-a", "up", "5s", "0", "0", "0", "4"]
+            vec!["node-a", "up", "5s", "0", "0", "0", "0", "4"]
         );
         let heads: Vec<&str> = report
             .lines()

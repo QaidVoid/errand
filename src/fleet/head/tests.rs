@@ -1632,6 +1632,69 @@ async fn an_event_counts_as_shown_once_it_is_delivered() {
     eventually("the second delivery completes", || shown() == 2).await;
 }
 
+/// A node's heartbeat is recorded with the head's own count of what it
+/// received from that node and has not yet delivered, whatever the node
+/// itself reports.
+#[tokio::test]
+async fn a_heartbeat_records_what_the_head_has_not_delivered() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    harness.start("m-1").await;
+    let view = harness.threads.view("thread-m-1");
+    let release = view.withhold();
+    harness.nodes.push("build-1", event("thread-m-1", 1, "one"));
+    harness.nodes.push("build-1", event("thread-m-1", 2, "two"));
+    eventually("both events are shown", || posts(&view).len() == 2).await;
+    let unshown = || {
+        harness
+            .head
+            .shared
+            .options
+            .registry
+            .lock()
+            .expect("the registry lock")
+            .nodes()
+            .into_iter()
+            .find(|status| status.name == "build-1")
+            .map(|status| status.unshown)
+    };
+    let heartbeat = |events_behind| Frame::Heartbeat {
+        version: FRAME_VERSION,
+        node: "build-1".to_owned(),
+        sessions: 1,
+        queue: 0,
+        events_behind,
+        provider_429: 0,
+        limits: crate::node::protocol::Limits {
+            max_concurrent_turns: 2,
+            max_live_sessions: 2,
+            max_queue_length: 2,
+        },
+        models: Vec::new(),
+        aliases: BTreeMap::new(),
+        usage: Vec::new(),
+        refresh: None,
+    };
+
+    harness.nodes.push("build-1", heartbeat(999));
+    eventually("the undelivered events are counted", || {
+        unshown() == Some(2)
+    })
+    .await;
+
+    release.notify_one();
+    release.notify_one();
+    eventually("both are delivered", || {
+        harness.head.shared.lock().threads["thread-m-1"]
+            .shown
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 2
+    })
+    .await;
+    harness.nodes.push("build-1", heartbeat(999));
+    eventually("nothing is left unshown", || unshown() == Some(0)).await;
+}
+
 #[tokio::test]
 async fn a_fleet_with_no_nodes_refuses_a_start() {
     let fleet = fleet(&[]);

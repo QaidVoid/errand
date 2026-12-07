@@ -166,6 +166,7 @@ fn status() -> NodeStatus {
         sessions: 3,
         queue: 4,
         events_behind: 5,
+        unshown: 8,
         provider429: 7,
         limits: Limits {
             max_concurrent_turns: 12,
@@ -196,7 +197,7 @@ fn a_heartbeat_writes_every_field_from_its_producer() {
         usage: Vec::new(),
         refresh: None,
     };
-    head.record_heartbeat(&frame);
+    head.record_heartbeat(&frame, 5);
 
     let written = head
         .nodes()
@@ -207,6 +208,7 @@ fn a_heartbeat_writes_every_field_from_its_producer() {
     assert_eq!(written.sessions, 21);
     assert_eq!(written.queue, 22);
     assert_eq!(written.events_behind, 97);
+    assert_eq!(written.unshown, 5, "the head's count, not the node's");
     assert_eq!(written.provider429, 24);
     assert_eq!(written.limits, frame_limits());
 }
@@ -556,19 +558,22 @@ fn a_lost_node_keeps_its_report_until_a_heartbeat_clears_it() {
     assert!(nodes[0].lost);
     assert_eq!(nodes[0].sessions, 3);
 
-    head.record_heartbeat(&Frame::Heartbeat {
-        version: FRAME_VERSION,
-        node: "node-a".to_owned(),
-        sessions: 1,
-        queue: 0,
-        events_behind: 0,
-        provider_429: 0,
-        limits: frame_limits(),
-        models: Vec::new(),
-        aliases: BTreeMap::new(),
-        usage: Vec::new(),
-        refresh: None,
-    });
+    head.record_heartbeat(
+        &Frame::Heartbeat {
+            version: FRAME_VERSION,
+            node: "node-a".to_owned(),
+            sessions: 1,
+            queue: 0,
+            events_behind: 0,
+            provider_429: 0,
+            limits: frame_limits(),
+            models: Vec::new(),
+            aliases: BTreeMap::new(),
+            usage: Vec::new(),
+            refresh: None,
+        },
+        0,
+    );
     assert!(!head.nodes()[0].lost);
 }
 

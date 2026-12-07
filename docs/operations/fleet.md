@@ -201,10 +201,14 @@ that has never sent a heartbeat is shown as down with an age of `never` rather
 than left out.
 
 Each row names the node and its state, heartbeat age, sessions, queue, event
-log events not yet sent to the head, and provider 429 count. A line after the nodes shows what the
-head itself counts: chat 429s, gateway identifies, and the forge poll's last
-time, last answer, polls and unchanged answers. The head writes these at every
-heartbeat round. A closing line names the authoritative epoch from the fleet
+log events not yet sent to the head, unshown events, and provider 429 count.
+Unshown events are the ones the head received from that node and has not yet
+delivered to their threads, counted by the head when the node's heartbeat
+arrives. The count stays near zero on a healthy link and keeps climbing while
+a thread is stuck. A line after the nodes shows what the head itself counts:
+chat 429s, gateway identifies, and the forge poll's last time, last answer,
+polls and unchanged answers. The head writes these at every heartbeat round. A
+closing line names the authoritative epoch from the fleet
 configuration and this deployment's id. The epoch is taken from the
 configuration unchanged, never from a file a previous process wrote.
 

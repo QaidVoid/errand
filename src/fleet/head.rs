@@ -1452,12 +1452,27 @@ impl Shared {
             let _ = answer.send(Ok(refresh));
         }
         self.options.placer.capacity().set_limits(node, limits);
+        let unshown = self.unshown(node);
         {
             let mut registry = self.options.registry.lock().expect("the registry lock");
-            registry.record_heartbeat(&frame);
+            registry.record_heartbeat(&frame, unshown);
             registry.save();
         }
         self.persist();
+    }
+
+    /// Events received from a node and not yet delivered to their threads.
+    fn unshown(&self, node: &str) -> u64 {
+        self.lock()
+            .threads
+            .values()
+            .filter(|placed| placed.node == node)
+            .map(|placed| {
+                placed
+                    .applied
+                    .saturating_sub(placed.shown.load(Ordering::SeqCst))
+            })
+            .sum()
     }
 
     /// Hands a start its answer, and reports whether one was waiting.

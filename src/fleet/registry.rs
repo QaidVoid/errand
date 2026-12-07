@@ -174,6 +174,10 @@ pub struct NodeStatus {
     /// Logged events the node has not yet sent the head.
     #[serde(default)]
     pub events_behind: u64,
+    /// Events the head received from this node and has not yet delivered to
+    /// their threads. It keeps climbing while a thread is stuck.
+    #[serde(default)]
+    pub unshown: u64,
     /// Provider rate-limit responses counted on the node.
     #[serde(default)]
     pub provider429: u64,
@@ -212,6 +216,7 @@ impl NodeStatus {
             sessions: 0,
             queue: 0,
             events_behind: 0,
+            unshown: 0,
             provider429: 0,
             limits: Limits {
                 max_concurrent_turns: limits.max_concurrent_turns,
@@ -553,14 +558,14 @@ impl NodeRegistry {
 
     /// Records the status a node reported in a heartbeat.
     ///
-    /// Every field comes from the frame, so each has a named producer: the
-    /// node counts sessions and queue, the sequenced log gives the bytes
-    /// behind, and the provider counter gives the provider 429s. The head's
-    /// own counters are not part of a node's report; see
-    /// [`record_head`](Self::record_head). The heartbeat time comes from the injected clock,
+    /// Every field has a named producer: the node counts sessions and queue,
+    /// the sequenced log gives the events behind, the provider counter gives
+    /// the provider 429s, and the head counts what it has not yet shown and
+    /// passes that in. The head's other counters are not part of a node's
+    /// report; see [`record_head`](Self::record_head). The heartbeat time comes from the injected clock,
     /// because the frame carries no time of its own. A frame from a node the
     /// registry does not know is recorded under its reported name.
-    pub fn record_heartbeat(&mut self, frame: &Frame) {
+    pub fn record_heartbeat(&mut self, frame: &Frame, unshown: u64) {
         let Frame::Heartbeat {
             node,
             sessions,
@@ -580,6 +585,7 @@ impl NodeRegistry {
             sessions: *sessions,
             queue: *queue,
             events_behind: *events_behind,
+            unshown,
             provider429: *provider_429,
             limits: *limits,
             lost: false,
