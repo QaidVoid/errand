@@ -26,6 +26,7 @@ jiff = "1.0.3"
 jsonc-parser = { version = "0.34.0", features = ["serde"] }
 nix = { version = "0.32.0", features = ["signal", "process", "fs", "socket", "user"] }
 reqwest = { version = "0.13.5", features = ["form", "json", "stream"] }
+reqwest012 = { version = "0.12", package = "reqwest", default-features = false, features = ["rustls-tls"] }
 ring = "0.17"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -49,6 +50,5 @@ codegen-units = 1
 strip = true
 
 [dev-dependencies]
-reqwest012 = { version = "0.12", package = "reqwest", default-features = false }
 rustix = { version = "1.1.6", features = ["process"] }
 tokio = { version = "1.54.1", features = ["test-util"] }

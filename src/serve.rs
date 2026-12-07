@@ -1487,7 +1487,17 @@ async fn run_head(
         Arc::clone(&pager),
     );
 
-    let mut client = match serenity::Client::builder(&chat.token, Gateway::intents())
+    let http = match Gateway::http(&chat.token) {
+        Ok(http) => http,
+        Err(detail) => {
+            log.error(
+                "the head failed to start",
+                &fields([("detail", LogValue::from(detail))]),
+            );
+            return Exit::Failed;
+        }
+    };
+    let mut client = match serenity::client::ClientBuilder::new_with_http(http, Gateway::intents())
         .event_handler(GatewayHandler(Arc::clone(&gateway)))
         .await
     {
@@ -1925,9 +1935,22 @@ async fn run(
     let (http, chat_budget, thread_factory) = if let Some(chat) = config.chat.as_ref() {
         let gateway = gateway.as_ref().expect("a gateway was built from chat");
         // A real serenity client owns the socket; the gateway is its handler.
-        let mut client = match serenity::Client::builder(&chat.token, Gateway::intents())
-            .event_handler(GatewayHandler(Arc::clone(gateway)))
-            .await
+        let http = match Gateway::http(&chat.token) {
+            Ok(http) => http,
+            Err(detail) => {
+                log.error(
+                    "the daemon failed to start",
+                    &fields([("detail", LogValue::from(detail))]),
+                );
+                return Exit::Failed;
+            }
+        };
+        let mut client = match serenity::client::ClientBuilder::new_with_http(
+            http,
+            Gateway::intents(),
+        )
+        .event_handler(GatewayHandler(Arc::clone(gateway)))
+        .await
         {
             Ok(client) => client,
             Err(error) => {

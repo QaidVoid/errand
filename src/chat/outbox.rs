@@ -13,11 +13,18 @@
 //! Rate limiting is left to the chat library, which already queues and
 //! respects the retry interval. This exists for ordering, for surviving a
 //! disconnect, and for bounding memory.
+//!
+//! A task that fails for a reason other than the service refusing it stays
+//! at the head of the queue and is tried again after a growing wait. Only
+//! the gateway going down pauses the queue: a failed request with the
+//! gateway up says nothing about when the gateway will next change, so
+//! waiting for that change could hold a thread silent for good.
 
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 
@@ -53,6 +60,13 @@ pub type OutboxTask =
 
 /// How many tasks a disconnected outbox holds before it starts dropping.
 pub const DEFAULT_MAX_BUFFERED: usize = 500;
+
+/// The first wait before a failed task is tried again. Each failure in a row
+/// doubles it, up to [`RETRY_MAX`].
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+
+/// The longest wait between two tries of a failed task.
+const RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// Announces a gap to the thread, so a truncated conversation is never passed
 /// off as a complete one.
@@ -189,11 +203,8 @@ impl Outbox {
     /// Follows a connection, buffering while it is down and draining when it
     /// comes back.
     ///
-    /// A failed post turns this outbox off on its own, and only a connection
-    /// coming back turns it on again, so an outbox that follows nothing stops
-    /// posting for good after one failure. The watch is the fan-out: no
-    /// register of live threads has to be kept, and the follower ends with
-    /// the outbox rather than outliving it.
+    /// The watch is the fan-out: no register of live threads has to be kept,
+    /// and the follower ends with the outbox rather than outliving it.
     pub fn follow(&self, mut connection: watch::Receiver<bool>) {
         let this = self.clone();
         let closed = Arc::clone(&self.closed_signal);
@@ -251,10 +262,11 @@ impl Outbox {
     /// Runs queued tasks until the buffer empties, the connection drops, or
     /// the queue is closed.
     ///
-    /// The connection is turned off inside the loop as a failed announcement
-    /// or task reports it; a later `set_connected(true)` picks the queue back
-    /// up with its order intact.
+    /// A failed announcement or task is tried again in place after a wait
+    /// that grows with each failure in a row, so the order holds and a
+    /// request that timed out does not leave the thread silent.
     async fn drain(&self) {
+        let mut wait = RETRY_FIRST;
         loop {
             let gap = {
                 let state = self.state.lock().expect("the outbox lock");
@@ -273,6 +285,7 @@ impl Outbox {
                     Ok(()) => {
                         let mut state = self.state.lock().expect("the outbox lock");
                         state.announced = state.dropped;
+                        wait = RETRY_FIRST;
                     }
                     Err(error) => {
                         if error.is::<PermanentFailure>() {
@@ -287,10 +300,13 @@ impl Outbox {
                             state.announced = state.dropped;
                         } else {
                             self.log.warn(
-                                "reporting dropped messages failed",
-                                &fields([("detail", LogValue::from(error.to_string()))]),
+                                "reporting dropped messages failed; it is tried again",
+                                &fields([
+                                    ("detail", LogValue::from(error.to_string())),
+                                    ("waitMs", LogValue::from(millis(wait))),
+                                ]),
                             );
-                            self.state.lock().expect("the outbox lock").connected = false;
+                            wait = self.back_off(wait).await;
                         }
                     }
                 }
@@ -321,20 +337,36 @@ impl Outbox {
                     }
                     continue;
                 }
-                // Left at the head so ordering holds when the gateway returns.
+                // Left at the head so ordering holds across the wait.
                 self.log.warn(
-                    "a thread action failed",
-                    &fields([("detail", LogValue::from(error.to_string()))]),
+                    "a thread action failed; it is tried again",
+                    &fields([
+                        ("detail", LogValue::from(error.to_string())),
+                        ("waitMs", LogValue::from(millis(wait))),
+                    ]),
                 );
-                {
-                    let mut state = self.state.lock().expect("the outbox lock");
-                    state.connected = false;
-                    state.buffer.push_front(task);
-                }
-                return;
+                self.state
+                    .lock()
+                    .expect("the outbox lock")
+                    .buffer
+                    .push_front(task);
+                wait = self.back_off(wait).await;
+                continue;
             }
+            wait = RETRY_FIRST;
         }
     }
+
+    /// Waits before a retry and returns the wait for the next failure in a
+    /// row.
+    async fn back_off(&self, wait: Duration) -> Duration {
+        tokio::time::sleep(wait).await;
+        (wait * 2).min(RETRY_MAX)
+    }
+}
+
+fn millis(wait: Duration) -> u64 {
+    u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

@@ -46,6 +46,13 @@ use crate::log::{LogValue, Logger, fields};
 /// sandbox nobody can reach or stop is worse than none.
 pub const GIVE_UP_AFTER_MS: u64 = 60_000;
 
+/// The longest one request to the chat service may take, end to end. It is
+/// long enough for the largest upload the daemon makes on a slow link.
+const REST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The longest a connection to the chat service may take to open.
+const REST_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// How often the give-up timer is checked.
 pub const GIVE_UP_POLL_MS: u64 = 5_000;
 
@@ -312,6 +319,25 @@ impl Gateway {
         tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), wait)
             .await
             .map_err(|_| format!("the connection was not ready in {timeout_ms}ms"))?
+    }
+
+    /// The REST client every call to the chat service goes through, with a
+    /// bound on each request.
+    ///
+    /// The library's own client sets no timeout, and a thread's calls run
+    /// one at a time, so a request the service never answers would hold that
+    /// thread silent for good. Bounded, it fails, and the outbox tries it
+    /// again.
+    pub fn http(token: &str) -> Result<serenity::http::Http, String> {
+        let client = reqwest012::Client::builder()
+            .use_rustls_tls()
+            .connect_timeout(REST_CONNECT_TIMEOUT)
+            .timeout(REST_TIMEOUT)
+            .build()
+            .map_err(|error| format!("the chat client could not be built: {error}"))?;
+        Ok(serenity::http::HttpBuilder::new(token)
+            .client(client)
+            .build())
     }
 
     /// The intents the daemon needs, no more than that.

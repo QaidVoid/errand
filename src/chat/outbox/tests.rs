@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::sync::Notify;
 
@@ -154,46 +155,92 @@ async fn nothing_is_attempted_while_the_connection_is_down() {
     assert_eq!(*ran.lock().unwrap(), ["held".to_owned()]);
 }
 
-/// A failed action stays at the head, or a reconnect reorders the thread.
-#[tokio::test]
-async fn a_task_that_fails_is_retried_in_place_when_the_connection_returns() {
+/// A task that fails is tried again in place after a wait, with no reconnect
+/// needed: a request that timed out with the gateway up must not leave the
+/// thread silent, and the task behind it must not overtake it.
+#[tokio::test(start_paused = true)]
+async fn a_failed_task_is_tried_again_in_place_after_a_growing_wait() {
     let (box_, _gaps, _notes, lines) = outbox(DEFAULT_MAX_BUFFERED);
     let attempts = Arc::new(Mutex::new(Vec::new()));
-    let failing = Arc::new(Mutex::new(true));
+    let failures = Arc::new(Mutex::new(3_usize));
 
     let first_attempts = Arc::clone(&attempts);
-    let first_failing = Arc::clone(&failing);
     box_.enqueue(task(move || {
         let attempts = Arc::clone(&first_attempts);
-        let failing = Arc::clone(&first_failing);
+        let failures = Arc::clone(&failures);
         async move {
             attempts.lock().unwrap().push("first".to_owned());
-            if *failing.lock().unwrap() {
-                return failed("the gateway went");
+            let mut left = failures.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                return failed("the request timed out");
             }
             Ok(())
         }
     }));
     box_.enqueue(recording(&attempts, "second"));
-    box_.flush().await;
-
-    assert_eq!(*attempts.lock().unwrap(), ["first".to_owned()]);
-    assert!(
-        lines
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(level, _)| *level == LogLevel::Warn)
-    );
-
-    *failing.lock().unwrap() = false;
-    box_.set_connected(true);
+    let started = tokio::time::Instant::now();
     box_.flush().await;
 
     assert_eq!(
         *attempts.lock().unwrap(),
-        ["first".to_owned(), "first".to_owned(), "second".to_owned()]
+        ["first", "first", "first", "first", "second"].map(str::to_owned)
     );
+    assert_eq!(started.elapsed(), Duration::from_secs(1 + 2 + 4));
+    let retries = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(level, line)| *level == LogLevel::Warn && line.contains("tried again"))
+        .count();
+    assert_eq!(retries, 3, "every retry is logged");
+
+    // A success starts the wait over.
+    let again = Arc::new(Mutex::new(true));
+    box_.enqueue(task(move || {
+        let again = Arc::clone(&again);
+        async move {
+            if std::mem::replace(&mut *again.lock().unwrap(), false) {
+                return failed("the request timed out");
+            }
+            Ok(())
+        }
+    }));
+    let restarted = tokio::time::Instant::now();
+    box_.flush().await;
+    assert_eq!(restarted.elapsed(), Duration::from_secs(1));
+}
+
+/// A failed task waiting for its retry is not tried while the gateway is
+/// down, and runs once it is back.
+#[tokio::test(start_paused = true)]
+async fn a_failed_task_waits_out_a_disconnect() {
+    let (box_, _gaps, _notes, _lines) = outbox(DEFAULT_MAX_BUFFERED);
+    let attempts = Arc::new(Mutex::new(0_usize));
+    let counted = Arc::clone(&attempts);
+    box_.enqueue(task(move || {
+        let attempts = Arc::clone(&counted);
+        async move {
+            let mut count = attempts.lock().unwrap();
+            *count += 1;
+            if *count == 1 {
+                return failed("the gateway went away");
+            }
+            Ok(())
+        }
+    }));
+    settle().await;
+    assert_eq!(*attempts.lock().unwrap(), 1);
+
+    box_.set_connected(false);
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(*attempts.lock().unwrap(), 1, "nothing is tried while down");
+    assert_eq!(box_.pending(), 1, "the failed task is kept");
+
+    box_.set_connected(true);
+    box_.flush().await;
+    assert_eq!(*attempts.lock().unwrap(), 2);
+    assert_eq!(box_.pending(), 0);
 }
 
 /// A task the service has refused for good is dropped, not left to hold up
@@ -365,12 +412,24 @@ async fn flushing_waits_for_a_drain_already_running() {
     assert_eq!(*ran.lock().unwrap(), ["slow".to_owned()]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_failure_to_announce_a_gap_is_reported_and_not_lost() {
     let lines: Lines = Arc::new(Mutex::new(Vec::new()));
     let logged = Arc::clone(&lines);
-    let announce: super::AnnounceDrops =
-        Arc::new(|_count| Box::pin(async { failed("the thread is gone") }));
+    let gaps: Gaps = Arc::new(Mutex::new(Vec::new()));
+    let announced = Arc::clone(&gaps);
+    let failing = Arc::new(Mutex::new(true));
+    let announce: super::AnnounceDrops = Arc::new(move |count| {
+        let gaps = Arc::clone(&announced);
+        let failing = Arc::clone(&failing);
+        Box::pin(async move {
+            if std::mem::replace(&mut *failing.lock().unwrap(), false) {
+                return failed("the request timed out");
+            }
+            gaps.lock().unwrap().push(count);
+            Ok(())
+        })
+    });
     let reporter: super::AnnounceFailed = Arc::new(|_detail| Box::pin(async { Ok(()) }));
     let box_ = Outbox::new(logger(&logged), announce, reporter, 1);
 
@@ -387,37 +446,33 @@ async fn a_failure_to_announce_a_gap_is_reported_and_not_lost() {
         .map(|(_, line)| line.clone())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(said.contains("reporting dropped messages"));
+    assert!(said.contains("reporting dropped messages failed; it is tried again"));
+    assert_eq!(
+        *gaps.lock().unwrap(),
+        [1],
+        "the gap is announced once it can be"
+    );
+    assert_eq!(box_.pending(), 0);
 }
 
 #[tokio::test]
 async fn a_followed_outbox_picks_back_up_when_the_connection_returns() {
-    // A failed task turns the outbox off on its own. Without something to
-    // turn it back on, the thread stops posting for the rest of the session.
     let (connection, watching) = tokio::sync::watch::channel(true);
     let (box_, _gaps, _notes, _lines) = outbox(8);
     box_.follow(watching);
-    let attempts = Arc::new(Mutex::new(0_usize));
-    box_.enqueue(task(move || {
-        let attempts = Arc::clone(&attempts);
-        async move {
-            let mut count = attempts.lock().unwrap();
-            *count += 1;
-            if *count == 1 {
-                failed("the gateway went away")
-            } else {
-                Ok(())
-            }
-        }
-    }));
-    settle().await;
-    assert!(box_.pending() > 0, "the failed task is kept");
+    let ran = Arc::new(Mutex::new(Vec::new()));
 
     let _ = connection.send(false);
     settle().await;
+    box_.enqueue(recording(&ran, "held"));
+    settle().await;
+    assert!(ran.lock().unwrap().is_empty(), "nothing runs while down");
+    assert_eq!(box_.pending(), 1);
+
     let _ = connection.send(true);
     settle().await;
 
+    assert_eq!(*ran.lock().unwrap(), ["held".to_owned()]);
     assert_eq!(
         box_.pending(),
         0,
