@@ -256,6 +256,15 @@ impl Placed {
 /// A view's wait for what it was shown to reach the thread.
 type Delivered = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
+/// A start a node admitted, waiting for the thread that shows it.
+struct Admitted {
+    node: String,
+    /// Takes the thread's view, which releases the events held for it.
+    show: oneshot::Sender<Arc<dyn SessionView>>,
+    /// What the thread is told first, about nodes that kept it waiting.
+    waited: Vec<String>,
+}
+
 /// A start waiting for its node's answer.
 struct Pending {
     node: String,
@@ -522,16 +531,19 @@ impl Shared {
             return;
         }
         let name = thread_name(&message.content);
-        let created = match Arc::clone(&self.options.threads)
-            .create(message.clone(), name)
-            .await
-        {
-            Ok(created) => created,
-            Err(error) => {
-                self.reply(message, format!("no session was started: {error}"))
-                    .await;
-                return;
-            }
+        let (thread, made) = match self.options.threads.id_for(&message) {
+            Some(id) => (id, None),
+            None => match Arc::clone(&self.options.threads)
+                .create(message.clone(), name.clone())
+                .await
+            {
+                Ok(created) => (created.id, Some(created.view)),
+                Err(error) => {
+                    self.reply(message, format!("no session was started: {error}"))
+                        .await;
+                    return;
+                }
+            },
         };
         let spec = Spec {
             model: self.options.model.clone(),
@@ -541,45 +553,109 @@ impl Shared {
             author_name: message.author_name.clone(),
             attachments: message.attachments.iter().map(attachment).collect(),
         };
-        match self.place(&created.id, &spec, &created.view).await {
-            Ok(node) => self.options.log.info(
-                "a session was placed on a node",
-                &fields([
-                    ("thread", LogValue::from(created.id.as_str())),
-                    ("node", LogValue::from(node)),
-                ]),
-            ),
+        let admitted = match self.place(&thread, &spec).await {
+            Ok(admitted) => admitted,
             Err(failure) => {
                 self.options.log.warn(
                     "no node took a session",
                     &fields([
-                        ("thread", LogValue::from(created.id.as_str())),
+                        ("thread", LogValue::from(thread.as_str())),
                         ("detail", LogValue::from(failure.to_string())),
                     ]),
                 );
                 self.reply(message, failure.to_string()).await;
+                return;
             }
+        };
+        let view = match made {
+            Some(view) => view,
+            None => match self.make_thread(message.clone(), name, &thread).await {
+                Ok(view) => view,
+                Err(error) => {
+                    if let Err(detail) = self.call_off(&thread, &admitted.node).await {
+                        self.abandon(&thread);
+                        self.options.log.warn(
+                            "an admitted session could not be told to end; its node runs it \
+                             until it idles out",
+                            &fields([
+                                ("thread", LogValue::from(thread.as_str())),
+                                ("node", LogValue::from(admitted.node.as_str())),
+                                ("detail", LogValue::from(detail)),
+                            ]),
+                        );
+                    }
+                    self.options.log.warn(
+                        "an admitted session was ended because its thread could not be made",
+                        &fields([
+                            ("thread", LogValue::from(thread.as_str())),
+                            ("node", LogValue::from(admitted.node.as_str())),
+                            ("detail", LogValue::from(error.as_str())),
+                        ]),
+                    );
+                    self.reply(message, format!("no session was started: {error}"))
+                        .await;
+                    return;
+                }
+            },
+        };
+        for waited in admitted.waited {
+            let _ = view.observe(&notice(waited)).await;
         }
+        let _ = admitted.show.send(view);
+        self.options.log.info(
+            "a session was placed on a node",
+            &fields([
+                ("thread", LogValue::from(thread.as_str())),
+                ("node", LogValue::from(admitted.node)),
+            ]),
+        );
+    }
+
+    /// Makes the thread an admitted session was placed under.
+    ///
+    /// The session was started under the id the factory promised, so a
+    /// thread that came back under another id could never show it.
+    async fn make_thread(
+        &self,
+        message: IncomingMessage,
+        name: String,
+        thread: &str,
+    ) -> Result<Arc<dyn SessionView>, String> {
+        let created = Arc::clone(&self.options.threads)
+            .create(message, name)
+            .await?;
+        if created.id != thread {
+            return Err(format!(
+                "the thread was made as {} rather than {thread}",
+                created.id
+            ));
+        }
+        Ok(created.view)
     }
 
     /// Asks each configured node with room, in order, to take the session.
     ///
-    /// The thread is registered on a node before its start is sent, so an
+    /// The thread's chat thread need not exist yet. Its events wait until
+    /// the view is sent on the returned sender, and are dropped if it is
+    /// dropped instead. The thread is registered on a node before its start
+    /// is sent, so an
     /// event that arrives just before the answer is not taken for a stranger.
     /// A refusal, a link that cannot be opened and a node that does not
     /// answer in time all move on to the next node; the last of them is what
-    /// the caller sees when none admits.
+    /// the caller sees when none admits. A start whose answer may have been
+    /// lost stays on its node and comes back as admitted, with a note for its
+    /// thread saying so.
     async fn place(
         self: &Arc<Self>,
         thread: &str,
         spec: &Spec,
-        view: &Arc<dyn SessionView>,
-    ) -> Result<String, PlacementFailure> {
+    ) -> Result<Admitted, PlacementFailure> {
         let nodes = self.options.placer.nodes().to_vec();
         if nodes.is_empty() {
             return Err(PlacementFailure::NoNodes);
         }
         let mut last = None;
+        let mut waited = Vec::new();
         for node in nodes {
             let name = node.name.clone();
             let reservation = match self.options.placer.capacity().try_reserve(&name, thread) {
@@ -593,11 +669,12 @@ impl Shared {
                 }
             };
             let (answer, answered) = oneshot::channel();
+            let (show, shown_in) = oneshot::channel();
             {
                 let mut state = self.lock();
                 state.threads.insert(
                     thread.to_owned(),
-                    self.placed(&name, thread, Some(Arc::clone(view)), Some(reservation)),
+                    self.placed(&name, thread, Some(shown_in), Some(reservation)),
                 );
                 state.pending.insert(
                     thread.to_owned(),
@@ -622,52 +699,80 @@ impl Shared {
             };
             self.persist();
             if let Err(detail) = write(writer, start, self.options.link_timeout).await {
-                self.unconfirmed(thread, &name, &detail, view).await;
-                return Ok(name);
+                waited.push(self.unconfirmed(thread, &name, &detail));
+                return Ok(Admitted {
+                    node: name,
+                    show,
+                    waited,
+                });
             }
-            match tokio::time::timeout(self.options.answer_timeout, answered).await {
-                Ok(Ok(StartAnswer::Started)) => return Ok(name),
+            let unanswered = match tokio::time::timeout(self.options.answer_timeout, answered).await
+            {
+                Ok(Ok(StartAnswer::Started)) => {
+                    return Ok(Admitted {
+                        node: name,
+                        show,
+                        waited,
+                    });
+                }
                 Ok(Ok(StartAnswer::Rejected(refusal))) => {
                     self.abandon(thread);
                     last = Some(PlacementFailure::Rejected {
                         node: name,
                         refusal,
                     });
+                    continue;
                 }
-                Ok(Ok(StartAnswer::Lost(detail))) => {
-                    self.unconfirmed(thread, &name, &detail, view).await;
-                    return Ok(name);
-                }
-                Ok(Err(_)) => {
-                    let detail = "the start was dropped without an answer";
-                    self.unconfirmed(thread, &name, detail, view).await;
-                    return Ok(name);
-                }
-                Err(_) => {
-                    if let Err(detail) = self.silent_node(thread, &name, view).await {
-                        self.unconfirmed(thread, &name, &detail, view).await;
-                        return Ok(name);
+                Ok(Ok(StartAnswer::Lost(detail))) => detail,
+                Ok(Err(_)) => "the start was dropped without an answer".to_owned(),
+                Err(_) => match self.silent_node(thread, &name).await {
+                    Ok(note) => {
+                        waited.push(note);
+                        last = Some(PlacementFailure::NoAnswer { node: name });
+                        continue;
                     }
-                    last = Some(PlacementFailure::NoAnswer { node: name });
-                }
-            }
+                    Err(detail) => detail,
+                },
+            };
+            waited.push(self.unconfirmed(thread, &name, &unanswered));
+            return Ok(Admitted {
+                node: name,
+                show,
+                waited,
+            });
         }
         Err(last.expect("a non-empty node list leaves a last failure"))
     }
 
-    /// Gives up on a node that did not answer a start, and says so.
+    /// Gives up on a node that did not answer a start, logs it, and returns
+    /// what to tell the thread once it has one.
     ///
     /// The node may still start the session later, so it is told to end it
     /// before the next node is asked. The node handles a thread's frames in
     /// order, so an `End` that was written lands after the `Start`. An `End`
     /// that could not be written is returned as an error, and the caller must
     /// not try another node: two nodes could then run the same thread.
-    async fn silent_node(
-        self: &Arc<Self>,
-        thread: &str,
-        node: &str,
-        view: &Arc<dyn SessionView>,
-    ) -> Result<(), String> {
+    async fn silent_node(self: &Arc<Self>, thread: &str, node: &str) -> Result<String, String> {
+        self.call_off(thread, node).await?;
+        let seconds = self.options.answer_timeout.as_secs();
+        self.options.log.warn(
+            "a node did not answer a start in time; trying the next node",
+            &fields([
+                ("thread", LogValue::from(thread)),
+                ("node", LogValue::from(node)),
+                ("waited_s", LogValue::from(seconds)),
+            ]),
+        );
+        Ok(format!(
+            "{node} did not answer within {seconds}s, so the next node was asked"
+        ))
+    }
+
+    /// Forgets a start and tells its node to end whatever it started.
+    ///
+    /// An `End` that could not be written is returned as an error, and the
+    /// start is then still registered on the node.
+    async fn call_off(&self, thread: &str, node: &str) -> Result<(), String> {
         let writer = self
             .lock()
             .links
@@ -686,37 +791,18 @@ impl Shared {
         )
         .await?;
         self.abandon(thread);
-        let seconds = self.options.answer_timeout.as_secs();
-        self.options.log.warn(
-            "a node did not answer a start in time; trying the next node",
-            &fields([
-                ("thread", LogValue::from(thread)),
-                ("node", LogValue::from(node)),
-                ("waited_s", LogValue::from(seconds)),
-            ]),
-        );
-        let _ = view
-            .observe(&notice(format!(
-                "{node} did not answer within {seconds}s; trying the next node"
-            )))
-            .await;
         Ok(())
     }
 
-    /// Keeps a thread on a node that may have started its session.
+    /// Keeps a thread on a node that may have started its session, and
+    /// returns what to tell the thread once it has one.
     ///
     /// The start reached the node, or may have, but its answer did not come
     /// back. Asking another node could leave two running the same thread, so
     /// the thread stays where it is and the link is redialled. If the node
     /// started the session, its events follow once the link is back; if it
     /// did not, the next message there is refused by the node and says so.
-    async fn unconfirmed(
-        self: &Arc<Self>,
-        thread: &str,
-        node: &str,
-        detail: &str,
-        view: &Arc<dyn SessionView>,
-    ) {
+    fn unconfirmed(&self, thread: &str, node: &str, detail: &str) -> String {
         self.lock().pending.remove(thread);
         self.persist();
         self.options.log.warn(
@@ -727,13 +813,11 @@ impl Shared {
                 ("detail", LogValue::from(detail)),
             ]),
         );
-        let _ = view
-            .observe(&notice(format!(
-                "the link to {node} dropped before it answered the start, so this thread \
-                 stays on {node}; if the session started there it carries on once the link \
-                 is back, and if not, the next message here says so"
-            )))
-            .await;
+        format!(
+            "the link to {node} dropped before it answered the start, so this thread \
+             stays on {node}; if the session started there it carries on once the link \
+             is back, and if not, the next message here says so"
+        )
     }
 
     /// Forgets a start that was not admitted and returns its capacity.
@@ -853,7 +937,9 @@ impl Shared {
 
     /// Registers a thread on a node, with a task that shows its events in order.
     ///
-    /// Without a view, one is fetched when the first event arrives. A view
+    /// A start's view arrives on `made` once its thread exists, and events
+    /// wait for it; none comes when the start is called off. Without one, a
+    /// view is fetched when the first event arrives. A view
     /// is dropped once its session closes, because a closed view drops
     /// whatever it is given and the session can be resumed in the same
     /// thread.
@@ -867,7 +953,7 @@ impl Shared {
         &self,
         node: &str,
         thread: &str,
-        mut view: Option<Arc<dyn SessionView>>,
+        made: Option<oneshot::Receiver<Arc<dyn SessionView>>>,
         reservation: Option<Reservation>,
     ) -> Placed {
         let (events, mut received) = mpsc::channel::<(Option<u64>, SessionEvent)>(THREAD_BACKLOG);
@@ -885,6 +971,13 @@ impl Shared {
             }
         });
         tokio::spawn(async move {
+            let mut view = match made {
+                Some(made) => match made.await {
+                    Ok(view) => Some(view),
+                    Err(_) => return,
+                },
+                None => None,
+            };
             while let Some((seq, event)) = received.recv().await {
                 if closing.load(Ordering::SeqCst) {
                     return;

@@ -140,15 +140,25 @@ the start's thread. The node is the final admitter, so a route or capacity
 decision the head knows nothing about still decides the placement. `Started`
 admits the session. A `Rejected` answer records that node's reason and moves
 to the next, as does a node that cannot be reached. A node that has not answered
-within three minutes is told to end the thread, the thread says so, and the
-next node is asked. If no node takes the session, the head reports the last
+within three minutes is told to end the thread, and the next node is asked.
+If no node takes the session, the head replies in the channel with the last
 node's reason. A node gives it in the words it would have said in chat, such
-as a usage window that is spent. Only the node a start was sent to can answer
-it, so a late answer from a node that was given up on is ignored.
+as a usage window that is spent or a disk that is full. Only the node a start
+was sent to can answer it, so a late answer from a node that was given up on
+is ignored.
+
+A start from a chat message is admitted before its thread is made, because
+Discord gives a thread started from a message that message's id. A start no
+node takes therefore leaves no thread behind. Whatever the session says before
+its thread exists waits for the thread. Once it exists, the thread is first
+told about any node that kept it waiting. If the thread cannot be made, the
+node is told to end the session it admitted. A start from a forge issue
+opens its thread first, since that thread hangs off an opener message that is
+not posted yet.
 
 A start whose opening message names a model with `-m` or `-sm` that no node
-serves is refused in the channel before any thread is made. The head reads
-the name the way a node does, with aliases and thinking levels, against the
+serves is refused in the channel without asking a node. The head reads the
+name the way a node does, with aliases and thinking levels, against the
 models each node reported in its last heartbeat. Until every configured node
 has reported, the head does not judge, and the nodes decide.
 

@@ -177,6 +177,15 @@ impl ThreadFactory for ByThread {
         })
     }
 
+    /// A thread for an issue hangs off an opener not yet posted, so only
+    /// a chat message's thread is known in advance.
+    fn id_for(&self, message: &IncomingMessage) -> Option<String> {
+        if is_forge_thread(&message.channel_id) {
+            return None;
+        }
+        self.chat.id_for(message)
+    }
+
     fn open(self: Arc<Self>, name: String, opener: String) -> MadeThread {
         Arc::clone(&self.chat).open(name, opener)
     }

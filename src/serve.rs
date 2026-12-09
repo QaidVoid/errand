@@ -2729,6 +2729,11 @@ impl ThreadFactory for ChatThreads {
         })
     }
 
+    /// Discord gives a thread started from a message that message's id.
+    fn id_for(&self, message: &IncomingMessage) -> Option<String> {
+        reply_to(message).map(|id| id.get().to_string())
+    }
+
     fn open(
         self: Arc<Self>,
         name: String,

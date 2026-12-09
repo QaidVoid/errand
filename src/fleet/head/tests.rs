@@ -341,6 +341,10 @@ struct FakeThreads {
     views: Mutex<BTreeMap<String, Arc<FakeView>>>,
     hold: Option<Arc<tokio::sync::Semaphore>>,
     ported: Mutex<Vec<String>>,
+    /// While set, making a thread fails, as when chat refuses.
+    failing: Mutex<bool>,
+    /// While set, making a thread waits for this to be notified.
+    held: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl FakeThreads {
@@ -357,23 +361,32 @@ impl FakeThreads {
 
 impl ThreadFactory for FakeThreads {
     fn create(self: Arc<Self>, message: IncomingMessage, _name: String) -> MadeThread {
-        let view = Arc::new(FakeView {
-            seen: Mutex::default(),
-            hold: self.hold.clone(),
-            stall_on: Mutex::default(),
-            withheld: Mutex::default(),
-        });
-        let id = format!("thread-{}", message.id);
-        self.views
-            .lock()
-            .expect("the views lock")
-            .insert(id.clone(), Arc::clone(&view));
         Box::pin(async move {
+            let held = self.held.lock().expect("the held lock").clone();
+            if let Some(release) = held {
+                release.notified().await;
+            }
+            if *self.failing.lock().expect("the failing lock") {
+                return Err("chat refused the thread".to_owned());
+            }
+            let view = Arc::new(FakeView {
+                hold: self.hold.clone(),
+                ..FakeView::default()
+            });
+            let id = format!("thread-{}", message.id);
+            self.views
+                .lock()
+                .expect("the views lock")
+                .insert(id.clone(), Arc::clone(&view));
             Ok(CreatedThread {
                 id,
                 view: view as Arc<dyn SessionView>,
             })
         })
+    }
+
+    fn id_for(&self, message: &IncomingMessage) -> Option<String> {
+        Some(format!("thread-{}", message.id))
     }
 
     fn open(self: Arc<Self>, _name: String, _opener: String) -> MadeThread {
@@ -684,6 +697,80 @@ async fn a_refusal_in_words_is_reported_in_them() {
         "{replies:?}"
     );
     assert!(!replies[0].contains("Refused"), "{replies:?}");
+    assert!(
+        harness
+            .threads
+            .views
+            .lock()
+            .expect("the views lock")
+            .is_empty(),
+        "a refused start makes no thread"
+    );
+}
+
+/// A session a node admitted is ended there when its thread cannot be
+/// made, and its slot is free for the next start.
+#[tokio::test]
+async fn a_thread_that_cannot_be_made_ends_its_admitted_session() {
+    let fleet = fleet(&[("build-1", 1)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    *harness.threads.failing.lock().expect("the failing lock") = true;
+
+    harness.start("m-1").await;
+
+    let frames = harness.nodes.received("build-1");
+    assert_eq!(starts(&frames), ["thread-m-1"]);
+    assert_eq!(
+        ends(&frames),
+        [("thread-m-1".to_owned(), EndCause::Stopped)]
+    );
+    assert_eq!(
+        harness.replies(),
+        ["no session was started: chat refused the thread"]
+    );
+    assert!(!harness.head.places("thread-m-1"));
+
+    *harness.threads.failing.lock().expect("the failing lock") = false;
+    harness.start("m-2").await;
+    assert_eq!(
+        starts(&harness.nodes.received("build-1")),
+        ["thread-m-1", "thread-m-2"]
+    );
+    assert!(harness.head.places("thread-m-2"));
+}
+
+/// What a session says before its thread exists waits for the thread,
+/// rather than being lost or posted nowhere.
+#[tokio::test]
+async fn events_before_the_thread_exists_wait_for_it() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    let release = Arc::new(tokio::sync::Notify::new());
+    *harness.threads.held.lock().expect("the held lock") = Some(Arc::clone(&release));
+
+    tokio::join!(harness.start("m-1"), async {
+        eventually("the start is admitted", || {
+            !starts(&harness.nodes.received("build-1")).is_empty()
+        })
+        .await;
+        harness
+            .nodes
+            .push("build-1", event("thread-m-1", 1, "early"));
+        eventually("the early event is received", || {
+            harness
+                .head
+                .shared
+                .lock()
+                .threads
+                .get("thread-m-1")
+                .is_some_and(|placed| placed.applied == 1)
+        })
+        .await;
+        release.notify_one();
+    });
+
+    let view = harness.threads.view("thread-m-1");
+    eventually("the early event is shown", || posts(&view) == ["early"]).await;
 }
 
 /// A start naming a model no node serves is refused before any thread is
@@ -1711,9 +1798,8 @@ async fn only_what_was_shown_is_written_as_applied() {
     let state = Arc::new(tempfile::tempdir().expect("a temporary directory"));
     let hold = Arc::new(tokio::sync::Semaphore::new(0));
     let threads = Arc::new(FakeThreads {
-        views: Mutex::default(),
         hold: Some(Arc::clone(&hold)),
-        ported: Mutex::default(),
+        ..FakeThreads::default()
     });
     let harness = harness_over(&fleet, Nodes::with(&[]), threads, state);
     harness.start("m-1").await;

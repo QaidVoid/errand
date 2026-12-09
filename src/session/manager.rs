@@ -128,6 +128,13 @@ pub trait ThreadFactory: Send + Sync {
     /// started: an agent nobody can see or stop is worse than no agent.
     fn create(self: Arc<Self>, message: IncomingMessage, name: String) -> MadeThread;
 
+    /// The id `create` will give this message's thread, when that is known
+    /// before the thread exists, so a session can be admitted before its
+    /// thread is made. None when only making it tells.
+    fn id_for(&self, _message: &IncomingMessage) -> Option<String> {
+        None
+    }
+
     /// Creates a thread with no message to hang it on, by posting one first.
     ///
     /// A session started from the interface still gets a thread, so a turn
