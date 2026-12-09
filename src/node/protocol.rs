@@ -241,6 +241,7 @@ pub fn class_of(event: &SessionEvent) -> SessionViewClass {
         | SessionEvent::Usage { .. }
         | SessionEvent::Reaction { .. }
         | SessionEvent::BeginTurn { .. }
+        | SessionEvent::Hush
         | SessionEvent::Close { .. } => SessionViewClass::Durable,
     }
 }

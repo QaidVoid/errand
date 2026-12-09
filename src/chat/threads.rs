@@ -78,6 +78,9 @@ struct PendingActivity {
 /// The most characters a card's body may hold, as the service limits it.
 pub const CARD_DESCRIPTION_LIMIT: usize = 4_096;
 
+/// The most messages one post is split into before the rest is attached.
+pub const MOST_PIECES_PER_POST: usize = 8;
+
 /// Everything one send or edit leaves behind, for later edits and reactions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MessageHandle {
@@ -1158,6 +1161,11 @@ impl<T: ThreadTransport> ChatThread<T> {
     }
 
     /// Posts the message, split into pieces the service will take.
+    ///
+    /// A message too long for [`MOST_PIECES_PER_POST`] pieces posts that many
+    /// and attaches the whole of it. A model that loops can write hundreds of
+    /// thousands of characters in one message, and split up, that would bury
+    /// the thread and everything queued behind it.
     pub fn post(&self, text: &str) {
         // The agent speaking ends the current run of tool calls, so the next
         // one starts a fresh block rather than being appended below prose.
@@ -1165,24 +1173,59 @@ impl<T: ThreadTransport> ChatThread<T> {
         self.reset_activity();
         // A session asked for on a forge names its owner as a forge account,
         // which the chat cannot mention, so the login is written bare.
-        let observer = self.observer();
-        for chunk in split_message(&logins_plainly(text), MESSAGE_LIMIT) {
-            let transport = Arc::clone(&self.transport);
-            let observer = Arc::clone(&observer);
-            let chunk = chunk.clone();
-            self.outbox.enqueue(Box::new(move || {
-                let transport = Arc::clone(&transport);
-                let observer = Arc::clone(&observer);
-                let chunk = chunk.clone();
-                Box::pin(async move {
-                    transport
-                        .send(Outgoing::plain(chunk))
-                        .await
-                        .map(|_| ())
-                        .map_err(|error| classified(&*observer, error))
-                }) as Pin<Box<dyn Future<Output = Result<(), TaskError>> + Send>>
-            }));
+        let text = logins_plainly(text);
+        let pieces = split_message(&text, MESSAGE_LIMIT);
+        if pieces.len() <= MOST_PIECES_PER_POST {
+            for piece in pieces {
+                self.send_plain(piece);
+            }
+            return;
         }
+        let cut: usize = pieces[MOST_PIECES_PER_POST..]
+            .iter()
+            .map(|piece| piece.chars().count())
+            .sum();
+        for piece in pieces.into_iter().take(MOST_PIECES_PER_POST) {
+            self.send_plain(piece);
+        }
+        self.upload(
+            "message.md",
+            text.into_bytes(),
+            &format!("{cut} more characters did not fit here; the whole message is attached"),
+        );
+    }
+
+    /// Drops what the thread has queued and not posted yet, and says how much.
+    fn hush(&self) {
+        let dropped = self.outbox.discard();
+        if dropped == 0 {
+            return;
+        }
+        self.log.info(
+            "a thread's queued output was dropped, as asked",
+            &fields([("dropped", LogValue::from(dropped))]),
+        );
+        self.send_plain(format!(
+            "dropped {dropped} updates that were still waiting to be posted"
+        ));
+    }
+
+    /// Queues one piece of plain text that already fits in a message.
+    fn send_plain(&self, piece: String) {
+        let transport = Arc::clone(&self.transport);
+        let observer = self.observer();
+        self.outbox.enqueue(Box::new(move || {
+            let transport = Arc::clone(&transport);
+            let observer = Arc::clone(&observer);
+            let piece = piece.clone();
+            Box::pin(async move {
+                transport
+                    .send(Outgoing::plain(piece))
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| classified(&*observer, error))
+            }) as Pin<Box<dyn Future<Output = Result<(), TaskError>> + Send>>
+        }));
     }
 
     /// Posts a message that may draw itself as a card.
@@ -1867,6 +1910,7 @@ impl<T: ThreadTransport> SessionView for ChatThread<T> {
                     self.upload(name, bytes.clone(), caption);
                 }
                 SessionEvent::Busy { busy } => self.set_busy(*busy),
+                SessionEvent::Hush => self.hush(),
                 SessionEvent::Close { reason } => self.close(*reason).await,
                 // Said in the interface, so nobody in the thread has seen it.
                 SessionEvent::Prompt {
@@ -1986,6 +2030,7 @@ fn ends_thought(event: &SessionEvent) -> bool {
         | SessionEvent::BackgroundAgents { .. }
         | SessionEvent::Waiting { .. }
         | SessionEvent::Reaction { .. }
+        | SessionEvent::Hush
         | SessionEvent::Attachment { .. } => false,
     }
 }

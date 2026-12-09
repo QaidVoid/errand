@@ -16,6 +16,7 @@ use crate::session::event::EndReason;
 use crate::session::event::ReactionOutcome;
 use crate::session::event::SessionEvent;
 use crate::session::event::ToolResult;
+use crate::session::views::SessionView;
 
 /// One message the thread sent, and whatever it was later edited to.
 #[derive(Default, Clone)]
@@ -23,6 +24,8 @@ struct Sent {
     id: String,
     content: String,
     card: Option<Card>,
+    /// The attached file's name and bytes, if one was sent.
+    attachment: Option<(String, Vec<u8>)>,
     edits: Vec<String>,
     reactions: Vec<String>,
     removed: Vec<String>,
@@ -75,6 +78,7 @@ impl ThreadTransport for FakeChannel {
             id: format!("sent-{}", *self.next.lock().unwrap()),
             content: message.content,
             card: message.card,
+            attachment: message.attachment,
             ..Default::default()
         }));
         *self.next.lock().unwrap() += 1;
@@ -329,6 +333,51 @@ async fn a_long_message_is_split_into_ones_the_service_will_take() {
     for message in sent {
         assert!(message.lock().unwrap().content.encode_utf16().count() <= 2_000);
     }
+}
+
+/// A post that runs past the most pieces one post may take shows that many
+/// and attaches the whole of it, rather than burying the thread.
+#[tokio::test]
+async fn a_runaway_post_is_cut_short_and_attached_whole() {
+    let (port, channel) = thread(false);
+    let runaway = "the same line again\n".repeat(5_000);
+
+    port.post(&runaway);
+    port.flush().await;
+
+    let sent = channel.records();
+    assert_eq!(sent.len(), super::MOST_PIECES_PER_POST + 1);
+    let last = sent[super::MOST_PIECES_PER_POST].lock().unwrap().clone();
+    assert!(
+        last.content.contains("the whole message is attached"),
+        "{}",
+        last.content
+    );
+    let (name, bytes) = last.attachment.expect("the whole message is attached");
+    assert_eq!(name, "message.md");
+    assert_eq!(bytes, runaway.as_bytes());
+}
+
+/// A hush drops what the thread has queued and not posted, says how much,
+/// and what is said after it goes out at once.
+#[tokio::test]
+async fn a_hush_drops_the_queued_backlog() {
+    let (port, channel) = thread(false);
+
+    for index in 0..5 {
+        port.post(&format!("backlog {index}"));
+    }
+    port.observe(&SessionEvent::Hush).await.unwrap();
+    port.post("the answer");
+    port.flush().await;
+
+    let contents = channel.contents();
+    assert_eq!(contents.len(), 2, "{contents:?}");
+    assert!(
+        contents[0].starts_with("dropped ") && contents[0].ends_with("still waiting to be posted"),
+        "{contents:?}"
+    );
+    assert_eq!(contents[1], "the answer");
 }
 
 /// The service counts UTF-16 units, so activity made of astral characters is

@@ -3208,6 +3208,19 @@ async fn interrupting_with_nothing_running_says_so_and_changes_nothing() {
                     .everything()
                     .contains("nothing running to interrupt")
             );
+            let events = harness.thread.events.lock().unwrap().clone();
+            let hush = events
+                .iter()
+                .position(|event| matches!(event, SessionEvent::Hush))
+                .expect("the thread is told to drop what it has queued");
+            let answer = events
+                .iter()
+                .position(|event| {
+                    matches!(event, SessionEvent::Reply { text, .. }
+                        if text.contains("nothing running to interrupt"))
+                })
+                .expect("the answer is a reply");
+            assert!(hush < answer, "the backlog goes before the answer");
         })
     })
     .await;

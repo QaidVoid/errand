@@ -319,6 +319,17 @@ impl Outbox {
         self.closed_signal.notify_waiters();
     }
 
+    /// Drops every task still queued, counting each as over, and returns
+    /// how many. A task already running is left to finish.
+    pub fn discard(&self) -> usize {
+        let mut state = self.state.lock().expect("the outbox lock");
+        let dropped = state.buffer.len();
+        state.buffer.clear();
+        self.finished
+            .send_modify(|count| *count += u64::try_from(dropped).unwrap_or(u64::MAX));
+        dropped
+    }
+
     /// Counts one task as over.
     fn finish(&self) {
         self.finished.send_modify(|count| *count += 1);

@@ -81,6 +81,7 @@ fn queued_bytes(event: &SessionEvent) -> usize {
         | SessionEvent::Busy { .. }
         | SessionEvent::BackgroundAgents { .. }
         | SessionEvent::BeginTurn { .. }
+        | SessionEvent::Hush
         | SessionEvent::Close { .. } => 0,
     };
     EVENT_OVERHEAD.saturating_add(payload)

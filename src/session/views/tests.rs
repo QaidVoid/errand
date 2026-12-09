@@ -74,6 +74,7 @@ fn render(event: &SessionEvent) -> String {
             format!("notice:{}:{text}", level.as_str())
         }
         SessionEvent::Thinking { text } => format!("thinking:{text}"),
+        SessionEvent::Hush => "hush".to_owned(),
         SessionEvent::Reply { text, command, .. } => format!("reply:{command}:{text}"),
         SessionEvent::ToolResult { result } => {
             format!("result:{}:{}", result.id, result.failed)

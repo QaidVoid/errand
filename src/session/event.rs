@@ -604,6 +604,13 @@ pub enum SessionEvent {
     /// How many background agents the session has at work now, which can be
     /// some while no turn runs.
     BackgroundAgents { running: usize },
+    /// Drops what a surface has queued and not yet shown, because somebody
+    /// asked the session to stop.
+    ///
+    /// Sent ahead of the answer to `!interrupt` and `!stop`, so a backlog of
+    /// output, such as one enormous post split into hundreds of messages,
+    /// neither keeps flooding the thread nor holds the answer up behind it.
+    Hush,
     /// Opens a turn, which everything reported after it belongs to.
     ///
     /// A thread shows a conversation in order and has no use for the

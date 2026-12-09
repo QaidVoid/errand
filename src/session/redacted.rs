@@ -148,6 +148,7 @@ pub fn redact_event(event: SessionEvent, secrets: &[String]) -> SessionEvent {
         | SessionEvent::Busy { .. }
         | SessionEvent::BackgroundAgents { .. }
         | SessionEvent::BeginTurn { .. }
+        | SessionEvent::Hush
         | SessionEvent::Close { .. } => event,
     }
 }

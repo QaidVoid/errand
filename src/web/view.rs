@@ -160,6 +160,7 @@ impl SessionView for WebView {
                 SessionEvent::Reply { command, .. } if command == REFUSAL => {}
                 SessionEvent::Reaction { .. }
                 | SessionEvent::Upload { .. }
+                | SessionEvent::Hush
                 | SessionEvent::BackgroundAgents { .. } => {}
                 // Shown live exactly as it is read back from the record, so a
                 // browser draws a running session and a stopped one the same.
@@ -281,6 +282,7 @@ pub fn wire(entry: &SessionEvent, at: i64, turn: Option<u32>, names: Option<&Nam
         | SessionEvent::Busy { .. }
         | SessionEvent::BackgroundAgents { .. }
         | SessionEvent::BeginTurn { .. }
+        | SessionEvent::Hush
         | SessionEvent::Close { .. } => Value::Null,
     };
     if let Some(turn) = turn {

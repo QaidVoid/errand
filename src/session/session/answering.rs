@@ -89,6 +89,7 @@ impl Running {
 
         match word {
             "!stop" => {
+                self.views.send(SessionEvent::Hush).await;
                 self.react(&message.id, ReactionOutcome::Accepted).await;
                 self.note_command(message, "!stop").await;
                 self.end_because(
@@ -101,6 +102,7 @@ impl Running {
                 .await;
             }
             "!interrupt" => {
+                self.views.send(SessionEvent::Hush).await;
                 if self.ticket.is_none() {
                     self.say("there is nothing running to interrupt").await;
                     return;

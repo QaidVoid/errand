@@ -194,6 +194,7 @@ fn label_of(event: &SessionEvent) -> &'static str {
         SessionEvent::Busy { .. } => "busy",
         SessionEvent::BackgroundAgents { .. } => "backgroundAgents",
         SessionEvent::BeginTurn { .. } => "turn",
+        SessionEvent::Hush => "hush",
         SessionEvent::Close { .. } => "close",
     }
 }
@@ -559,6 +560,9 @@ impl ViewFanOut {
                 inner.background_agents = *running;
                 return;
             }
+            // An instruction to the views at the moment it is given, not part
+            // of the conversation.
+            SessionEvent::Hush => return,
             SessionEvent::Close { .. } => {
                 inner.ended = true;
                 inner.busy = false;
@@ -664,6 +668,7 @@ impl ViewFanOut {
             | SessionEvent::Busy { .. }
             | SessionEvent::BackgroundAgents { .. }
             | SessionEvent::BeginTurn { .. }
+            | SessionEvent::Hush
             | SessionEvent::Close { .. } => {}
         }
         Ok(())

@@ -123,6 +123,33 @@ async fn what_is_queued_runs_in_the_order_it_was_queued() {
     assert_eq!(box_.pending(), 0);
 }
 
+/// Discarding drops what is waiting and leaves the running task to finish,
+/// and a wait for delivery does not wait on what was dropped.
+#[tokio::test]
+async fn discarding_drops_the_queue_but_not_the_running_task() {
+    let (box_, _gaps, _notes, _lines) = outbox(DEFAULT_MAX_BUFFERED);
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let release = Arc::new(Notify::new());
+
+    box_.enqueue(recording_slow(&ran, &release));
+    box_.enqueue(recording(&ran, "one"));
+    box_.enqueue(recording(&ran, "two"));
+    settle().await;
+    let delivered = box_.settled();
+
+    assert_eq!(box_.discard(), 2);
+    box_.enqueue(recording(&ran, "after"));
+    release.notify_one();
+    box_.flush().await;
+    tokio::time::timeout(Duration::from_secs(5), delivered)
+        .await
+        .expect("what was dropped counts as over");
+    assert_eq!(
+        *ran.lock().unwrap(),
+        ["slow".to_owned(), "after".to_owned()]
+    );
+}
+
 /// Two overlapping actions on one thread would otherwise interleave.
 #[tokio::test]
 async fn a_slow_task_holds_the_ones_behind_it_until_it_finishes() {
