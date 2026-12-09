@@ -358,6 +358,32 @@ async fn a_runaway_post_is_cut_short_and_attached_whole() {
     assert_eq!(bytes, runaway.as_bytes());
 }
 
+/// The agent's own runaway post, arriving as an event, is cut short the same
+/// way, rather than shown as it is written one message at a time.
+#[tokio::test]
+async fn a_runaway_answer_is_cut_short_too() {
+    let (port, channel) = thread(false);
+    let runaway = "Checking for the muxed file again. ".repeat(20_000);
+
+    port.observe(&SessionEvent::Post {
+        text: runaway.clone(),
+        card: None,
+    })
+    .await
+    .unwrap();
+    port.flush().await;
+
+    let sent = channel.records();
+    assert_eq!(sent.len(), super::MOST_PIECES_PER_POST + 1);
+    let (_, bytes) = sent[super::MOST_PIECES_PER_POST]
+        .lock()
+        .unwrap()
+        .attachment
+        .clone()
+        .expect("the whole answer is attached");
+    assert_eq!(bytes.len(), runaway.len());
+}
+
 /// A hush drops what the thread has queued and not posted, says how much,
 /// and what is said after it goes out at once.
 #[tokio::test]

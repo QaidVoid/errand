@@ -1985,10 +1985,18 @@ fn split_mentions(text: &str) -> (Vec<String>, String) {
 /// The paragraph of answer `event` carries, when it is one that grows the
 /// message showing the answer: plain words, with no card and no table that
 /// would draw as one.
+///
+/// A paragraph longer than [`MOST_PIECES_PER_POST`] messages is posted the
+/// ordinary way, which cuts it short. Shown as it is written, it would be
+/// sent a piece at a time from one queued task, which nothing can stop once
+/// it starts.
 fn spoken_paragraph(event: &SessionEvent) -> Option<&str> {
     let SessionEvent::Post { text, card: None } = event else {
         return None;
     };
+    if text.len() > MOST_PIECES_PER_POST * MESSAGE_LIMIT {
+        return None;
+    }
     let pieces = split_tables(text);
     (pieces.len() == 1 && pieces[0].1.is_none()).then_some(text.as_str())
 }
