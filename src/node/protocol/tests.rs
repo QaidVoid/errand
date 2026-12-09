@@ -190,6 +190,7 @@ fn frames() -> Vec<Frame> {
             version: FRAME_VERSION,
             thread_id: "thread".to_owned(),
             reason: super::RejectReason::UnknownProvider,
+            detail: Some("no provider here serves `x`".to_owned()),
         },
         Frame::Deliver {
             version: FRAME_VERSION,
@@ -265,6 +266,7 @@ fn allowed_keys() -> &'static [&'static str] {
         "type",
         "version",
         "threadId",
+        "detail",
         "spec",
         "model",
         "provider",
@@ -380,6 +382,25 @@ fn every_frame_is_versioned_and_round_trips() {
         let back: Frame = serde_json::from_str(&bytes).expect("the frame deserializes");
         assert_eq!(back, frame, "{bytes}");
     }
+}
+
+/// A refusal from a node that predates refusal words still reads, as one
+/// with no words beyond its reason.
+#[test]
+fn a_refusal_without_words_still_reads() {
+    let frame: Frame = serde_json::from_str(
+        r#"{"type":"rejected","version":1,"threadId":"t","reason":"atCapacity"}"#,
+    )
+    .expect("an older refusal deserializes");
+    assert_eq!(
+        frame,
+        Frame::Rejected {
+            version: 1,
+            thread_id: "t".to_owned(),
+            reason: super::RejectReason::AtCapacity,
+            detail: None,
+        }
+    );
 }
 
 #[test]

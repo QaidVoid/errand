@@ -11,7 +11,9 @@ use super::handle;
 use crate::config::schema::EgressMode;
 use crate::log::{LogFields, Logger};
 use crate::node::daemon::{Admission, BoxFuture, NodeDaemon, NodeDaemonOptions, SessionOps};
-use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, Limits, Message, RejectReason, Spec};
+use crate::node::protocol::{
+    EndCause, FRAME_VERSION, Frame, Limits, Message, Refusal, RejectReason, Spec,
+};
 use crate::node::socket::{listen, socket_path};
 use crate::node::stdio::StdioLink;
 use crate::provider::usage::Provider429Counter;
@@ -35,7 +37,7 @@ impl SessionOps for FakeOps {
         &'a self,
         thread_id: &'a str,
         _spec: &'a Spec,
-    ) -> BoxFuture<'a, Result<LinkQueue, RejectReason>> {
+    ) -> BoxFuture<'a, Result<LinkQueue, Refusal>> {
         let hold = (thread_id == "slow").then(|| Arc::clone(&self.release_slow));
         Box::pin(async move {
             if let Some(hold) = hold {
@@ -54,7 +56,7 @@ impl SessionOps for FakeOps {
         &'a self,
         _thread_id: &'a str,
         _message: &'a Message,
-    ) -> BoxFuture<'a, Result<Option<LinkQueue>, RejectReason>> {
+    ) -> BoxFuture<'a, Result<Option<LinkQueue>, Refusal>> {
         Box::pin(async { Ok(None) })
     }
 
@@ -198,6 +200,7 @@ async fn an_unknown_provider_is_refused_over_the_socket() {
             version: FRAME_VERSION,
             thread_id: "thread-1".to_owned(),
             reason: RejectReason::UnknownProvider,
+            detail: None,
         }
     );
 }

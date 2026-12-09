@@ -24,7 +24,7 @@ use crate::fleet::head::{Head, HeadOptions};
 use crate::fleet::placement::Placer;
 use crate::fleet::registry::NodeRegistry;
 use crate::node::daemon::{Admission, BoxFuture, NodeDaemon, NodeDaemonOptions, SessionOps};
-use crate::node::protocol::{EndCause, Limits, Message, RejectReason, Spec};
+use crate::node::protocol::{EndCause, Limits, Message, Refusal, Spec};
 use crate::node::server as node_server;
 use crate::node::socket;
 use crate::node::ssh::SshDial;
@@ -73,7 +73,7 @@ impl SessionOps for ScriptedSessions {
         &'a self,
         thread_id: &'a str,
         _spec: &'a Spec,
-    ) -> BoxFuture<'a, Result<LinkQueue, RejectReason>> {
+    ) -> BoxFuture<'a, Result<LinkQueue, Refusal>> {
         Box::pin(async move {
             let queue = LinkQueue::with_default_limit();
             self.sessions.lock().expect("the sessions lock").insert(
@@ -92,7 +92,7 @@ impl SessionOps for ScriptedSessions {
         &'a self,
         thread_id: &'a str,
         message: &'a Message,
-    ) -> BoxFuture<'a, Result<Option<LinkQueue>, RejectReason>> {
+    ) -> BoxFuture<'a, Result<Option<LinkQueue>, Refusal>> {
         Box::pin(async move {
             self.say(thread_id, &format!("heard {}", message.content));
             Ok(None)

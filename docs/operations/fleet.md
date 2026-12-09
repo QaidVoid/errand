@@ -142,8 +142,15 @@ admits the session. A `Rejected` answer records that node's reason and moves
 to the next, as does a node that cannot be reached. A node that has not answered
 within three minutes is told to end the thread, the thread says so, and the
 next node is asked. If no node takes the session, the head reports the last
-node's reason. Only the node a start was sent to can answer it, so a late
-answer from a node that was given up on is ignored.
+node's reason. A node gives it in the words it would have said in chat, such
+as a usage window that is spent. Only the node a start was sent to can answer
+it, so a late answer from a node that was given up on is ignored.
+
+A start whose opening message names a model with `-m` or `-sm` that no node
+serves is refused in the channel before any thread is made. The head reads
+the name the way a node does, with aliases and thinking levels, against the
+models each node reported in its last heartbeat. Until every configured node
+has reported, the head does not judge, and the nodes decide.
 
 A start whose answer may have been lost is not sent anywhere else. That covers
 a link that drops after the start went out, and an end that could not be
@@ -333,6 +340,7 @@ heard from.
 - `fleet.nodes.<name>.identityFile cannot be used` means the head's private
   key is missing, is not a file, or is readable by group or others. Create it
   with `ssh-keygen` and `chmod 600`.
-- A message that starts no session and logs `every node refused` means the
-  node's admission refused the provider name or the node's own egress is not
-  `proxy`. Check the node's `agent.providers` names and its `sandbox.egress`.
+- A message that starts no session and logs `no node took a session` names
+  the last node's reason. A provider the node does not serve or an egress
+  that is not `proxy` points at the node's `agent.providers` names and its
+  `sandbox.egress`.

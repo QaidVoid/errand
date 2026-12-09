@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::log::{LogValue, Logger, fields};
 use crate::node::daemon::{BoxFuture, SessionOps};
-use crate::node::protocol::{Attachment, EndCause, Message, RejectReason, Spec};
+use crate::node::protocol::{Attachment, EndCause, Message, Refusal, RejectReason, Spec};
 use crate::session::attachments::RawAttachment;
 use crate::session::event::EndReason;
 use crate::session::event_log::EventRecord;
@@ -137,15 +137,18 @@ impl SessionManagerOps {
         }
     }
 
-    fn refused(&self, thread_id: &str, reason: String) -> RejectReason {
+    fn refused(&self, thread_id: &str, reason: String) -> Refusal {
         self.log.warn(
             "the session manager refused a node request",
             &fields([
                 ("thread", LogValue::from(thread_id)),
-                ("detail", LogValue::from(reason)),
+                ("detail", LogValue::from(reason.as_str())),
             ]),
         );
-        RejectReason::Refused
+        Refusal {
+            reason: RejectReason::Refused,
+            detail: Some(reason),
+        }
     }
 }
 
@@ -154,7 +157,7 @@ impl SessionOps for SessionManagerOps {
         &'a self,
         thread_id: &'a str,
         spec: &'a Spec,
-    ) -> BoxFuture<'a, Result<LinkQueue, RejectReason>> {
+    ) -> BoxFuture<'a, Result<LinkQueue, Refusal>> {
         Box::pin(async move {
             let message = Self::message(
                 thread_id.to_owned(),
@@ -177,7 +180,7 @@ impl SessionOps for SessionManagerOps {
         &'a self,
         thread_id: &'a str,
         message: &'a Message,
-    ) -> BoxFuture<'a, Result<Option<LinkQueue>, RejectReason>> {
+    ) -> BoxFuture<'a, Result<Option<LinkQueue>, Refusal>> {
         Box::pin(async move {
             let incoming = Self::message(
                 message.id.clone(),
@@ -190,7 +193,7 @@ impl SessionOps for SessionManagerOps {
                 return Ok(None);
             }
             if !self.sessions.can_resume(thread_id) {
-                return Err(RejectReason::NoSession);
+                return Err(RejectReason::NoSession.into());
             }
             match self.sessions.resume(thread_id, incoming).await {
                 StartOutcome::Started { .. } => Ok(Some(self.threads.queue_for(thread_id))),

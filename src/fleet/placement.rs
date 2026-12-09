@@ -16,7 +16,7 @@ use std::fmt;
 use std::sync::Mutex;
 
 use crate::config::schema::FleetConfig;
-use crate::node::protocol::{Frame, Limits, RejectReason};
+use crate::node::protocol::{Frame, Limits, Refusal, RejectReason};
 
 /// One configured node a head may try, with what it advertises.
 ///
@@ -276,7 +276,7 @@ pub enum PlacementFailure {
         /// The name of the last node that refused.
         node: String,
         /// Why it refused.
-        reason: RejectReason,
+        refusal: Refusal,
     },
     /// The last node tried could not be reached.
     LinkFailed {
@@ -296,10 +296,10 @@ impl fmt::Display for PlacementFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoNodes => write!(f, "no nodes are configured for placement"),
-            Self::Rejected { node, reason } => {
+            Self::Rejected { node, refusal } => {
                 write!(
                     f,
-                    "no node took the session; the last, {node}, refused: {reason:?}"
+                    "no node took the session; the last, {node}, refused: {refusal}"
                 )
             }
             Self::LinkFailed { node, detail } => write!(

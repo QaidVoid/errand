@@ -12,6 +12,7 @@
 //! understand instead of treating new bytes as an older message.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -136,6 +137,45 @@ pub enum RejectReason {
     NoSession,
     /// The session runtime refused for a reason of its own.
     Refused,
+}
+
+impl fmt::Display for RejectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::UnknownProvider => "it does not serve the session's provider",
+            Self::NonProxyEgress => "its sandbox does not send traffic through the egress proxy",
+            Self::AtCapacity => "it has no room for another session",
+            Self::NoSession => "the thread has no session there",
+            Self::Refused => "its session manager refused",
+        })
+    }
+}
+
+/// A refused start or delivery, with the node's own words when it has them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// Why, as a reason the head can act on.
+    pub reason: RejectReason,
+    /// What the node would tell the person, such as a model it does not serve.
+    pub detail: Option<String>,
+}
+
+impl From<RejectReason> for Refusal {
+    fn from(reason: RejectReason) -> Self {
+        Self {
+            reason,
+            detail: None,
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.detail {
+            Some(detail) => f.write_str(detail),
+            None => self.reason.fmt(f),
+        }
+    }
 }
 
 /// Why a range of a session's events cannot be replayed.
@@ -297,6 +337,10 @@ pub enum Frame {
         thread_id: String,
         /// Why the start was refused.
         reason: RejectReason,
+        /// What the node would tell the person. Absent from older nodes,
+        /// which a head reads as no words beyond the reason.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     /// Announces what the head has applied, when a link attaches.
     ///

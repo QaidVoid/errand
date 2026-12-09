@@ -17,8 +17,8 @@ use crate::config::schema::{Config, EgressMode, NetworkMode};
 use crate::daemon::RefreshModels;
 use crate::log::{LogValue, Logger, fields};
 use crate::node::protocol::{
-    EndCause, FRAME_VERSION, Frame, Limits, Message, ModelsRefresh, RejectReason, ServedModel,
-    Spec, UsageWindow, events_behind,
+    EndCause, FRAME_VERSION, Frame, Limits, Message, ModelsRefresh, Refusal, RejectReason,
+    ServedModel, Spec, UsageWindow, events_behind,
 };
 use crate::provider::discover::Catalog;
 use crate::provider::usage::Provider429Counter;
@@ -122,7 +122,7 @@ pub trait SessionOps: Send + Sync {
         &'a self,
         thread_id: &'a str,
         spec: &'a Spec,
-    ) -> BoxFuture<'a, Result<LinkQueue, RejectReason>>;
+    ) -> BoxFuture<'a, Result<LinkQueue, Refusal>>;
 
     /// Delivers a message to a live session, or resumes a dormant one.
     ///
@@ -133,7 +133,7 @@ pub trait SessionOps: Send + Sync {
         &'a self,
         thread_id: &'a str,
         message: &'a Message,
-    ) -> BoxFuture<'a, Result<Option<LinkQueue>, RejectReason>>;
+    ) -> BoxFuture<'a, Result<Option<LinkQueue>, Refusal>>;
 
     /// Ends one session.
     fn end<'a>(&'a self, thread_id: &'a str, cause: EndCause) -> BoxFuture<'a, ()>;
@@ -392,7 +392,7 @@ impl NodeDaemon {
                     ("reason", LogValue::from(format!("{reason:?}"))),
                 ]),
             );
-            return Ok(vec![Self::rejected(thread_id, reason)]);
+            return Ok(vec![Self::rejected(thread_id, reason.into())]);
         }
         match self.options.ops.start(&thread_id, &spec).await {
             Ok(queue) => {
@@ -406,15 +406,15 @@ impl NodeDaemon {
                 drop(state);
                 Ok(vec![Self::started(thread_id), heartbeat])
             }
-            Err(reason) => {
+            Err(refusal) => {
                 self.options.log.warn(
                     "a start was refused on this node",
                     &fields([
                         ("thread", LogValue::from(thread_id.as_str())),
-                        ("reason", LogValue::from(format!("{reason:?}"))),
+                        ("reason", LogValue::from(refusal.to_string())),
                     ]),
                 );
-                Ok(vec![Self::rejected(thread_id, reason)])
+                Ok(vec![Self::rejected(thread_id, refusal)])
             }
         }
     }
@@ -427,15 +427,15 @@ impl NodeDaemon {
                 }
                 Ok(Vec::new())
             }
-            Err(reason) => {
+            Err(refusal) => {
                 self.options.log.warn(
                     "a message could not be delivered on this node",
                     &fields([
                         ("thread", LogValue::from(thread_id.as_str())),
-                        ("reason", LogValue::from(format!("{reason:?}"))),
+                        ("reason", LogValue::from(refusal.to_string())),
                     ]),
                 );
-                Ok(vec![Self::rejected(thread_id, reason)])
+                Ok(vec![Self::rejected(thread_id, refusal)])
             }
         }
     }
@@ -465,11 +465,12 @@ impl NodeDaemon {
         }
     }
 
-    fn rejected(thread_id: String, reason: RejectReason) -> Frame {
+    fn rejected(thread_id: String, refusal: Refusal) -> Frame {
         Frame::Rejected {
             version: FRAME_VERSION,
             thread_id,
-            reason,
+            reason: refusal.reason,
+            detail: refusal.detail,
         }
     }
 

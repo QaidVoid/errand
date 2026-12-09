@@ -35,11 +35,11 @@ use crate::fleet::placement::{
 use crate::fleet::registry::{NodeRegistry, Placement};
 use crate::log::{LogValue, Logger, fields};
 use crate::node::protocol::{
-    Attachment, EndCause, FRAME_VERSION, Frame, Limits, Message, ModelsRefresh, RejectReason,
+    Attachment, EndCause, FRAME_VERSION, Frame, Limits, Message, ModelsRefresh, Refusal,
     ServedModel, SessionViewClass, Spec, UsageWindow, class_of,
 };
 use crate::node::ssh::Stop;
-use crate::provider::models::AvailableModel;
+use crate::provider::models::{AvailableModel, Matched, match_model};
 use crate::provider::usage::Quota;
 use crate::session::attachments::RawAttachment;
 use crate::session::commands::{
@@ -47,6 +47,7 @@ use crate::session::commands::{
 };
 use crate::session::event::{Answer, Card, CardColor, NoticeLevel, SessionEvent};
 use crate::session::manager::ThreadFactory;
+use crate::session::model::{expand_alias, select_model, split_level};
 use crate::session::session::IncomingMessage;
 use crate::session::views::SessionView;
 
@@ -264,7 +265,7 @@ struct Pending {
 /// How a node answered a start.
 enum StartAnswer {
     Started,
-    Rejected(RejectReason),
+    Rejected(Refusal),
     Lost(String),
 }
 
@@ -515,6 +516,11 @@ impl Shared {
             self.reply(message, answer).await;
             return;
         }
+        if let Some(unserved) = self.unserved(&message.content) {
+            self.reply(message, format!("no session was started: {unserved}"))
+                .await;
+            return;
+        }
         let name = thread_name(&message.content);
         let created = match Arc::clone(&self.options.threads)
             .create(message.clone(), name)
@@ -579,7 +585,10 @@ impl Shared {
             let reservation = match self.options.placer.capacity().try_reserve(&name, thread) {
                 Ok(reservation) => reservation,
                 Err(reason) => {
-                    last = Some(PlacementFailure::Rejected { node: name, reason });
+                    last = Some(PlacementFailure::Rejected {
+                        node: name,
+                        refusal: reason.into(),
+                    });
                     continue;
                 }
             };
@@ -618,9 +627,12 @@ impl Shared {
             }
             match tokio::time::timeout(self.options.answer_timeout, answered).await {
                 Ok(Ok(StartAnswer::Started)) => return Ok(name),
-                Ok(Ok(StartAnswer::Rejected(reason))) => {
+                Ok(Ok(StartAnswer::Rejected(refusal))) => {
                     self.abandon(thread);
-                    last = Some(PlacementFailure::Rejected { node: name, reason });
+                    last = Some(PlacementFailure::Rejected {
+                        node: name,
+                        refusal,
+                    });
                 }
                 Ok(Ok(StartAnswer::Lost(detail))) => {
                     self.unconfirmed(thread, &name, &detail, view).await;
@@ -1101,13 +1113,15 @@ impl Shared {
                 self.answer(node, &thread_id, StartAnswer::Started);
             }
             Frame::Rejected {
-                thread_id, reason, ..
+                thread_id,
+                reason,
+                detail,
+                ..
             } => {
-                if !self.answer(node, &thread_id, StartAnswer::Rejected(reason)) {
-                    self.tell(
-                        &thread_id,
-                        format!("the node could not take that message: {reason:?}"),
-                    );
+                let refusal = Refusal { reason, detail };
+                let words = format!("the node could not take that message: {refusal}");
+                if !self.answer(node, &thread_id, StartAnswer::Rejected(refusal)) {
+                    self.tell(&thread_id, words);
                 }
             }
             Frame::Event {
@@ -1364,9 +1378,8 @@ impl Shared {
         lines.join("\n")
     }
 
-    /// Every model some node serves, listed the way a combined daemon lists
-    /// its own.
-    fn fleet_models(&self) -> Answer {
+    /// Every model some node last reported serving, and every alias.
+    fn served(&self) -> (Vec<AvailableModel>, BTreeMap<String, String>) {
         let mut available: Vec<AvailableModel> = Vec::new();
         let mut aliases = BTreeMap::new();
         for report in self.lock().reports.values() {
@@ -1388,6 +1401,53 @@ impl Shared {
                 }
             }
         }
+        (available, aliases)
+    }
+
+    /// Why no node will run a model the opening message names, so a start
+    /// that cannot work is refused before its thread is made.
+    ///
+    /// Judged only once every configured node has reported, because a model
+    /// served by a node not heard from yet is not one nobody serves. A name
+    /// several providers serve is left to the node, which prefers its own
+    /// default provider among them.
+    fn unserved(&self, content: &str) -> Option<String> {
+        {
+            let state = self.lock();
+            if self
+                .options
+                .placer
+                .nodes()
+                .iter()
+                .any(|node| !state.reports.contains_key(&node.name))
+            {
+                return None;
+            }
+        }
+        let (available, aliases) = self.served();
+        let asked = select_model(content);
+        [
+            (asked.value, "a model"),
+            (asked.subagent, "a subagent model"),
+        ]
+        .into_iter()
+        .find_map(|(value, kind)| {
+            let value = value?;
+            let (wanted, _) = split_level(&expand_alias(&value, &aliases));
+            matches!(
+                match_model(&available, &wanted, &self.options.provider),
+                Matched::None
+            )
+            .then(|| {
+                format!("no node serves {kind} called `{value}`; say `!model` to see what does")
+            })
+        })
+    }
+
+    /// Every model some node serves, listed the way a combined daemon lists
+    /// its own.
+    fn fleet_models(&self) -> Answer {
+        let (available, aliases) = self.served();
         if available.is_empty() {
             return Answer::Text("no node has reported its models yet".to_owned());
         }

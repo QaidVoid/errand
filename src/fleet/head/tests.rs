@@ -80,6 +80,8 @@ fn fleet(nodes: &[(&str, u32)]) -> FleetConfig {
 enum Script {
     Admit,
     Refuse(RejectReason),
+    /// Refuses in the session manager's own words.
+    RefuseSaying(&'static str),
     Silent,
     /// Takes the start, then drops the link before answering.
     Vanish,
@@ -185,7 +187,16 @@ impl FrameWriter for FakeWriter {
                 version: FRAME_VERSION,
                 thread_id: thread_id.clone(),
                 reason,
+                detail: None,
             }),
+            (Frame::Start { thread_id, .. }, Script::RefuseSaying(words)) => {
+                Some(Frame::Rejected {
+                    version: FRAME_VERSION,
+                    thread_id: thread_id.clone(),
+                    reason: RejectReason::Refused,
+                    detail: Some(words.to_owned()),
+                })
+            }
             _ => None,
         };
         if let Some(answer) = answer {
@@ -650,7 +661,103 @@ async fn a_refusal_tries_the_next_node_and_the_last_reason_is_reported() {
     let replies = harness.replies();
     assert_eq!(replies.len(), 1);
     assert!(replies[0].contains("build-2"), "{replies:?}");
-    assert!(replies[0].contains("NonProxyEgress"), "{replies:?}");
+    assert!(replies[0].contains("egress proxy"), "{replies:?}");
+}
+
+/// A node that refuses in words has those words reach the person, rather
+/// than the name of its reason.
+#[tokio::test]
+async fn a_refusal_in_words_is_reported_in_them() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let nodes = Nodes::with(&[(
+        "build-1",
+        Script::RefuseSaying("`acme` has spent its usage window"),
+    )]);
+    let harness = harness(&fleet, nodes);
+
+    harness.start("m-1").await;
+
+    let replies = harness.replies();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert!(
+        replies[0].contains("`acme` has spent its usage window"),
+        "{replies:?}"
+    );
+    assert!(!replies[0].contains("Refused"), "{replies:?}");
+}
+
+/// A start naming a model no node serves is refused before any thread is
+/// made for it, once every node has said what it serves. Aliases and
+/// thinking levels are read the way a node reads them.
+#[tokio::test]
+async fn a_model_no_node_serves_is_refused_before_a_thread() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    let begin = |id: &'static str, content: &'static str| {
+        harness
+            .head
+            .handle(raw(id, content), InboundDecision::Start)
+    };
+    begin("m-1", "-m ghost fix the tests").await;
+    assert!(
+        harness.replies().is_empty(),
+        "a node not heard from yet decides for itself: {:?}",
+        harness.replies()
+    );
+    harness.nodes.push(
+        "build-1",
+        Frame::Heartbeat {
+            version: FRAME_VERSION,
+            node: "build-1".to_owned(),
+            sessions: 1,
+            queue: 0,
+            events_behind: 0,
+            provider_429: 0,
+            limits: crate::node::protocol::Limits {
+                max_concurrent_turns: 2,
+                max_live_sessions: 2,
+                max_queue_length: 4,
+            },
+            models: vec![crate::node::protocol::ServedModel {
+                provider: "acme".to_owned(),
+                id: "muse-lite".to_owned(),
+            }],
+            aliases: BTreeMap::from([("muse".to_owned(), "acme/muse-lite".to_owned())]),
+            usage: Vec::new(),
+            refresh: None,
+        },
+    );
+    eventually("the report is kept", || {
+        harness.head.shared.lock().reports.contains_key("build-1")
+    })
+    .await;
+
+    begin("m-2", "-m ghost fix the tests").await;
+    begin("m-3", "-m acme/muse-lite -sm phantom:max fix the tests").await;
+    begin("m-4", "-m muse:max -sm acme/muse-lite fix the tests").await;
+
+    assert_eq!(
+        harness.replies(),
+        [
+            "no session was started: no node serves a model called `ghost`; say `!model` \
+             to see what does",
+            "no session was started: no node serves a subagent model called \
+             `phantom:max`; say `!model` to see what does",
+        ]
+    );
+    let made: Vec<String> = harness
+        .threads
+        .views
+        .lock()
+        .expect("the views lock")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(made, ["thread-m-1", "thread-m-4"]);
+    assert_eq!(
+        starts(&harness.nodes.received("build-1")),
+        ["thread-m-1", "thread-m-4"]
+    );
 }
 
 /// A refused start gives its slot back, so the node's one slot is still
@@ -679,7 +786,7 @@ async fn a_refusal_returns_its_capacity() {
     assert!(
         replies
             .last()
-            .is_some_and(|said| said.contains("AtCapacity")),
+            .is_some_and(|said| said.contains("no room for another session")),
         "{replies:?}"
     );
 }

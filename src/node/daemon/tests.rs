@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use super::{
-    Admission, BoxFuture, Message, NodeDaemon, NodeDaemonOptions, RejectReason, SessionOps, Spec,
+    Admission, BoxFuture, Message, NodeDaemon, NodeDaemonOptions, Refusal, RejectReason,
+    SessionOps, Spec,
 };
 use crate::config::schema::EgressMode;
 use crate::daemon::RefreshModels;
@@ -68,7 +69,7 @@ impl SessionOps for FakeOps {
         &'a self,
         thread_id: &'a str,
         spec: &'a Spec,
-    ) -> BoxFuture<'a, Result<LinkQueue, RejectReason>> {
+    ) -> BoxFuture<'a, Result<LinkQueue, Refusal>> {
         self.started
             .lock()
             .expect("the started lock")
@@ -81,8 +82,8 @@ impl SessionOps for FakeOps {
         &'a self,
         _thread_id: &'a str,
         _message: &'a Message,
-    ) -> BoxFuture<'a, Result<Option<LinkQueue>, RejectReason>> {
-        Box::pin(async { Err(RejectReason::NoSession) })
+    ) -> BoxFuture<'a, Result<Option<LinkQueue>, Refusal>> {
+        Box::pin(async { Err(RejectReason::NoSession.into()) })
     }
 
     fn end<'a>(&'a self, thread_id: &'a str, cause: EndCause) -> BoxFuture<'a, ()> {
@@ -190,6 +191,7 @@ async fn an_unknown_provider_is_refused_before_a_session_starts() {
             version: FRAME_VERSION,
             thread_id: "thread-1".to_owned(),
             reason: RejectReason::UnknownProvider,
+            detail: None,
         }]
     );
     assert!(ops.started.lock().expect("the started lock").is_empty());
@@ -308,6 +310,7 @@ async fn a_message_to_a_thread_that_cannot_resume_is_refused() {
             version: FRAME_VERSION,
             thread_id: "thread-1".to_owned(),
             reason: RejectReason::NoSession,
+            detail: None,
         }]
     );
 }
