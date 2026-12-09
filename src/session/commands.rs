@@ -83,7 +83,7 @@ pub static COMMANDS: &[(&str, CommandMeta)] = &[
         CommandMeta {
             access: Owner,
             group: Session,
-            summary: "end the session and close the thread",
+            summary: "drop queued output, end the session and close the thread",
             argument: None,
         },
     ),
@@ -92,7 +92,7 @@ pub static COMMANDS: &[(&str, CommandMeta)] = &[
         CommandMeta {
             access: Owner,
             group: Session,
-            summary: "abort the running turn",
+            summary: "drop queued output and abort the running turn",
             argument: None,
         },
     ),

@@ -8,12 +8,20 @@ what they do and who may do it cannot drift apart.
 Anything else is a prompt for the agent. A message starting `!!!` is an
 aside: everyone in the thread sees it and the agent is never told.
 
+Both `!stop` and `!interrupt` first drop whatever the thread has queued and
+not yet posted, and the thread says how many updates it dropped. Output keeps
+arriving after a turn ends when the agent wrote faster than the chat service
+takes messages, so `!interrupt` silences a flood even when nothing is running.
+
+A single message from the agent is posted as at most eight chat messages. A
+longer one shows those eight and attaches the whole of it as `message.md`.
+
 ## The session
 
 | command | who may | what it does |
 | --- | --- | --- |
-| `!stop` | the owner and operators | end the session and close the thread |
-| `!interrupt` | the owner and operators | abort the running turn |
+| `!stop` | the owner and operators | drop queued output, end the session and close the thread |
+| `!interrupt` | the owner and operators | drop queued output and abort the running turn |
 | `!steer <instruction>` | the owner and operators | redirect the running turn |
 | `!then <prompt>` | the owner and whoever they invited | hold a prompt until the turn finishes |
 | `!pr [--repo <dir>] <title>` | the owner and operators | open a pull request for this branch |

@@ -808,6 +808,14 @@ pub fn commands_page() -> String {
          \n\
          Anything else is a prompt for the agent. A message starting `!!!` is an\n\
          aside: everyone in the thread sees it and the agent is never told.\n\
+         \n\
+         Both `!stop` and `!interrupt` first drop whatever the thread has queued and\n\
+         not yet posted, and the thread says how many updates it dropped. Output keeps\n\
+         arriving after a turn ends when the agent wrote faster than the chat service\n\
+         takes messages, so `!interrupt` silences a flood even when nothing is running.\n\
+         \n\
+         A single message from the agent is posted as at most eight chat messages. A\n\
+         longer one shows those eight and attaches the whole of it as `message.md`.\n\
          \n",
     );
 
