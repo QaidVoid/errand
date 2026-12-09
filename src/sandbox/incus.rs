@@ -25,7 +25,7 @@ use crate::sandbox::Run;
 use crate::sandbox::SandboxHandle;
 use crate::sandbox::agent_config::write_agent_config;
 use crate::sandbox::backend::{
-    AGENT_HOME, AgentCommand, CapabilityReport, LaunchSettings, LiveSettings, Orphan,
+    AGENT_BIN, AGENT_HOME, AgentCommand, CapabilityReport, LaunchSettings, LiveSettings, Orphan,
     SandboxLaunch, SandboxLaunchError, SandboxUnavailableError, WORKSPACE_PATH, agent_command,
     agent_memory_path, disk_tmp_dir, sandbox_name,
 };
@@ -1670,6 +1670,10 @@ impl IncusSandbox {
 }
 
 /// The environment the guest's wrapper exports before it execs the agent.
+///
+/// The session's own commands, `recall` and the forge wrappers among them,
+/// sit in [`AGENT_BIN`] under the mounted state, and lead the `PATH` so a
+/// wrapper stands in for the program it names.
 fn guest_env(
     config: &SandboxConfig,
     launch: &SandboxLaunch,
@@ -1679,7 +1683,7 @@ fn guest_env(
         ("HOME".to_owned(), AGENT_HOME.to_owned()),
         (
             "PATH".to_owned(),
-            "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin".to_owned(),
+            format!("{AGENT_BIN}:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"),
         ),
         ("LANG".to_owned(), "C.UTF-8".to_owned()),
     ]);

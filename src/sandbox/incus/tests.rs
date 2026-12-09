@@ -9,8 +9,8 @@ use tempfile::TempDir;
 
 use super::{
     BROKER_SOCKET, IncusSandbox, MAX_UNIX_SOCKET_PATH, Owner, broker_dir, broker_socket_path,
-    cpu_allowance, env_file, exec_args, idmap, in_sweep_guest, incus_size, instance_name,
-    owner_gaps, socket_path_len, stop_timeout,
+    cpu_allowance, env_file, exec_args, guest_env, idmap, in_sweep_guest, incus_size,
+    instance_name, owner_gaps, socket_path_len, stop_timeout,
 };
 use crate::config::schema::defaults;
 use crate::config::schema::{
@@ -1630,6 +1630,15 @@ fn the_exec_argv_names_the_wrapper_and_carries_no_environment() {
         ]
     );
     assert!(!args.iter().any(|arg| arg.contains("provider-secret")));
+}
+
+/// The session's own commands, `recall` among them, are found ahead of the
+/// guest's programs.
+#[test]
+fn the_guest_finds_the_session_commands_first() {
+    let env = guest_env(&config(), &launch(), None);
+    let path = env.get("PATH").expect("a PATH");
+    assert!(path.starts_with("/state/home/bin:"), "{path}");
 }
 
 #[test]
