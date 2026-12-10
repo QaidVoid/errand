@@ -30,6 +30,25 @@ export CROSS_CONTAINER_ENGINE
 if [ -n "${ERRAND_BROKER_SOCKET:-}" ] && [ -n "${ERRAND_BROKER_PORT:-}" ]; then
     socat "TCP-LISTEN:${ERRAND_BROKER_PORT},bind=127.0.0.1,fork,reuseaddr" \
         "UNIX-CONNECT:${ERRAND_BROKER_SOCKET}" &
+    relay=$!
+    # The agent's first provider call goes through the relay, and one made
+    # before socat has bound its port is refused. So the agent starts only
+    # once 127.0.0.1:port is listening, as /proc/net/tcp shows it (state 0A).
+    listening=" 0100007F:$(printf '%04X' "$ERRAND_BROKER_PORT") 00000000:0000 0A "
+    waited=0
+    until grep -q "$listening" /proc/net/tcp; do
+        if ! kill -0 "$relay" 2>/dev/null; then
+            echo "errand-exec: the broker relay exited before it listened" >&2
+            exit 1
+        fi
+        if [ "$waited" -ge 50 ]; then
+            echo "errand-exec: the broker relay is not listening after 5s;" \
+                "starting the agent anyway" >&2
+            break
+        fi
+        waited=$((waited + 1))
+        sleep 0.1
+    done
 fi
 
 if [ "$#" -eq 0 ]; then

@@ -154,7 +154,10 @@ the agent uid, so the wrapper can remove the file the backend wrote as root.
 The empty directory stays in the tmpfs until the instance is deleted. When the
 environment names
 a broker socket and a relay port, it starts `socat` on that loopback port and
-forwards to the socket, then execs the agent.
+forwards to the socket. It execs the agent only once the port is listening, so
+the agent's first provider call is not refused. A relay that exits first fails
+the start. One that is still not listening after five seconds is reported on
+stderr, and the agent starts anyway.
 
 The backend writes the file as root, mode 0600, on the guest's tmpfs, and
 runs the wrapper as the agent uid. The agent's stdin is the protocol, never
