@@ -230,6 +230,9 @@ pub struct ManagerOptions {
     pub operator_ids: Option<Vec<String>>,
     /// Memory, or none when it is switched off.
     pub memory: Option<Memory>,
+    /// The node's name as its head configured it, on a fleet node, so a
+    /// session's status can say where it runs.
+    pub node_name: Option<crate::node::daemon::NodeName>,
     /// Describes an image for a session whose model cannot be shown one.
     pub describe_images: Option<DescribeImages>,
     /// Draws a picture with the image model, or none when the host cannot.
@@ -274,6 +277,7 @@ struct Shared {
     deployment: String,
     operator_ids: Vec<String>,
     memory: Option<Memory>,
+    node_name: Option<crate::node::daemon::NodeName>,
     describe_images: Option<DescribeImages>,
     draw_image: Option<DrawImage>,
     speak_text: Option<SpeakText>,
@@ -354,6 +358,7 @@ impl SessionManager {
                     .map_or_else(Vec::new, |chat| chat.operator_user_ids.clone())
             }),
             memory: options.memory.clone(),
+            node_name: options.node_name.clone(),
             describe_images: options.describe_images.clone(),
             draw_image: options.draw_image.clone(),
             speak_text: options.speak_text.clone(),
@@ -1023,6 +1028,7 @@ impl SessionManager {
             on_guests_changed: Some(on_guests_changed(&self.shared.registry, &thread.id)),
             on_model_changed: Some(on_model_changed(&self.shared.registry, &thread.id)),
             memory: self.shared.memory.clone(),
+            node_name: self.shared.node_name.clone(),
             fetch_attachment: None,
             allowed_attachment_hosts: Arc::new(
                 self.options
@@ -1392,6 +1398,7 @@ impl SessionManager {
             // or the move lasts only until the next restart.
             on_model_changed: Some(on_model_changed(&self.shared.registry, thread_id)),
             memory: self.shared.memory.clone(),
+            node_name: self.shared.node_name.clone(),
             fetch_attachment: None,
             allowed_attachment_hosts: Arc::new(
                 self.options

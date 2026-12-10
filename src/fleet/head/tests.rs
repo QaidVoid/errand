@@ -177,10 +177,12 @@ impl FrameWriter for FakeWriter {
             (Frame::Hello { .. }, Script::OtherVersion) => Some(Frame::Hello {
                 version: FRAME_VERSION + 1,
                 applied_seq: BTreeMap::new(),
+                node: String::new(),
             }),
             (Frame::Hello { .. }, _) => Some(Frame::Hello {
                 version: FRAME_VERSION,
                 applied_seq: BTreeMap::new(),
+                node: String::new(),
             }),
             (Frame::Start { thread_id, .. }, Script::Admit) => Some(Frame::Started {
                 version: FRAME_VERSION,

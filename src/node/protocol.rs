@@ -372,6 +372,11 @@ pub enum Frame {
         version: u8,
         /// The last sequence applied for each thread, keyed by thread id.
         applied_seq: BTreeMap<String, u64>,
+        /// The name the head configured the node under, so a session can say
+        /// where it runs. A node's own `Hello` leaves it empty, and so does a
+        /// head built before it was carried.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        node: String,
     },
     /// Reports how much work and history a node is carrying.
     Heartbeat {

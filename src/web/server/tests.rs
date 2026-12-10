@@ -422,6 +422,7 @@ async fn with_server_using(
         delegate_base_url: None,
         now: Some(Arc::new(|| 1_000)),
         start_pacer: Arc::new(NoStartPacing),
+        node_name: None,
     }));
 
     let server = WebServer::new(
@@ -1064,6 +1065,7 @@ async fn an_interface_asked_to_bind_publicly_refuses_to_start() {
         delegate_base_url: None,
         now: None,
         start_pacer: Arc::new(NoStartPacing),
+        node_name: None,
     }));
 
     let server = WebServer::new(

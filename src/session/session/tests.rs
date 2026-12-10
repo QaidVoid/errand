@@ -845,6 +845,7 @@ struct SessionTestCase {
     first: Option<String>,
     guest_ids: Vec<String>,
     memory: Option<Memory>,
+    node_name: Option<crate::node::daemon::NodeName>,
     describe_images: Option<DescribeImages>,
     draw_image: Option<DrawImage>,
     speak_text: Option<SpeakText>,
@@ -877,6 +878,7 @@ impl Default for SessionTestCase {
             first: None,
             guest_ids: Vec::new(),
             memory: None,
+            node_name: None,
             describe_images: None,
             draw_image: None,
             speak_text: None,
@@ -1021,6 +1023,7 @@ async fn with_session(
             let ended = Arc::clone(&ended);
             Arc::new(move |why| ended.lock().unwrap().push(why))
         },
+        node_name: case.node_name.clone(),
     });
     timers.bind(session.commands.clone());
 
@@ -3367,6 +3370,7 @@ async fn the_status_says_what_the_session_and_the_queue_are_doing() {
             assert!(cell("Turns").is_some(), "{:?}", card.fields);
             assert_eq!(cell("State").as_deref(), Some("running a turn"));
             assert!(cell("Sandbox").is_some(), "{:?}", card.fields);
+            assert!(cell("Node").is_none(), "outside a fleet: {:?}", card.fields);
             assert!(cell("kage").is_some(), "{:?}", card.fields);
             assert_eq!(
                 cell("errand").as_deref(),
@@ -3374,6 +3378,45 @@ async fn the_status_says_what_the_session_and_the_queue_are_doing() {
             );
         })
     })
+    .await;
+}
+
+/// On a fleet node, the status names the node its head configured, once the
+/// head has said it.
+#[tokio::test(start_paused = true)]
+async fn the_status_names_the_fleet_node_it_runs_on() {
+    let name = crate::node::daemon::NodeName::default();
+    with_session(
+        SessionTestCase {
+            node_name: Some(Arc::clone(&name)),
+            ..Default::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                *name.lock().unwrap() = "forge".to_owned();
+                harness
+                    .session
+                    .handle(message_from("!status", OWNER, "m2"))
+                    .await;
+
+                let (said, card) = harness
+                    .thread
+                    .replies()
+                    .into_iter()
+                    .zip(harness.thread.reply_cards())
+                    .find_map(|((text, _), card)| card.map(|card| (text, card)))
+                    .expect("a status card");
+                assert!(
+                    card.fields
+                        .iter()
+                        .any(|field| field.name == "Node" && field.value == "`forge`"),
+                    "{:?}",
+                    card.fields
+                );
+                assert!(said.contains("node forge, "), "{said}");
+            })
+        },
+    )
     .await;
 }
 

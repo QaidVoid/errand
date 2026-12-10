@@ -772,6 +772,7 @@ async fn with_models_and_plan<O, P>(
         delegate_base_url: None,
         now: Some(Arc::new(|| 1_000)),
         start_pacer: Arc::new(NoStartPacing),
+        node_name: None,
     }));
 
     let harness = Harness {
@@ -845,6 +846,7 @@ async fn with_paced_manager(
         delegate_base_url: None,
         now: Some(Arc::new(|| 1_000)),
         start_pacer: pacer,
+        node_name: None,
     }));
     let harness = Harness {
         manager,
@@ -2347,6 +2349,7 @@ async fn a_manager_without_a_deployment_id_sweeps_only_unlabelled_sandboxes() {
         delegate_base_url: None,
         now: Some(Arc::new(|| 1_000)),
         start_pacer: Arc::new(NoStartPacing),
+        node_name: None,
     });
 
     let swept = manager.sweep_orphans().await;

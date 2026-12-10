@@ -147,6 +147,7 @@ fn daemon(ops: Arc<FakeOps>) -> NodeDaemon {
         memory: None,
         host_command: None,
         log: silent(),
+        name: Arc::default(),
     })
 }
 
@@ -170,6 +171,7 @@ async fn attaching_announces_the_node_and_its_limits() {
         vec![Frame::Hello {
             version: FRAME_VERSION,
             applied_seq: BTreeMap::new(),
+            node: String::new(),
         }]
     );
 }
@@ -434,6 +436,7 @@ async fn behind(node: &NodeDaemon) -> u64 {
         .handle(Frame::Hello {
             version: FRAME_VERSION,
             applied_seq: BTreeMap::new(),
+            node: String::new(),
         })
         .await
         .expect("the frame is handled");
@@ -493,6 +496,7 @@ async fn a_heartbeat_reports_the_models_served_and_the_usage_read() {
         memory: None,
         host_command: None,
         log: silent(),
+        name: Arc::default(),
     });
     node.attach(BTreeMap::new());
 
@@ -500,6 +504,7 @@ async fn a_heartbeat_reports_the_models_served_and_the_usage_read() {
         .handle(Frame::Hello {
             version: FRAME_VERSION,
             applied_seq: BTreeMap::new(),
+            node: String::new(),
         })
         .await
         .expect("the frame is handled");
@@ -548,6 +553,7 @@ async fn a_refresh_models_frame_asks_the_providers_again() {
         memory: None,
         host_command: None,
         log: silent(),
+        name: Arc::default(),
     });
 
     let frames = node
@@ -569,6 +575,7 @@ async fn a_refresh_models_frame_asks_the_providers_again() {
         .handle(Frame::Hello {
             version: FRAME_VERSION,
             applied_seq: BTreeMap::new(),
+            node: String::new(),
         })
         .await
         .expect("the frame is handled");
@@ -583,6 +590,7 @@ async fn a_refresh_models_frame_asks_the_providers_again() {
         .handle(Frame::Hello {
             version: FRAME_VERSION,
             applied_seq: BTreeMap::new(),
+            node: String::new(),
         })
         .await
         .expect("the frame is handled");

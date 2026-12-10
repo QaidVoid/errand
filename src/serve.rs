@@ -70,7 +70,7 @@ use crate::log::{chained, now_ms};
 use crate::memory::handle::{HeadMemory, Memory};
 use crate::memory::store::MemoryStore;
 use crate::net::public_address::{LOOKUP_TIMEOUT, NoAddress, public_addresses};
-use crate::node::daemon::{Admission, NodeDaemon, NodeDaemonOptions, SessionOps};
+use crate::node::daemon::{Admission, NodeDaemon, NodeDaemonOptions, NodeName, SessionOps};
 use crate::node::protocol::Limits;
 use crate::node::runtime::{NodeThreads, SessionManagerOps};
 use crate::node::server as node_server;
@@ -2075,6 +2075,7 @@ async fn run(
     // A fleet remembers in one place, the head, so a node asks it rather
     // than keeping facts the other nodes would never see.
     let head_memory = (config.role == Role::Node).then(|| Arc::new(HeadMemory::default()));
+    let node_name = (config.role == Role::Node).then(NodeName::default);
     let session_memory = head_memory.as_ref().map_or_else(
         || Memory::Local(Arc::clone(&memory)),
         |head| Memory::Head(Arc::clone(head)),
@@ -2268,6 +2269,7 @@ async fn run(
         reply_in_channel,
         reply_with_file,
         memory: Some(session_memory),
+        node_name: node_name.clone(),
         power_off: Some(Arc::new(|| {
             Box::pin(power_off()) as Pin<Box<dyn Future<Output = Option<String>> + Send>>
         })),
@@ -2372,6 +2374,7 @@ async fn run(
             usage: keep_usage(&sources),
             refresh_models: Some(refresh_models),
             memory: head_memory.clone(),
+            name: node_name.clone().unwrap_or_default(),
             host_command: Some({
                 let daemon = Arc::clone(&daemon);
                 Arc::new(move |message: crate::node::protocol::Message| {

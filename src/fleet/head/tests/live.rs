@@ -241,6 +241,7 @@ fn serve_node(node_state: &str) -> Arc<ScriptedSessions> {
         memory: None,
         host_command: None,
         log: said(),
+        name: Arc::default(),
     }));
     let listener = socket::listen(node_state, &said()).expect("the node socket binds");
     tokio::spawn(node_server::serve(

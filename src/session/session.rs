@@ -581,6 +581,9 @@ pub struct SessionOptions {
     pub on_model_changed: Option<OnModelChanged>,
     /// Memory, or none when it is switched off.
     pub memory: Option<Memory>,
+    /// The node's name as its head configured it, on a fleet node, so a
+    /// session's status can say where it runs.
+    pub node_name: Option<crate::node::daemon::NodeName>,
     /// Fetches a file a message carried, or none when nothing can.
     pub fetch_attachment: Option<FetchAttachment>,
     /// Hosts an attachment may be fetched from, compared with the host parsed
@@ -1577,7 +1580,14 @@ impl Running {
     /// What this session runs on: its sandbox backend, and the versions of
     /// kage and errand.
     fn runtime(&self) -> crate::chat::render::Runtime {
+        let node = self
+            .options
+            .node_name
+            .as_ref()
+            .map(|name| name.lock().expect("the node name lock").clone())
+            .filter(|name| !name.is_empty());
         crate::chat::render::Runtime {
+            node,
             backend: self.options.config.sandbox.backend.to_string(),
             kage: self.client.as_ref().and_then(AgentClient::agent_version),
             errand: env!("ERRAND_VERSION").to_owned(),

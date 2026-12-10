@@ -217,6 +217,7 @@ fn frames() -> Vec<Frame> {
         Frame::Hello {
             version: FRAME_VERSION,
             applied_seq: BTreeMap::from([("thread".to_owned(), 7)]),
+            node: String::new(),
         },
         Frame::Heartbeat {
             version: FRAME_VERSION,
@@ -575,6 +576,7 @@ fn hello_carries_one_applied_sequence_per_session() {
     let frame = Frame::Hello {
         version: FRAME_VERSION,
         applied_seq: applied_seq.clone(),
+        node: String::new(),
     };
     let bytes = serde_json::to_string(&frame).expect("the frame serializes");
     let value: serde_json::Value = serde_json::from_str(&bytes).expect("the frame is JSON");

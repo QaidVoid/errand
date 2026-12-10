@@ -2120,7 +2120,8 @@ fn is_node_command(word: &str) -> bool {
 /// Opens a channel to a node and exchanges `Hello`s on it.
 ///
 /// The head names what it has applied for each thread on the node, so the
-/// node sends only what the head has not shown. A node that answers with
+/// node sends only what the head has not shown, and names the node as it is
+/// configured, so the node's sessions can say where they run. A node that answers with
 /// another frame version is refused with both versions named.
 ///
 /// The node's `Hello` must arrive within `limit`. A node that accepts the
@@ -2138,6 +2139,7 @@ async fn open(
         channel.writer.write(&Frame::Hello {
             version: FRAME_VERSION,
             applied_seq,
+            node: node.name.clone(),
         })?;
         Ok::<_, String>(channel)
     })

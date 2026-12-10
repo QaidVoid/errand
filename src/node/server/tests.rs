@@ -10,7 +10,9 @@ use tokio::sync::Notify;
 use super::handle;
 use crate::config::schema::EgressMode;
 use crate::log::{LogFields, Logger};
-use crate::node::daemon::{Admission, BoxFuture, NodeDaemon, NodeDaemonOptions, SessionOps};
+use crate::node::daemon::{
+    Admission, BoxFuture, NodeDaemon, NodeDaemonOptions, NodeName, SessionOps,
+};
 use crate::node::protocol::{
     EndCause, FRAME_VERSION, Frame, Limits, Message, Refusal, RejectReason, Spec,
 };
@@ -106,6 +108,10 @@ fn spec(provider: &str) -> Spec {
 }
 
 fn node(ops: Arc<FakeOps>) -> NodeDaemon {
+    named_node(ops, Arc::default())
+}
+
+fn named_node(ops: Arc<FakeOps>, name: NodeName) -> NodeDaemon {
     NodeDaemon::new(NodeDaemonOptions {
         node: "node-1".to_owned(),
         ops,
@@ -122,6 +128,7 @@ fn node(ops: Arc<FakeOps>) -> NodeDaemon {
         memory: None,
         host_command: None,
         log: silent(),
+        name,
     })
 }
 
@@ -144,6 +151,7 @@ impl Client {
             .write_frame(&Frame::Hello {
                 version: FRAME_VERSION,
                 applied_seq: BTreeMap::new(),
+                node: String::new(),
             })
             .expect("the Hello is written");
         let answer = self.link.read_frame().expect("the node answers its Hello");
@@ -327,6 +335,42 @@ async fn a_slow_start_does_not_hold_up_another_thread() {
 
 /// A head that speaks another frame version is told the node's version
 /// before the link closes, so it can name both.
+/// The name a head gives the node in its `Hello` is kept for the node's
+/// sessions, and a head that names nothing leaves the last name in place.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_name_a_head_gives_is_kept_for_the_sessions() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let state = dir.path().display().to_string();
+    let listener = listen(&state, &silent()).expect("the node socket binds");
+    let path = socket_path(&state);
+    let ops = Arc::new(FakeOps::default());
+    let name = NodeName::default();
+    let daemon = Arc::new(named_node(Arc::clone(&ops), Arc::clone(&name)));
+
+    for named in ["forge", ""] {
+        let path = path.clone();
+        let client = std::thread::spawn(move || {
+            let mut client = Client::open(&path);
+            client
+                .link
+                .write_frame(&Frame::Hello {
+                    version: FRAME_VERSION,
+                    applied_seq: BTreeMap::new(),
+                    node: named.to_owned(),
+                })
+                .expect("the Hello is written");
+            client
+                .link
+                .read_frame()
+                .expect("the node answers its Hello");
+        });
+        one_link(&listener, &daemon, &ops).await;
+        client.join().expect("the client finishes");
+
+        assert_eq!(*name.lock().expect("the name lock"), "forge");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_head_on_another_version_is_told_the_nodes() {
     let dir = tempfile::tempdir().expect("a temporary directory");
@@ -343,6 +387,7 @@ async fn a_head_on_another_version_is_told_the_nodes() {
             .write_frame(&Frame::Hello {
                 version: FRAME_VERSION + 1,
                 applied_seq: BTreeMap::new(),
+                node: String::new(),
             })
             .expect("the Hello is written");
         client.link.read_frame().expect("the node answers")
@@ -355,6 +400,7 @@ async fn a_head_on_another_version_is_told_the_nodes() {
         Frame::Hello {
             version: FRAME_VERSION,
             applied_seq: BTreeMap::new(),
+            node: String::new(),
         }
     );
 }

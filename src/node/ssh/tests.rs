@@ -230,6 +230,7 @@ fn a_started_link_reads_and_writes_frames() {
     let the_hello = Frame::Hello {
         version: FRAME_VERSION,
         applied_seq: std::collections::BTreeMap::new(),
+        node: String::new(),
     };
     let (process, written) = FakeProcess::new(std::slice::from_ref(&the_hello), "");
     let (mut reader, mut writer, _) = session(process, silent()).split();

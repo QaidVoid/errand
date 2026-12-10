@@ -381,6 +381,9 @@ pub struct DaemonOptions {
     pub reply_with_file: ReplyWithFile,
     /// Memory, or none when it is switched off.
     pub memory: Option<Memory>,
+    /// The node's name as its head configured it, on a fleet node, so a
+    /// session's status can say where it runs.
+    pub node_name: Option<crate::node::daemon::NodeName>,
     /// Powers the host off, or none when `!shutdown` is not offered.
     pub power_off: Option<PowerOff>,
     /// Says what is left of the provider window, or none when unmetered.
@@ -496,6 +499,7 @@ impl Daemon {
             provider429: options.provider429.clone(),
             operator_ids: options.operator_ids.clone(),
             memory: options.memory.clone(),
+            node_name: options.node_name.clone(),
             describe_images: options.describe_images.clone(),
             draw_image: options.draw_image.clone(),
             speak_text: options.speak_text.clone(),

@@ -112,8 +112,11 @@ stderr into its own log, never into the frame stream, and reaps the child
 when it exits.
 
 Each link opens with a `Hello` from the head naming what it has applied for
-each thread on the node, and the node answers with its own. A side that sees
-another frame version closes the link and logs both versions.
+each thread on the node, and the node answers with its own. The head's `Hello`
+also gives the name the node is configured under, and the node's sessions show
+it: `!status` in a thread and the card that opens a session both name the
+node the session runs on. A side that sees another frame version closes the
+link and logs both versions.
 
 ## Hardened link settings
 

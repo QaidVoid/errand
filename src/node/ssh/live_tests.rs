@@ -98,6 +98,7 @@ fn head_hello() -> Frame {
     Frame::Hello {
         version: FRAME_VERSION,
         applied_seq: std::collections::BTreeMap::new(),
+        node: String::new(),
     }
 }
 

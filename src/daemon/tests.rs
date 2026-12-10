@@ -708,6 +708,7 @@ async fn with_daemon(
                     chat.request_budget.clone()
                 }),
         )),
+        node_name: None,
     });
 
     let harness = Harness {

@@ -183,9 +183,10 @@ async fn handle(
     };
     let mut received = read_frames(reading);
     let sink = SocketSink::new(writing, log.clone());
-    let Some(applied) = greet(received.recv().await, &sink, &log) else {
+    let Some((applied, named)) = greet(received.recv().await, &sink, &log) else {
         return;
     };
+    daemon.name(named);
     let (initial, queues, generation) = daemon.attach(applied.clone());
     for frame in initial {
         if let Err(error) = sink.write(&frame) {
@@ -303,6 +304,7 @@ fn link_memory(daemon: &NodeDaemon, generation: u64, sink: &SocketSink) {
 
 /// Reads the head's `Hello`, answering a version mismatch with the node's own.
 ///
+/// Returns what the head applied and the name it configured this node under.
 /// A head that speaks another frame version is told this node's version
 /// before the link closes, and both versions are logged, so neither side is
 /// left guessing why the link ended.
@@ -310,12 +312,13 @@ fn greet(
     first: Option<Result<Frame, String>>,
     sink: &SocketSink,
     log: &Logger,
-) -> Option<BTreeMap<String, u64>> {
+) -> Option<(BTreeMap<String, u64>, String)> {
     match first? {
         Ok(Frame::Hello {
             version,
             applied_seq,
-        }) if version == FRAME_VERSION => Some(applied_seq),
+            node,
+        }) if version == FRAME_VERSION => Some((applied_seq, node)),
         Ok(Frame::Hello { version, .. }) => {
             log.error(
                 "the head speaks another frame version; upgrade the older side",
@@ -327,6 +330,7 @@ fn greet(
             let _ = sink.write(&Frame::Hello {
                 version: FRAME_VERSION,
                 applied_seq: BTreeMap::new(),
+                node: String::new(),
             });
             None
         }

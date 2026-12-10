@@ -179,9 +179,17 @@ pub struct NodeDaemonOptions {
     pub memory: Option<Arc<HeadMemory>>,
     /// Runs a command the head forwards, one that acts on this node.
     pub host_command: Option<HostCommand>,
+    /// Where the name the head gives this node is kept for its sessions.
+    pub name: NodeName,
     /// Where the daemon reports link and session transitions.
     pub log: Logger,
 }
+
+/// The name the head configured this node under, as its last `Hello` said.
+///
+/// Empty until a head has named the node. The sessions share it, so a
+/// session's status can say which node it runs on.
+pub type NodeName = Arc<Mutex<String>>;
 
 /// Runs a command that acts on the node itself, such as `!gc` or `!drain`,
 /// for someone the head has already allowed it.
@@ -227,6 +235,14 @@ impl NodeDaemon {
             }),
             writer: Mutex::new(None),
             refresh_report: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Keeps the name a head configured this node under. A head that names
+    /// nothing leaves the last name in place.
+    pub fn name(&self, name: String) {
+        if !name.is_empty() {
+            *self.options.name.lock().expect("the node name lock") = name;
         }
     }
 
@@ -545,6 +561,7 @@ impl NodeDaemon {
         Frame::Hello {
             version: FRAME_VERSION,
             applied_seq: applied_seq.clone(),
+            node: String::new(),
         }
     }
 

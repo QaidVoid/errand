@@ -532,10 +532,13 @@ pub fn turn_card(
     }
 }
 
-/// What a session runs on: the sandbox backend, and the versions of kage and
-/// errand, each with the commit it was built from when that is known.
+/// What a session runs on: the fleet node when there is one, the sandbox
+/// backend, and the versions of kage and errand, each with the commit it was
+/// built from when that is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Runtime {
+    /// The fleet node the session runs on, as its head named it.
+    pub node: Option<String>,
     /// The sandbox backend, as the configuration names it.
     pub backend: String,
     /// The version kage named in the handshake, when it named one.
@@ -547,8 +550,13 @@ pub struct Runtime {
 impl Runtime {
     /// The same facts as one line, for a surface without cards.
     pub fn line(&self) -> String {
+        let on = self
+            .node
+            .as_ref()
+            .map(|node| format!("node {node}, "))
+            .unwrap_or_default();
         format!(
-            "{} sandbox, kage {}, errand {}",
+            "{on}{} sandbox, kage {}, errand {}",
             self.backend,
             self.kage.as_deref().unwrap_or("of unknown version"),
             self.errand
@@ -557,21 +565,23 @@ impl Runtime {
 
     /// The same facts as cells that share a row.
     pub fn fields(&self) -> Vec<CardField> {
-        [
-            ("Sandbox", self.backend.clone()),
-            (
-                "kage",
-                self.kage.clone().unwrap_or_else(|| "unknown".to_owned()),
-            ),
-            ("errand", self.errand.clone()),
-        ]
-        .into_iter()
-        .map(|(name, value)| CardField {
-            name: name.to_owned(),
-            value: format!("`{value}`"),
-            inline: true,
-        })
-        .collect()
+        self.node
+            .iter()
+            .map(|node| ("Node", node.clone()))
+            .chain([
+                ("Sandbox", self.backend.clone()),
+                (
+                    "kage",
+                    self.kage.clone().unwrap_or_else(|| "unknown".to_owned()),
+                ),
+                ("errand", self.errand.clone()),
+            ])
+            .map(|(name, value)| CardField {
+                name: name.to_owned(),
+                value: format!("`{value}`"),
+                inline: true,
+            })
+            .collect()
     }
 }
 
