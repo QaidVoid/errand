@@ -119,6 +119,8 @@ fn node(ops: Arc<FakeOps>) -> NodeDaemon {
         catalog: crate::provider::discover::Catalog::default(),
         usage: Arc::default(),
         refresh_models: None,
+        memory: None,
+        host_command: None,
         log: silent(),
     })
 }

@@ -11,13 +11,13 @@
 //! here can fail a turn.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use serde_json::Value;
 
 use crate::agent::requests::RECALL_DIR;
 use crate::log::{LogValue, Logger, fields};
-use crate::memory::store::{Fact, MemoryStore, Scope};
+use crate::memory::handle::Memory;
+use crate::memory::store::{Fact, Scope};
 use crate::sandbox::paths;
 
 /// How many facts one recall returns, per subject, at most.
@@ -31,7 +31,7 @@ const RECALL_LIMIT: i64 = 30;
 /// memory the session was started under.
 pub struct Recalling {
     directory: PathBuf,
-    memory: Arc<MemoryStore>,
+    memory: Memory,
     owner_id: String,
     project: String,
     log: Logger,
@@ -41,7 +41,7 @@ impl Recalling {
     /// Watches one session's recall directory against `memory`.
     pub fn new(
         state_dir: &Path,
-        memory: Arc<MemoryStore>,
+        memory: Memory,
         owner_id: String,
         project: String,
         log: Logger,
@@ -60,7 +60,7 @@ impl Recalling {
     /// Refuses when the directory is a link. A session can replace it, and
     /// answering through one would read, unlink and create beside whatever
     /// it names.
-    pub fn sweep(&self) {
+    pub async fn sweep(&self) {
         let Ok(meta) = std::fs::symlink_metadata(&self.directory) else {
             // No directory yet, which is every session that has not recalled.
             return;
@@ -84,11 +84,11 @@ impl Recalling {
         names.sort();
 
         for name in names {
-            self.answer(&name);
+            self.answer(&name).await;
         }
     }
 
-    fn answer(&self, name: &str) {
+    async fn answer(&self, name: &str) {
         let id = name.strip_suffix(".request").unwrap_or(name).to_owned();
         let path = self.directory.join(name);
 
@@ -110,7 +110,14 @@ impl Recalling {
             return;
         };
 
-        let found = self.look_up(&query);
+        let found = match self.look_up(&query).await {
+            Ok(found) => found,
+            Err(error) => {
+                self.warn("a recall could not reach the memory", &error);
+                self.write(&id, &format!("the memory could not be searched: {error}"));
+                return;
+            }
+        };
         self.write(&id, &render(&query, &found));
         self.log.info(
             "answered a recall",
@@ -122,17 +129,17 @@ impl Recalling {
     }
 
     /// The project's matches first, then the owner's, newest within each.
-    fn look_up(&self, query: &str) -> Vec<Fact> {
+    async fn look_up(&self, query: &str) -> Result<Vec<Fact>, String> {
         let mut found = self
             .memory
             .search(Scope::Project, &self.project, query, RECALL_LIMIT)
-            .unwrap_or_default();
+            .await?;
         found.extend(
             self.memory
                 .search(Scope::User, &self.owner_id, query, RECALL_LIMIT)
-                .unwrap_or_default(),
+                .await?,
         );
-        found
+        Ok(found)
     }
 
     /// Writes the answer where the agent is waiting for it.

@@ -19,6 +19,7 @@ use crate::config::schema::Config;
 use crate::config::schema::SandboxBackend;
 use crate::config::validate::validate_config;
 use crate::log::{LogFields, Logger};
+use crate::memory::handle::Memory;
 use crate::memory::store::MemoryStore;
 use crate::provider::discover::Catalog;
 use crate::provider::models::AvailableModel;
@@ -758,7 +759,9 @@ async fn with_models_and_plan<O, P>(
         provider429: crate::provider::usage::Provider429Counter::default(),
         operator_ids: None,
         memory: remembering.then(|| {
-            Arc::new(MemoryStore::open(root.path().join("memory.db")).expect("the store opens"))
+            Memory::Local(Arc::new(
+                MemoryStore::open(root.path().join("memory.db")).expect("the store opens"),
+            ))
         }),
         describe_images: None,
         draw_image: None,

@@ -23,6 +23,7 @@ use crate::config::schema::{EgressMode, FleetConfig, NodeConfig};
 use crate::fleet::head::{Head, HeadOptions};
 use crate::fleet::placement::Placer;
 use crate::fleet::registry::NodeRegistry;
+use crate::memory::store::MemoryStore;
 use crate::node::daemon::{Admission, BoxFuture, NodeDaemon, NodeDaemonOptions, SessionOps};
 use crate::node::protocol::{EndCause, Limits, Message, Refusal, Spec};
 use crate::node::server as node_server;
@@ -213,6 +214,8 @@ fn head(
         redial_first: Duration::from_millis(200),
         link_timeout: Duration::from_secs(10),
         heartbeat_every: Duration::from_secs(1),
+        memory: Arc::new(MemoryStore::open(":memory:").expect("a memory store")),
+        command_timeout: Duration::from_secs(5),
         log: said(),
     })
 }
@@ -234,6 +237,8 @@ fn serve_node(node_state: &str) -> Arc<ScriptedSessions> {
         catalog: crate::provider::discover::Catalog::default(),
         usage: Arc::default(),
         refresh_models: None,
+        memory: None,
+        host_command: None,
         log: said(),
     }));
     let listener = socket::listen(node_state, &said()).expect("the node socket binds");

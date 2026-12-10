@@ -210,8 +210,26 @@ heartbeat carries the models the node serves and each provider's usage window
 as the node last read it. `!model` lists every model some node serves,
 `!usage` shows one window per provider, `!status` shows each configured node's
 state and load, and `!help` answers as it does anywhere. A command that acts
-on a node's host, such as `!gc`, is refused in the channel with a pointer to a
-session thread, where the node that runs the session answers it.
+on a node's host names the node, as `!gc forge`, `!drain anvil`, `!undrain
+anvil`, `!restart anvil now` or `!shutdown anvil`. The head checks the person
+against its own configuration, `chat.operatorUserIds` for the first four and
+`shutdown.allowedUserIds` for `!shutdown`, and relays the command to that node
+without the name. A node keeps no chat configuration, so it trusts the head
+that reached it over the authenticated link and answers; the head posts the
+answer under the node's name. Typed in a session's thread, the same command
+needs no name and goes to the node running that session. `!facts` and
+`!forget` are answered by the head from the fleet's memory, described below.
+
+## Memory
+
+The fleet keeps one memory, on the head, in `memory.db` under the head's
+`stateDir`. A node keeps none of its own: every read and write a session makes,
+from the facts given to the agent at launch to a `recall` and a `!facts` in a
+thread, is asked of the head over the node's link, so a fact learned on one
+node is known on every other. A node with no link to the head cannot reach
+memory. A session then starts without the remembered block, a `recall` says
+the memory could not be searched, and notes the agent wrote stay in its notes
+files to be stored after a later turn. Each of these is logged on the node.
 
 ## Fleet status
 

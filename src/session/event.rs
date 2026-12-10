@@ -404,7 +404,8 @@ impl Card {
 /// Most answers are words; a listing of things, which is the same words every
 /// time, is a card. A surface that has no cards takes [`Answer::words`] and
 /// shows what it would have shown anyway.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Answer {
     /// Plain words.
     Text(String),

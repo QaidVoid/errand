@@ -23,6 +23,7 @@ use crate::config::schema::Role;
 use crate::config::schema::SandboxBackend;
 use crate::config::validate::validate_config;
 use crate::log::{LogFields, LogLevel, Logger};
+use crate::memory::handle::Memory;
 use crate::memory::store::{MemoryStore, Scope};
 use crate::provider::discover::Catalog;
 use crate::provider::images::{Drawn, Endpoint as ImageEndpoint};
@@ -686,7 +687,7 @@ async fn with_daemon(
         draw_image: case.draw_image.clone(),
         speak_text: case.speak_text.clone(),
         fetch_linked: None,
-        memory: case.memory.clone(),
+        memory: case.memory.clone().map(Memory::Local),
         power_off: case.power_off.clone(),
         describe_usage: case.describe_usage.clone(),
         refresh_models: case.refresh_models.clone(),

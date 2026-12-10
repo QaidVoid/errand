@@ -208,6 +208,7 @@ async fn handle(
     }
     let (additions, mut added) = mpsc::unbounded_channel();
     daemon.set_writer(generation, additions);
+    link_memory(&daemon, generation, &sink);
     let mut writer_sink = Tracked {
         sink: sink.clone(),
         daemon: Arc::clone(&daemon),
@@ -241,28 +242,63 @@ async fn handle(
                     }
                     None => break,
                 };
-                let Some(thread) = thread_of(&frame) else {
-                    answer(&daemon, frame, &sink, &log).await;
-                    continue;
-                };
-                let thread = thread.to_owned();
-                let thread_worker = workers
-                    .entry(thread.clone())
-                    .or_insert_with(|| worker(Arc::clone(&daemon), sink.clone(), log.clone()));
-                if let Err(unsent) = thread_worker.send(frame) {
-                    log.error(
-                        "a thread's frame worker had stopped; starting another",
-                        &fields([("thread", LogValue::from(thread.as_str()))]),
-                    );
-                    let fresh = worker(Arc::clone(&daemon), sink.clone(), log.clone());
-                    let _ = fresh.send(unsent.0);
-                    *thread_worker = fresh;
-                }
+                dispatch(frame, &daemon, &sink, &log, &mut workers).await;
             }
         }
     }
     daemon.clear_writer(generation);
     writer_task.abort();
+}
+
+/// Hands one frame from the head to whatever handles it.
+///
+/// A thread's frames go to that thread's worker, in order. A command can take
+/// minutes, as `!gc` does, so it runs beside the link rather than holding the
+/// heartbeats. Anything else is answered here.
+async fn dispatch(
+    frame: Frame,
+    daemon: &Arc<NodeDaemon>,
+    sink: &SocketSink,
+    log: &Logger,
+    workers: &mut BTreeMap<String, mpsc::UnboundedSender<Frame>>,
+) {
+    if matches!(frame, Frame::Command { .. }) {
+        let (daemon, sink, log) = (Arc::clone(daemon), sink.clone(), log.clone());
+        tokio::spawn(async move { answer(&daemon, frame, &sink, &log).await });
+        return;
+    }
+    let Some(thread) = thread_of(&frame) else {
+        answer(daemon, frame, sink, log).await;
+        return;
+    };
+    let thread = thread.to_owned();
+    let thread_worker = workers
+        .entry(thread.clone())
+        .or_insert_with(|| worker(Arc::clone(daemon), sink.clone(), log.clone()));
+    if let Err(unsent) = thread_worker.send(frame) {
+        log.error(
+            "a thread's frame worker had stopped; starting another",
+            &fields([("thread", LogValue::from(thread.as_str()))]),
+        );
+        let fresh = worker(Arc::clone(daemon), sink.clone(), log.clone());
+        let _ = fresh.send(unsent.0);
+        *thread_worker = fresh;
+    }
+}
+
+/// Asks the head about memory through this link while it lasts.
+fn link_memory(daemon: &NodeDaemon, generation: u64, sink: &SocketSink) {
+    let asking = sink.clone();
+    daemon.link_memory(
+        generation,
+        Box::new(move |nonce, ask| {
+            asking.write(&Frame::Recall {
+                version: FRAME_VERSION,
+                nonce,
+                ask,
+            })
+        }),
+    );
 }
 
 /// Reads the head's `Hello`, answering a version mismatch with the node's own.

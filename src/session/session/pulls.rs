@@ -18,27 +18,30 @@ use crate::session::record::{prepare_record_dir, record_dir};
 
 impl Running {
     /// Who a pull request from this session is on behalf of.
-    pub(super) fn requested_by(&self) -> String {
+    pub(super) async fn requested_by(&self) -> String {
         if let Some(asked) = self.who_asked()
             && asked.id != self.options.owner_id
         {
             return self
                 .display_name_of(&asked.id)
+                .await
                 .or_else(|| asked.name.clone())
                 .unwrap_or(asked.id);
         }
         self.display_name_of(&self.options.owner_id)
+            .await
             .or_else(|| self.options.owner_name.clone())
             .unwrap_or_else(|| self.options.owner_id.clone())
     }
 
-    pub(super) fn display_name_of(&self, user_id: &str) -> Option<String> {
-        self.options
-            .memory
-            .as_ref()?
-            .display_name(user_id)
-            .ok()
-            .flatten()
+    pub(super) async fn display_name_of(&self, user_id: &str) -> Option<String> {
+        match self.options.memory.as_ref()?.display_name(user_id).await {
+            Ok(name) => name,
+            Err(error) => {
+                self.memory_failed("a name could not be read from memory", &error);
+                None
+            }
+        }
     }
 
     /// Whoever asked for a pull request, which is not always whose session it
@@ -196,7 +199,7 @@ impl Running {
             project_path: self.options.project.path.clone(),
             repository: repository.map(str::to_owned),
             title: title.to_owned(),
-            requested_by: self.requested_by(),
+            requested_by: self.requested_by().await,
             links: self.session_links(),
         })
         .await

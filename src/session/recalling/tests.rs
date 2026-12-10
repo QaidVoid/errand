@@ -5,6 +5,7 @@ use std::sync::Arc;
 use super::{Recalling, render};
 use crate::agent::requests::RECALL_DIR;
 use crate::log::Logger;
+use crate::memory::handle::Memory;
 use crate::memory::store::{Fact, MemoryStore, Scope};
 
 fn silent() -> Logger {
@@ -38,20 +39,20 @@ fn write_request(dir: &std::path::Path, id: &str, query: &str) {
 }
 
 /// A query on disk is answered with the matches on disk, the request removed.
-#[test]
-fn a_query_is_answered_from_the_store() {
+#[tokio::test]
+async fn a_query_is_answered_from_the_store() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let memory = seeded(dir.path());
     write_request(dir.path(), "r1", "cloudflare");
 
     let recalling = Recalling::new(
         dir.path(),
-        memory,
+        Memory::Local(memory),
         "owner".to_owned(),
         "demo".to_owned(),
         silent(),
     );
-    recalling.sweep();
+    recalling.sweep().await;
 
     let answer =
         std::fs::read_to_string(dir.path().join(RECALL_DIR).join("r1.answer")).expect("answered");
@@ -63,20 +64,21 @@ fn a_query_is_answered_from_the_store() {
 
 /// A query that matches nothing says so, rather than leaving a blank the agent
 /// would read as a failure.
-#[test]
-fn a_query_that_matches_nothing_says_so() {
+#[tokio::test]
+async fn a_query_that_matches_nothing_says_so() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let memory = seeded(dir.path());
     write_request(dir.path(), "r2", "kubernetes");
 
     Recalling::new(
         dir.path(),
-        memory,
+        Memory::Local(memory),
         "owner".to_owned(),
         "demo".to_owned(),
         silent(),
     )
-    .sweep();
+    .sweep()
+    .await;
 
     let answer =
         std::fs::read_to_string(dir.path().join(RECALL_DIR).join("r2.answer")).expect("answered");
@@ -84,20 +86,21 @@ fn a_query_that_matches_nothing_says_so() {
 }
 
 /// The owner's own facts are reachable too, not only the project's.
-#[test]
-fn a_recall_reaches_the_owners_facts() {
+#[tokio::test]
+async fn a_recall_reaches_the_owners_facts() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let memory = seeded(dir.path());
     write_request(dir.path(), "r3", "jj");
 
     Recalling::new(
         dir.path(),
-        memory,
+        Memory::Local(memory),
         "owner".to_owned(),
         "demo".to_owned(),
         silent(),
     )
-    .sweep();
+    .sweep()
+    .await;
 
     let answer =
         std::fs::read_to_string(dir.path().join(RECALL_DIR).join("r3.answer")).expect("answered");
@@ -119,8 +122,8 @@ fn the_answer_names_what_was_asked() {
 
 /// A link at the temporary answer name redirects nothing: the answer is not
 /// written, and the link's target keeps what it had.
-#[test]
-fn a_link_at_the_answer_name_is_not_followed() {
+#[tokio::test]
+async fn a_link_at_the_answer_name_is_not_followed() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let memory = seeded(dir.path());
     write_request(dir.path(), "r4", "cloudflare");
@@ -134,12 +137,13 @@ fn a_link_at_the_answer_name_is_not_followed() {
 
     Recalling::new(
         dir.path(),
-        memory,
+        Memory::Local(memory),
         "owner".to_owned(),
         "demo".to_owned(),
         silent(),
     )
-    .sweep();
+    .sweep()
+    .await;
 
     assert_eq!(
         std::fs::read_to_string(&target).expect("read back"),
@@ -150,8 +154,8 @@ fn a_link_at_the_answer_name_is_not_followed() {
 
 /// A link in place of the exchange directory is refused: answering through
 /// one would read, unlink and create beside whatever it names.
-#[test]
-fn a_link_in_place_of_the_directory_is_refused() {
+#[tokio::test]
+async fn a_link_in_place_of_the_directory_is_refused() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let elsewhere = tempfile::tempdir().expect("another temp dir");
     std::fs::write(
@@ -163,12 +167,13 @@ fn a_link_in_place_of_the_directory_is_refused() {
 
     Recalling::new(
         dir.path(),
-        seeded(dir.path()),
+        Memory::Local(seeded(dir.path())),
         "owner".to_owned(),
         "demo".to_owned(),
         silent(),
     )
-    .sweep();
+    .sweep()
+    .await;
 
     assert!(elsewhere.path().join("r5.request").exists());
     assert!(!elsewhere.path().join("r5.answer").exists());

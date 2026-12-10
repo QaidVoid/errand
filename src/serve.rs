@@ -51,7 +51,8 @@ use crate::daemon::maintenance::Restarter;
 use crate::daemon::{Daemon, DaemonOptions, RefreshModels, ReplyInChannel, ReplyWithFile};
 use crate::daemon::{create_sandbox, probe_sandbox};
 use crate::fleet::head::{
-    HEARTBEAT_EVERY, Head, HeadOptions, LINK_TIMEOUT, REDIAL_FIRST, START_ANSWER_TIMEOUT,
+    COMMAND_ANSWER_TIMEOUT, HEARTBEAT_EVERY, Head, HeadOptions, LINK_TIMEOUT, REDIAL_FIRST,
+    START_ANSWER_TIMEOUT,
 };
 use crate::fleet::placement::Placer;
 use crate::fleet::registry::{HeadCounters, NodeRegistry};
@@ -66,6 +67,7 @@ use crate::lock::DaemonLock;
 use crate::lock::acquire_lock;
 use crate::log::{LogValue, Logger, fields};
 use crate::log::{chained, now_ms};
+use crate::memory::handle::{HeadMemory, Memory};
 use crate::memory::store::MemoryStore;
 use crate::net::public_address::{LOOKUP_TIMEOUT, NoAddress, public_addresses};
 use crate::node::daemon::{Admission, NodeDaemon, NodeDaemonOptions, SessionOps};
@@ -1630,6 +1632,17 @@ async fn run_head(
         ),
         None => (config.agent.provider.clone(), String::new()),
     };
+    let head_memory =
+        match MemoryStore::open(std::path::Path::new(&config.state_dir).join(MEMORY_FILENAME)) {
+            Ok(store) => Arc::new(store),
+            Err(error) => {
+                log.error(
+                    "the fleet's memory store could not be opened",
+                    &fields([("detail", LogValue::from(error.to_string()))]),
+                );
+                return Exit::Refused;
+            }
+        };
     let head = Arc::new(Head::new(HeadOptions {
         config: live.clone(),
         placer: Arc::new(Placer::new(config.fleet.as_ref())),
@@ -1643,6 +1656,8 @@ async fn run_head(
         redial_first: REDIAL_FIRST,
         link_timeout: LINK_TIMEOUT,
         heartbeat_every: HEARTBEAT_EVERY,
+        memory: head_memory,
+        command_timeout: COMMAND_ANSWER_TIMEOUT,
         log: log.clone(),
     }));
     head.resume();
@@ -2056,6 +2071,13 @@ async fn run(
         MemoryStore::open(std::path::Path::new(&config.state_dir).join(MEMORY_FILENAME))
             .expect("the memory store opens"),
     );
+    // A fleet remembers in one place, the head, so a node asks it rather
+    // than keeping facts the other nodes would never see.
+    let head_memory = (config.role == Role::Node).then(|| Arc::new(HeadMemory::default()));
+    let session_memory = head_memory.as_ref().map_or_else(
+        || Memory::Local(Arc::clone(&memory)),
+        |head| Memory::Head(Arc::clone(head)),
+    );
 
     // Every provider this host can ask about, because somebody deciding what
     // to start wants to know which one has room.
@@ -2244,7 +2266,7 @@ async fn run(
         log: log.clone(),
         reply_in_channel,
         reply_with_file,
-        memory: Some(Arc::clone(&memory)),
+        memory: Some(session_memory),
         power_off: Some(Arc::new(|| {
             Box::pin(power_off()) as Pin<Box<dyn Future<Output = Option<String>> + Send>>
         })),
@@ -2348,6 +2370,26 @@ async fn run(
             catalog: catalog.clone(),
             usage: keep_usage(&sources),
             refresh_models: Some(refresh_models),
+            memory: head_memory.clone(),
+            host_command: Some({
+                let daemon = Arc::clone(&daemon);
+                Arc::new(move |message: crate::node::protocol::Message| {
+                    let daemon = Arc::clone(&daemon);
+                    Box::pin(async move {
+                        daemon
+                            .answer_for_head(IncomingMessage {
+                                id: message.id,
+                                author_id: message.author_id,
+                                channel_id: String::new(),
+                                author_name: message.author_name,
+                                content: message.content,
+                                attachments: Vec::new(),
+                                from_interface: false,
+                            })
+                            .await
+                    }) as crate::node::daemon::BoxFuture<'static, Answer>
+                })
+            }),
             log: log.clone(),
         }));
         let listener = match socket::listen(&config.state_dir, log) {

@@ -16,8 +16,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::memory::handle::{MemoryAnswer, MemoryAsk};
 use crate::provider::discover::ProviderRefresh;
-use crate::session::event::SessionEvent;
+use crate::session::event::{Answer, SessionEvent};
 
 /// The version written into every new frame.
 pub const FRAME_VERSION: u8 = 1;
@@ -432,6 +433,49 @@ pub enum Frame {
         seq: u64,
         /// What the session reported.
         event: SessionEvent,
+    },
+    /// Asks the head to read or write the fleet's memory.
+    ///
+    /// The fleet keeps one store, on the head, so a fact one node learns is
+    /// known to every other. Facts are what people told the agent about
+    /// themselves and their projects, which is session data like an event's.
+    Recall {
+        /// The format version of this frame.
+        version: u8,
+        /// Names this ask, so the answer can be matched to it.
+        nonce: u64,
+        /// What to read or write.
+        ask: MemoryAsk,
+    },
+    /// Answers a node's [`Frame::Recall`].
+    Recalled {
+        /// The format version of this frame.
+        version: u8,
+        /// The nonce of the ask this answers.
+        nonce: u64,
+        /// What the store said.
+        answer: MemoryAnswer,
+    },
+    /// Asks a node to run a command that acts on the node itself.
+    ///
+    /// The head has already decided the person may: a node keeps no chat
+    /// configuration, so it has no list of operators to check against.
+    Command {
+        /// The format version of this frame.
+        version: u8,
+        /// Names this ask, so the answer can be matched to it.
+        nonce: u64,
+        /// The command, as it was typed but for the node's name.
+        message: Message,
+    },
+    /// Answers a [`Frame::Command`].
+    Answered {
+        /// The format version of this frame.
+        version: u8,
+        /// The nonce of the command this answers.
+        nonce: u64,
+        /// What the node said.
+        answer: Answer,
     },
     /// Tells the other side that the link is closing.
     Shutdown {

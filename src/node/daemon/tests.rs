@@ -10,8 +10,10 @@ use super::{
 use crate::config::schema::EgressMode;
 use crate::daemon::RefreshModels;
 use crate::log::{LogFields, Logger};
+use crate::memory::handle::{HeadMemory, Memory, MemoryAnswer};
 use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, Limits};
 use crate::provider::usage::Provider429Counter;
+use crate::session::event::Answer;
 use crate::session::event_log::EventRecord;
 use crate::session::link_view::LinkQueue;
 
@@ -142,6 +144,8 @@ fn daemon(ops: Arc<FakeOps>) -> NodeDaemon {
         catalog: crate::provider::discover::Catalog::default(),
         usage: Arc::default(),
         refresh_models: None,
+        memory: None,
+        host_command: None,
         log: silent(),
     })
 }
@@ -486,6 +490,8 @@ async fn a_heartbeat_reports_the_models_served_and_the_usage_read() {
         catalog,
         usage: Arc::new(std::sync::Mutex::new(vec![window.clone()])),
         refresh_models: None,
+        memory: None,
+        host_command: None,
         log: silent(),
     });
     node.attach(BTreeMap::new());
@@ -539,6 +545,8 @@ async fn a_refresh_models_frame_asks_the_providers_again() {
         catalog: crate::provider::discover::Catalog::default(),
         usage: Arc::default(),
         refresh_models: Some(refresh_models),
+        memory: None,
+        host_command: None,
         log: silent(),
     });
 
@@ -582,4 +590,90 @@ async fn a_refresh_models_frame_asks_the_providers_again() {
         panic!("a heartbeat answers a hello: {answer:?}");
     };
     assert!(refresh.is_none(), "the report is sent once");
+}
+
+/// A command the head relays runs on this node and is answered under the
+/// nonce it came with.
+#[tokio::test]
+async fn a_relayed_command_is_run_and_answered() {
+    let ran: Arc<Mutex<Vec<String>>> = Arc::default();
+    let into = Arc::clone(&ran);
+    let mut options = daemon(Arc::new(FakeOps::default())).options;
+    options.host_command = Some(Arc::new(move |message: crate::node::protocol::Message| {
+        into.lock().expect("ran").push(message.content);
+        Box::pin(async { Answer::Text("collected".to_owned()) })
+    }));
+    let node = NodeDaemon::new(options);
+
+    let answered = node
+        .handle(Frame::Command {
+            version: FRAME_VERSION,
+            nonce: 9,
+            message: crate::node::protocol::Message {
+                id: "m1".to_owned(),
+                author_id: "u1".to_owned(),
+                author_name: None,
+                content: "!gc".to_owned(),
+                attachments: Vec::new(),
+            },
+        })
+        .await
+        .expect("the command is handled");
+
+    assert_eq!(*ran.lock().expect("ran"), vec!["!gc".to_owned()]);
+    assert_eq!(
+        answered,
+        vec![Frame::Answered {
+            version: FRAME_VERSION,
+            nonce: 9,
+            answer: Answer::Text("collected".to_owned()),
+        }]
+    );
+}
+
+/// The head's answer about memory reaches the session that asked, and a
+/// closed link fails asks made through it.
+#[tokio::test]
+async fn memory_is_asked_of_the_head_over_the_current_link() {
+    let head = Arc::new(HeadMemory::default());
+    let mut options = daemon(Arc::new(FakeOps::default())).options;
+    options.memory = Some(Arc::clone(&head));
+    let node = Arc::new(NodeDaemon::new(options));
+    let (_, _, generation) = node.attach(BTreeMap::new());
+
+    let sent: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let into = Arc::clone(&sent);
+    node.link_memory(
+        generation,
+        Box::new(move |nonce, _| {
+            into.lock().expect("sent").push(nonce);
+            Ok(())
+        }),
+    );
+    let memory = Memory::Head(Arc::clone(&head));
+    let asking = tokio::spawn(async move { memory.display_name("u1").await });
+    let nonce = loop {
+        if let Some(nonce) = sent.lock().expect("sent").first() {
+            break *nonce;
+        }
+        tokio::task::yield_now().await;
+    };
+    node.handle(Frame::Recalled {
+        version: FRAME_VERSION,
+        nonce,
+        answer: MemoryAnswer::Name(Some("Ajam".to_owned())),
+    })
+    .await
+    .expect("the answer is handled");
+    assert_eq!(
+        asking.await.expect("the ask ran"),
+        Ok(Some("Ajam".to_owned()))
+    );
+
+    node.clear_writer(generation);
+    let failed = Memory::Head(head)
+        .display_name("u1")
+        .await
+        .expect_err("the link is gone");
+    assert!(failed.contains("no head is linked"), "{failed}");
 }

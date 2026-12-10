@@ -16,6 +16,8 @@ use crate::daemon::SlashCommand;
 use crate::fleet::placement::{Channel, ConfiguredNode, Dial, FrameReader, FrameWriter, Placer};
 use crate::fleet::registry::NodeRegistry;
 use crate::log::{LogFields, Logger};
+use crate::memory::handle::{MemoryAnswer, MemoryAsk};
+use crate::memory::store::{MemoryStore, Scope};
 use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, ModelsRefresh, RejectReason};
 use crate::provider::discover::{ProviderRefresh, ProviderRefreshResult};
 use crate::session::event::{Answer, Card, CardColor, EndReason, SessionEvent};
@@ -462,6 +464,8 @@ fn harness_over(
         redial_first: Duration::from_millis(10),
         link_timeout: Duration::from_millis(200),
         heartbeat_every: Duration::from_millis(20),
+        memory: Arc::new(MemoryStore::open(":memory:").expect("a memory store")),
+        command_timeout: Duration::from_secs(5),
         log: silent(),
     });
     Harness {
@@ -1453,7 +1457,7 @@ async fn channel_commands_are_answered_from_node_reports() {
     assert!(status.contains("build-2: not heard from yet"), "{status}");
     let help = harness.head.run_command(&channel("!help")).await;
     assert!(!help.is_empty());
-    let other = harness.head.run_command(&channel("!gc")).await;
+    let other = harness.head.run_command(&channel("!stop")).await;
     assert!(other.contains("inside a session thread"), "{other}");
     assert_eq!(
         starts(&harness.nodes.received("build-2")),
@@ -1994,3 +1998,187 @@ async fn a_fleet_with_no_nodes_refuses_a_start() {
 }
 
 mod live;
+
+/// A command that acts on a node is relayed to the node it names, without
+/// the name, and the node's answer comes back labelled with it.
+#[tokio::test]
+async fn a_node_command_reaches_the_node_it_names() {
+    let fleet = fleet(&[("build-1", 2), ("build-2", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+
+    let answering = async {
+        let nonce = loop {
+            let relayed =
+                harness
+                    .nodes
+                    .received("build-2")
+                    .into_iter()
+                    .find_map(|frame| match frame {
+                        Frame::Command { nonce, message, .. } => Some((nonce, message.content)),
+                        _ => None,
+                    });
+            if let Some((nonce, content)) = relayed {
+                assert_eq!(content, "!gc status");
+                break nonce;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        harness.nodes.push(
+            "build-2",
+            Frame::Answered {
+                version: FRAME_VERSION,
+                nonce,
+                answer: Answer::Text("nothing is cold".to_owned()),
+            },
+        );
+    };
+    let asked = channel("!gc build-2 status");
+    let (said, ()) = tokio::join!(harness.head.run_command(&asked), answering);
+
+    assert_eq!(said, "build-2: nothing is cold");
+    assert!(
+        !harness
+            .nodes
+            .received("build-1")
+            .iter()
+            .any(|frame| matches!(frame, Frame::Command { .. }))
+    );
+}
+
+/// A node command must name a configured node, and is an operator's.
+#[tokio::test]
+async fn a_node_command_names_a_node_and_needs_an_operator() {
+    let fleet = fleet(&[("build-1", 2), ("build-2", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+
+    for unnamed in ["!drain", "!drain build-9"] {
+        let said = harness.head.run_command(&channel(unnamed)).await;
+        assert!(said.contains("say which node"), "{said}");
+        assert!(said.contains("build-1, build-2"), "{said}");
+    }
+    let mut stranger = channel("!drain build-1");
+    stranger.user_id = "stranger".to_owned();
+    let said = harness.head.run_command(&stranger).await;
+    assert!(said.contains("only an operator"), "{said}");
+    let mut stranger = channel("!shutdown build-1");
+    stranger.user_id = "stranger".to_owned();
+    let said = harness.head.run_command(&stranger).await;
+    assert!(said.contains("may power off"), "{said}");
+    assert!(harness.nodes.dialed().is_empty());
+}
+
+/// A node that goes away fails the command it was running rather than
+/// leaving it to the timeout.
+#[tokio::test]
+async fn a_lost_node_fails_its_command() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+
+    let cutting = async {
+        eventually("the command is relayed", || {
+            harness
+                .nodes
+                .received("build-1")
+                .iter()
+                .any(|frame| matches!(frame, Frame::Command { .. }))
+        })
+        .await;
+        harness.nodes.cut("build-1");
+    };
+    let asked = channel("!undrain build-1");
+    let (said, ()) = tokio::join!(harness.head.run_command(&asked), cutting);
+    assert!(said.contains("build-1 went away"), "{said}");
+}
+
+/// What one node stores is what the channel and every other node read: the
+/// fleet keeps one memory, on the head.
+#[tokio::test]
+async fn the_fleet_remembers_in_one_place() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    harness.start("m-1").await;
+
+    harness.nodes.push(
+        "build-1",
+        Frame::Recall {
+            version: FRAME_VERSION,
+            nonce: 7,
+            ask: MemoryAsk::Remember {
+                scope: Scope::User,
+                subject: "123456789".to_owned(),
+                fact: "prefers jj".to_owned(),
+                session_id: "s1".to_owned(),
+                now: 1,
+            },
+        },
+    );
+    eventually("the head answers the ask", || {
+        harness.nodes.received("build-1").iter().any(|frame| {
+            *frame
+                == Frame::Recalled {
+                    version: FRAME_VERSION,
+                    nonce: 7,
+                    answer: MemoryAnswer::Stored(true),
+                }
+        })
+    })
+    .await;
+
+    let said = harness
+        .head
+        .run_command(&channel("!facts <@123456789>"))
+        .await;
+    assert!(said.contains("prefers jj"), "{said}");
+}
+
+/// In a session's thread a node command needs no name: it goes to the node
+/// running that session, and the session never sees it.
+#[tokio::test]
+async fn a_node_command_in_a_thread_goes_to_its_node() {
+    let fleet = fleet(&[("build-1", 2), ("build-2", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    harness.start("m-1").await;
+
+    let answering = async {
+        let nonce = loop {
+            let relayed =
+                harness
+                    .nodes
+                    .received("build-1")
+                    .into_iter()
+                    .find_map(|frame| match frame {
+                        Frame::Command { nonce, message, .. } => Some((nonce, message.content)),
+                        _ => None,
+                    });
+            if let Some((nonce, content)) = relayed {
+                assert_eq!(content, "!gc status");
+                break nonce;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        harness.nodes.push(
+            "build-1",
+            Frame::Answered {
+                version: FRAME_VERSION,
+                nonce,
+                answer: Answer::Text("nothing is cold".to_owned()),
+            },
+        );
+    };
+    tokio::join!(harness.say("thread-m-1", "m-2", "!gc status"), answering);
+
+    assert!(
+        harness
+            .replies()
+            .contains(&"build-1: nothing is cold".to_owned()),
+        "{:?}",
+        harness.replies()
+    );
+    assert!(
+        !harness
+            .nodes
+            .received("build-1")
+            .iter()
+            .any(|frame| matches!(frame, Frame::Deliver { .. }))
+    );
+}

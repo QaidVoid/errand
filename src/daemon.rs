@@ -25,7 +25,8 @@ use crate::config::schema::{
 };
 use crate::log::now_ms;
 use crate::log::{LogValue, Logger, fields};
-use crate::memory::store::{MemoryStore, Scope};
+use crate::memory::handle::Memory;
+use crate::memory::store::Scope;
 use crate::provider::discover::{Catalog, ProviderRefresh};
 use crate::provider::images::{Picture, endpoint_with_effort};
 use crate::provider::speech;
@@ -378,7 +379,7 @@ pub struct DaemonOptions {
     /// Posts a file back to the channel, outside any thread.
     pub reply_with_file: ReplyWithFile,
     /// Memory, or none when it is switched off.
-    pub memory: Option<Arc<MemoryStore>>,
+    pub memory: Option<Memory>,
     /// Powers the host off, or none when `!shutdown` is not offered.
     pub power_off: Option<PowerOff>,
     /// Says what is left of the provider window, or none when unmetered.
@@ -698,7 +699,11 @@ impl Daemon {
                 "only an operator may use `{command}`"
             ))));
         }
-        let card = match command {
+        Some(Answer::Card(self.maintain_as_operator(message)))
+    }
+
+    fn maintain_as_operator(&self, message: &IncomingMessage) -> Card {
+        match first_word(&message.content) {
             "!drain" if self.scheduler.is_draining() => {
                 let (running, unthreaded) = self.running_turns();
                 maintenance::draining_card(
@@ -714,8 +719,25 @@ impl Daemon {
                 Ok(plan) => self.drain(message, Some(plan)),
                 Err(why) => maintenance::refused_card(&why),
             },
-        };
-        Some(Answer::Card(card))
+        }
+    }
+
+    /// Runs a command that acts on this host, relayed by a head that has
+    /// already decided the person may.
+    ///
+    /// A node keeps no chat configuration, so it has no operators of its own
+    /// to check against; the head it serves is the only one that can reach
+    /// it, over a link it authenticated.
+    pub async fn answer_for_head(&self, message: IncomingMessage) -> Answer {
+        match first_word(&message.content) {
+            "!drain" | "!undrain" | "!restart" => Answer::Card(self.maintain_as_operator(&message)),
+            "!gc" => self.collect(&message.content, &message.author_id).await,
+            "!shutdown" => Answer::Text(self.power_off_now(&message.author_id).await),
+            other => Answer::Text(format!(
+                "this node does not take `{}` from its head",
+                crate::chat::render::inert(other)
+            )),
+        }
     }
 
     /// What `!restart` would restart into and when, or why it cannot.
@@ -874,19 +896,20 @@ impl Daemon {
                 "you are not on the list of accounts that may power off this host".to_owned(),
             );
         }
-        let Some(power_off) = &self.options.power_off else {
-            return Some("this daemon cannot power off the host".to_owned());
-        };
+        Some(self.power_off_now(author_id).await)
+    }
 
+    async fn power_off_now(&self, author_id: &str) -> String {
+        let Some(power_off) = &self.options.power_off else {
+            return "this daemon cannot power off the host".to_owned();
+        };
         self.options.log.warn(
             "powering off on request",
             &fields([("user", LogValue::from(author_id))]),
         );
-        Some(
-            power_off()
-                .await
-                .unwrap_or_else(|| "powering off now".to_owned()),
-        )
+        power_off()
+            .await
+            .unwrap_or_else(|| "powering off now".to_owned())
     }
 
     /// Says what is left of the provider's usage window.
@@ -995,26 +1018,27 @@ impl Daemon {
                 "only an operator may use `!gc`",
             )));
         }
+        Some(self.collect(content, author_id).await)
+    }
+
+    async fn collect(&self, content: &str, author_id: &str) -> Answer {
         if !self.options.config.get().retention.enabled {
-            return Some(Answer::Card(maintenance::refused_card(
+            return Answer::Card(maintenance::refused_card(
                 "retention.enabled is false, so nothing is collected",
-            )));
+            ));
         }
         match argument_of(content, "!gc") {
             "" => {}
             "status" => {
                 let retention = self.options.config.get().retention;
                 let cold = self.preview_cold().await;
-                return Some(Answer::Card(maintenance::preview_card(
-                    &cold,
-                    &retention.older_than,
-                )));
+                return Answer::Card(maintenance::preview_card(&cold, &retention.older_than));
             }
             other => {
-                return Some(Answer::Card(maintenance::refused_card(&format!(
+                return Answer::Card(maintenance::refused_card(&format!(
                     "`!gc` takes nothing or `status`, not `{}`",
                     crate::chat::render::inert(other)
-                ))));
+                )));
             }
         }
         self.options.log.info(
@@ -1022,7 +1046,7 @@ impl Daemon {
             &fields([("user", LogValue::from(author_id))]),
         );
         let collection = self.collect_cold().await;
-        Some(Answer::Card(maintenance::collection_card(&collection)))
+        Answer::Card(maintenance::collection_card(&collection))
     }
 
     /// Whatever the daemon answers itself, wherever it was typed.
@@ -1048,6 +1072,7 @@ impl Daemon {
             return Some(answer);
         }
         self.answer_about_memory(content, author_id, in_thread)
+            .await
             .map(Answer::Text)
     }
 
@@ -1115,72 +1140,17 @@ impl Daemon {
     /// asking should not need one. Inside a thread the session answers
     /// instead: it knows which project `!facts project` means, and it knows
     /// who was invited, neither of which is visible from here.
-    fn answer_about_memory(
+    async fn answer_about_memory(
         &self,
         content: &str,
         author_id: &str,
         in_thread: bool,
     ) -> Option<String> {
-        let word = first_word(content);
-        if word != "!facts" && word != "!forget" {
-            return None;
-        }
         if in_thread {
             return None;
         }
-
         let memory = self.options.memory.as_ref()?;
-        let rest = content[word.len()..].trim();
-        if rest.to_lowercase() == "project" {
-            return Some("a project is a thread's own, so ask in one".to_owned());
-        }
-
-        if word == "!forget" {
-            // "Owner" means nothing in a channel, so this is the operator's,
-            // the way anything else acting beyond one session is.
-            if !self.is_operator(author_id) {
-                return Some(
-                    "only an operator may forget what is remembered from here; ask in a thread you own"
-                        .to_owned(),
-                );
-            }
-            if rest.is_empty() {
-                return Some("say who, as `!forget @somebody`".to_owned());
-            }
-            let Some(target) = parse_user_id(rest) else {
-                return Some("say who, as `!forget @somebody`".to_owned());
-            };
-            let gone = memory.forget(Scope::User, &target).unwrap_or(0);
-            return Some(if gone == 0 {
-                format!("nothing was remembered about <@{target}>")
-            } else {
-                format!(
-                    "forgot {gone} fact{} about <@{target}>",
-                    if gone == 1 { "" } else { "s" }
-                )
-            });
-        }
-
-        let subject = if rest.is_empty() {
-            author_id.to_owned()
-        } else {
-            parse_user_id(rest)?
-        };
-        let facts = memory
-            .facts_for(Scope::User, &subject, i64::MAX)
-            .unwrap_or_default();
-        if facts.is_empty() {
-            Some(format!("nothing is remembered about <@{subject}>"))
-        } else {
-            Some(format!(
-                "remembered about <@{subject}>:\n{}",
-                facts
-                    .iter()
-                    .map(|fact| format!("- {}", fact.fact))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ))
-        }
+        answer_about_memory(memory, content, author_id, self.is_operator(author_id)).await
     }
 
     /// Acts on a message the gateway has already filtered.
@@ -2026,6 +1996,68 @@ pub async fn probe_sandbox(
         }));
     }
     Ok(report)
+}
+
+/// Answers `!facts` and `!forget` typed in a channel, from `memory`.
+///
+/// A channel has no project and no owner, so it reads and forgets people
+/// only, and forgetting is an operator's.
+pub async fn answer_about_memory(
+    memory: &Memory,
+    content: &str,
+    author_id: &str,
+    operator: bool,
+) -> Option<String> {
+    let word = first_word(content);
+    if word != "!facts" && word != "!forget" {
+        return None;
+    }
+    let rest = content[word.len()..].trim();
+    if rest.to_lowercase() == "project" {
+        return Some("a project is a thread's own, so ask in one".to_owned());
+    }
+
+    if word == "!forget" {
+        // "Owner" means nothing in a channel, so this is the operator's,
+        // the way anything else acting beyond one session is.
+        if !operator {
+            return Some(
+                "only an operator may forget what is remembered from here; ask in a thread you own"
+                    .to_owned(),
+            );
+        }
+        let Some(target) = parse_user_id(rest) else {
+            return Some("say who, as `!forget @somebody`".to_owned());
+        };
+        return Some(match memory.forget(Scope::User, &target).await {
+            Ok(0) => format!("nothing was remembered about <@{target}>"),
+            Ok(gone) => format!(
+                "forgot {gone} fact{} about <@{target}>",
+                if gone == 1 { "" } else { "s" }
+            ),
+            Err(error) => format!("nothing was forgotten: {error}"),
+        });
+    }
+
+    let subject = if rest.is_empty() {
+        author_id.to_owned()
+    } else {
+        parse_user_id(rest)?
+    };
+    Some(
+        match memory.facts_for(Scope::User, &subject, i64::MAX).await {
+            Ok(facts) if facts.is_empty() => format!("nothing is remembered about <@{subject}>"),
+            Ok(facts) => format!(
+                "remembered about <@{subject}>:\n{}",
+                facts
+                    .iter()
+                    .map(|fact| format!("- {}", fact.fact))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+            Err(error) => format!("the memory could not be read: {error}"),
+        },
+    )
 }
 
 #[cfg(test)]

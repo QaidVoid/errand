@@ -8,9 +8,10 @@ use super::{IncomingMessage, Running};
 use crate::agent::requests::delegate_instructions;
 use crate::agent::requests::recall_instructions;
 use crate::log::{LogValue, fields, now_ms};
+use crate::memory::handle::Memory;
 use crate::memory::store::{
-    BLOCK_FILENAME, DEFAULT_MEMORY_BUDGET, MemoryStore, NOTES_FILENAME, PROJECT_NOTES_FILENAME,
-    Scope, memory_instructions, parse_notes,
+    BLOCK_FILENAME, DEFAULT_MEMORY_BUDGET, NOTES_FILENAME, PROJECT_NOTES_FILENAME, Scope,
+    memory_instructions, parse_notes,
 };
 use crate::sandbox::backend::STATE_PATH;
 use crate::sandbox::paths;
@@ -22,22 +23,29 @@ impl Running {
     /// Writes what the agent should know before it starts, as its system
     /// prompt. Returns the path, or none when there is nothing to say and it
     /// would cost context for no benefit.
-    pub(super) fn write_memory_block(&self) -> Option<String> {
+    pub(super) async fn write_memory_block(&self) -> Option<String> {
         let memory = self.options.memory.as_ref()?;
 
         let about = [
-            memory
-                .render(&self.options.owner_id, DEFAULT_MEMORY_BUDGET)
-                .unwrap_or_default(),
-            memory
-                .render_project(&self.options.project.name, DEFAULT_MEMORY_BUDGET)
-                .unwrap_or_default(),
+            self.remembered(
+                "the owner's memory",
+                memory
+                    .render(&self.options.owner_id, DEFAULT_MEMORY_BUDGET)
+                    .await,
+            ),
+            self.remembered(
+                "the project's memory",
+                memory
+                    .render_project(&self.options.project.name, DEFAULT_MEMORY_BUDGET)
+                    .await,
+            ),
         ]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
 
+        let requested_by = self.requested_by().await;
         // Only when the agent can actually push. Telling it how to attribute
         // a pull request it has no credential to open is instruction for its
         // own sake.
@@ -46,7 +54,7 @@ impl Running {
             .config
             .forge
             .as_ref()
-            .map(|forge| review_instructions(forge, &self.requested_by(), &self.session_links()))
+            .map(|forge| review_instructions(forge, &requested_by, &self.session_links()))
             .unwrap_or_default();
 
         let delegating = self
@@ -112,8 +120,8 @@ impl Running {
     }
 
     /// Prefixes a speaker's memory to their first message in this session.
-    pub(super) fn introduce(&mut self, message: &IncomingMessage, content: &str) -> String {
-        let Some(memory) = &self.options.memory else {
+    pub(super) async fn introduce(&mut self, message: &IncomingMessage, content: &str) -> String {
+        let Some(memory) = self.options.memory.clone() else {
             return content.to_owned();
         };
         if self.introduced.contains(&message.author_id) {
@@ -121,8 +129,12 @@ impl Running {
         }
 
         self.introduced.insert(message.author_id.clone());
-        if let Some(name) = &message.author_name {
-            let _ = memory.remember_user(&message.author_id, name, now_ms());
+        if let Some(name) = &message.author_name
+            && let Err(error) = memory
+                .remember_user(&message.author_id, name, now_ms())
+                .await
+        {
+            self.memory_failed("a speaker's name was not remembered", &error);
         }
 
         // The owner was already introduced through the system prompt.
@@ -130,9 +142,12 @@ impl Running {
             return content.to_owned();
         }
 
-        let block = memory
-            .render_for_speaker(&message.author_id, DEFAULT_MEMORY_BUDGET)
-            .unwrap_or_default();
+        let block = self.remembered(
+            "a speaker's memory",
+            memory
+                .render_for_speaker(&message.author_id, DEFAULT_MEMORY_BUDGET)
+                .await,
+        );
         if block.is_empty() {
             content.to_owned()
         } else {
@@ -141,7 +156,7 @@ impl Running {
     }
 
     /// Reads anything the agent wrote to its notes files and stores it.
-    pub(super) fn harvest_memory(&mut self) {
+    pub(super) async fn harvest_memory(&mut self) {
         let Some(memory) = self.options.memory.clone() else {
             return;
         };
@@ -153,13 +168,15 @@ impl Running {
             .last_speaker_id
             .clone()
             .unwrap_or_else(|| self.options.owner_id.clone());
-        let stored = self.harvest(&memory, NOTES_FILENAME, true, &about)
-            + self.harvest(
-                &memory,
-                PROJECT_NOTES_FILENAME,
-                false,
-                &self.options.project.name,
-            );
+        let stored = self.harvest(&memory, NOTES_FILENAME, true, &about).await
+            + self
+                .harvest(
+                    &memory,
+                    PROJECT_NOTES_FILENAME,
+                    false,
+                    &self.options.project.name,
+                )
+                .await;
 
         if stored > 0 {
             self.log.info(
@@ -176,10 +193,11 @@ impl Running {
     ///
     /// The file is emptied rather than deleted, so the agent's next append
     /// lands in a file it already knows exists and no line is ever ingested
-    /// twice.
-    pub(super) fn harvest(
+    /// twice. A file whose facts could not all be stored is left as it is,
+    /// to be read again after the next turn.
+    pub(super) async fn harvest(
         &self,
-        memory: &MemoryStore,
+        memory: &Memory,
         filename: &str,
         user_scope: bool,
         subject: &str,
@@ -211,18 +229,26 @@ impl Running {
                 Err(_) => return 0,
             };
 
+        let scope = if user_scope {
+            Scope::User
+        } else {
+            Scope::Project
+        };
         let mut stored = 0;
         for fact in parse_notes(&contents) {
-            let scope = if user_scope {
-                Scope::User
-            } else {
-                Scope::Project
-            };
-            if memory
+            match memory
                 .remember(scope, subject, &fact, &self.options.id, now_ms())
-                .unwrap_or(false)
+                .await
             {
-                stored += 1;
+                Ok(true) => stored += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    self.memory_failed(
+                        "facts were not stored, so the notes file is kept for the next turn",
+                        &error,
+                    );
+                    return stored;
+                }
             }
         }
         // A fact offered again is deduplicated, so a failure to empty the
@@ -253,7 +279,7 @@ impl Running {
 
     /// Reads back what the agent is told before it answers.
     pub(super) async fn report_facts(&mut self, rest: &str, message: &IncomingMessage) {
-        let Some(memory) = self.options.memory.as_ref() else {
+        let Some(memory) = self.options.memory.clone() else {
             self.say("nothing is remembered on this host").await;
             return;
         };
@@ -272,9 +298,15 @@ impl Running {
         } else {
             Scope::Project
         };
-        let facts = memory
-            .facts_for(scope, &subject, i64::MAX)
-            .unwrap_or_default();
+        let facts = match memory.facts_for(scope, &subject, i64::MAX).await {
+            Ok(facts) => facts,
+            Err(error) => {
+                self.memory_failed("facts could not be read", &error);
+                self.say(&format!("the memory could not be read: {error}"))
+                    .await;
+                return;
+            }
+        };
         if facts.is_empty() {
             self.say(&format!("nothing is remembered about {label}"))
                 .await;
@@ -293,7 +325,7 @@ impl Running {
 
     /// Drops what is remembered, which changes every later session too.
     pub(super) async fn forget_facts(&mut self, rest: &str, message: &IncomingMessage) {
-        let Some(memory) = self.options.memory.as_ref() else {
+        let Some(memory) = self.options.memory.clone() else {
             self.say("nothing is remembered on this host").await;
             return;
         };
@@ -320,7 +352,15 @@ impl Running {
         } else {
             Scope::Project
         };
-        let gone = memory.forget(scope, &subject).unwrap_or(0);
+        let gone = match memory.forget(scope, &subject).await {
+            Ok(gone) => gone,
+            Err(error) => {
+                self.memory_failed("facts could not be forgotten", &error);
+                self.react(&message.id, ReactionOutcome::Failed).await;
+                self.say(&format!("nothing was forgotten: {error}")).await;
+                return;
+            }
+        };
         self.react(&message.id, ReactionOutcome::Accepted).await;
         self.say(&if gone == 0 {
             format!("nothing was remembered about {label}")
@@ -331,5 +371,18 @@ impl Running {
             )
         })
         .await;
+    }
+
+    /// What memory answered, or nothing when it could not, said in the log.
+    fn remembered(&self, what: &str, answer: Result<String, String>) -> String {
+        answer.unwrap_or_else(|error| {
+            self.memory_failed(&format!("{what} was left out"), &error);
+            String::new()
+        })
+    }
+
+    pub(super) fn memory_failed(&self, what: &str, error: &str) {
+        self.log
+            .warn(what, &fields([("detail", LogValue::from(error))]));
     }
 }

@@ -18,7 +18,7 @@ use crate::config::schema::Config;
 use crate::config::size::parse_size;
 use crate::log::now_ms;
 use crate::log::{LogValue, Logger, fields};
-use crate::memory::store::MemoryStore;
+use crate::memory::handle::Memory;
 use crate::provider::discover::Catalog;
 use crate::provider::models::{Matched, match_model};
 use crate::provider::usage::SpentAccounts;
@@ -229,7 +229,7 @@ pub struct ManagerOptions {
     /// Who may control any session, when it is not the configured list.
     pub operator_ids: Option<Vec<String>>,
     /// Memory, or none when it is switched off.
-    pub memory: Option<Arc<MemoryStore>>,
+    pub memory: Option<Memory>,
     /// Describes an image for a session whose model cannot be shown one.
     pub describe_images: Option<DescribeImages>,
     /// Draws a picture with the image model, or none when the host cannot.
@@ -273,7 +273,7 @@ struct Shared {
     log: Logger,
     deployment: String,
     operator_ids: Vec<String>,
-    memory: Option<Arc<MemoryStore>>,
+    memory: Option<Memory>,
     describe_images: Option<DescribeImages>,
     draw_image: Option<DrawImage>,
     speak_text: Option<SpeakText>,

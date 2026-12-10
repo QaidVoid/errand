@@ -41,7 +41,7 @@ use crate::config::schema::{Config, ForgeConfig, ForgeKind};
 use crate::config::size::parse_size;
 use crate::log::{LogValue, Logger, fields};
 use crate::log::{chained, now_ms};
-use crate::memory::store::MemoryStore;
+use crate::memory::handle::Memory;
 use crate::net::public_address::{LOOKUP_TIMEOUT, NoAddress, Resolve, public_addresses};
 use crate::provider::ask::{Endpoint, HttpSender};
 use crate::provider::discover::Catalog;
@@ -580,7 +580,7 @@ pub struct SessionOptions {
     /// on the one it was working with rather than the configured one.
     pub on_model_changed: Option<OnModelChanged>,
     /// Memory, or none when it is switched off.
-    pub memory: Option<Arc<MemoryStore>>,
+    pub memory: Option<Memory>,
     /// Fetches a file a message carried, or none when nothing can.
     pub fetch_attachment: Option<FetchAttachment>,
     /// Hosts an attachment may be fetched from, compared with the host parsed
@@ -1454,7 +1454,7 @@ impl Running {
             SessionTimer::GithubToken => self.renew_github_token().await,
             SessionTimer::Recalling => {
                 if let Some(recaller) = &self.recaller {
-                    recaller.sweep();
+                    recaller.sweep().await;
                 }
                 self.schedule_recalling();
             }
@@ -1591,7 +1591,7 @@ impl Running {
         let forge = self.options.config.forge.clone();
         self.write_git_config(forge.as_ref());
         self.write_agent_bin(forge.as_ref());
-        let system_prompt_path = self.write_memory_block();
+        let system_prompt_path = self.write_memory_block().await;
 
         let (env, credential_names) = self.launch_env(forge.as_ref());
         self.open_grants().await;
@@ -2042,7 +2042,7 @@ impl Running {
         self.react(&message.id, ReactionOutcome::Accepted).await;
         self.note_prompt(&message, &said).await;
 
-        let with_context = self.introduce(&message, &said);
+        let with_context = self.introduce(&message, &said).await;
         self.last_speaker_id = Some(message.author_id.clone());
         let image_values = attached.images.iter().map(image_value).collect::<Vec<_>>();
 
@@ -2221,7 +2221,7 @@ impl Running {
         self.react(&message.id, ReactionOutcome::Accepted).await;
         self.note_prompt(&message, content).await;
 
-        let introduced = self.introduce(&message, content);
+        let introduced = self.introduce(&message, content).await;
         let sent = self.client.as_ref().is_some_and(|client| {
             client.steer(&introduced, (!images.is_empty()).then(|| images.clone()))
         });
@@ -2552,7 +2552,7 @@ impl Running {
             );
         }
         self.options.scheduler.note_success();
-        self.harvest_memory();
+        self.harvest_memory().await;
         self.open_requested_pull_request().await;
         if self.ended {
             // A pull request failure never ends a session; a protocol

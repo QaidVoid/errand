@@ -19,6 +19,7 @@ use crate::config::redact::secret_values;
 use crate::config::schema::Config;
 use crate::config::validate::validate_config;
 use crate::log::{LogFields, Logger};
+use crate::memory::handle::{HeadMemory, Memory};
 use crate::memory::store::{MemoryStore, Scope};
 use crate::provider::discover::Catalog;
 use crate::provider::images::Endpoint as ImageEndpoint;
@@ -843,7 +844,7 @@ struct SessionTestCase {
     config: Option<Arc<Config>>,
     first: Option<String>,
     guest_ids: Vec<String>,
-    memory: Option<Arc<MemoryStore>>,
+    memory: Option<Memory>,
     describe_images: Option<DescribeImages>,
     draw_image: Option<DrawImage>,
     speak_text: Option<SpeakText>,
@@ -2626,7 +2627,7 @@ async fn what_is_remembered_is_written_into_the_agents_own_prompt() {
 
     with_session(
         SessionTestCase {
-            memory: Some(Arc::clone(&memory)),
+            memory: Some(Memory::Local(Arc::clone(&memory))),
             ..Default::default()
         },
         |harness| {
@@ -2669,7 +2670,7 @@ async fn what_the_agent_writes_down_is_remembered_when_the_turn_settles() {
 
     with_session(
         SessionTestCase {
-            memory: Some(Arc::clone(&memory)),
+            memory: Some(Memory::Local(Arc::clone(&memory))),
             ..Default::default()
         },
         |harness| {
@@ -2715,6 +2716,32 @@ async fn what_the_agent_writes_down_is_remembered_when_the_turn_settles() {
     .await;
 }
 
+/// Notes the head could not be reached to store stay where the agent wrote
+/// them, to be stored after a later turn instead of lost.
+#[tokio::test(start_paused = true)]
+async fn notes_wait_in_their_file_while_the_head_is_unreachable() {
+    with_session(
+        SessionTestCase {
+            memory: Some(Memory::Head(Arc::new(HeadMemory::default()))),
+            ..Default::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                let notes = std::path::Path::new(&harness.state_dir).join("remember.md");
+                std::fs::write(&notes, "- likes short commits\n").unwrap();
+
+                harness.run_turn().await;
+
+                assert_eq!(
+                    std::fs::read_to_string(&notes).unwrap(),
+                    "- likes short commits\n"
+                );
+            })
+        },
+    )
+    .await;
+}
+
 /// A notes file grown past the read cap is not read into memory. It is
 /// emptied once, so the next tick has nothing to refuse, and nothing in it is
 /// remembered.
@@ -2724,7 +2751,7 @@ async fn a_notes_file_past_the_read_cap_is_emptied_and_stores_nothing() {
 
     with_session(
         SessionTestCase {
-            memory: Some(Arc::clone(&memory)),
+            memory: Some(Memory::Local(Arc::clone(&memory))),
             ..Default::default()
         },
         |harness| {
@@ -4168,7 +4195,7 @@ async fn facts_reads_back_what_the_agent_was_told_about_somebody() {
 
     with_session(
         SessionTestCase {
-            memory: Some(Arc::clone(&memory)),
+            memory: Some(Memory::Local(Arc::clone(&memory))),
             ..Default::default()
         },
         |harness| {
@@ -4220,7 +4247,7 @@ async fn forget_drops_what_is_remembered_and_says_how_much_went() {
 
     with_session(
         SessionTestCase {
-            memory: Some(Arc::clone(&memory)),
+            memory: Some(Memory::Local(Arc::clone(&memory))),
             ..Default::default()
         },
         |harness| {
@@ -4256,7 +4283,7 @@ async fn a_guest_may_read_facts_but_may_not_forget_them() {
 
     with_session(
         SessionTestCase {
-            memory: Some(Arc::clone(&memory)),
+            memory: Some(Memory::Local(Arc::clone(&memory))),
             ..Default::default()
         },
         |harness| {

@@ -9,20 +9,23 @@
 //! because every one of them is paid for in the agent's context on every
 //! session that user starts.
 //!
-//! The store is synchronous and small; it is reached off the async runtime
-//! through `spawn_blocking` where the daemon calls it.
+//! The store is synchronous and small. A session reaches it through
+//! `crate::memory::handle`, which is this store on a host of its own and the
+//! head's store on a node.
 
 use std::path::Path;
 use std::sync::Mutex;
 
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 
 /// What a fact is about.
 ///
 /// `user` follows a person between sessions. `project` follows the working
 /// directory, so a decision made in one thread is known to the next thread
 /// that works there, whoever starts it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Scope {
     /// Held for one person.
     User,
@@ -44,7 +47,8 @@ impl Scope {
     clippy::struct_field_names,
     reason = "`fact` is what the field is called in the store and in every message that carries one"
 )]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Fact {
     /// Where it sits in the store, which orders it against its neighbours.
     pub id: i64,

@@ -16,12 +16,15 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::config::schema::{Config, EgressMode, NetworkMode};
 use crate::daemon::RefreshModels;
 use crate::log::{LogValue, Logger, fields};
+use crate::memory::handle::{HeadMemory, MemoryAnswer, SendAsk};
 use crate::node::protocol::{
     EndCause, FRAME_VERSION, Frame, Limits, Message, ModelsRefresh, Refusal, RejectReason,
     ServedModel, Spec, UsageWindow, events_behind,
 };
 use crate::provider::discover::Catalog;
 use crate::provider::usage::Provider429Counter;
+use crate::session::commands::first_word;
+use crate::session::event::Answer;
 use crate::session::event_log::EventRecord;
 use crate::session::link_view::LinkQueue;
 
@@ -172,9 +175,17 @@ pub struct NodeDaemonOptions {
     pub usage: Arc<Mutex<Vec<UsageWindow>>>,
     /// Asks the providers for their models again when the head asks.
     pub refresh_models: Option<RefreshModels>,
+    /// The head's memory, reached over whichever link is current.
+    pub memory: Option<Arc<HeadMemory>>,
+    /// Runs a command the head forwards, one that acts on this node.
+    pub host_command: Option<HostCommand>,
     /// Where the daemon reports link and session transitions.
     pub log: Logger,
 }
+
+/// Runs a command that acts on the node itself, such as `!gc` or `!drain`,
+/// for someone the head has already allowed it.
+pub type HostCommand = Arc<dyn Fn(Message) -> BoxFuture<'static, Answer> + Send + Sync>;
 
 struct State {
     /// The last sequence the head has for each thread: what it named in its
@@ -277,8 +288,18 @@ impl NodeDaemon {
         }
     }
 
+    /// Asks the head about memory through link `generation` from now on.
+    pub fn link_memory(&self, generation: u64, send: SendAsk) {
+        if let Some(memory) = &self.options.memory {
+            memory.attach(generation, send);
+        }
+    }
+
     /// Drops link `generation`'s writer, unless a newer link holds the slot.
     pub fn clear_writer(&self, generation: u64) {
+        if let Some(memory) = &self.options.memory {
+            memory.detach(generation);
+        }
         let mut writer = self.writer.lock().expect("the writer lock");
         if writer
             .as_ref()
@@ -347,6 +368,11 @@ impl NodeDaemon {
                 }
                 Ok(Vec::new())
             }
+            Frame::Recalled { nonce, answer, .. } => {
+                self.recalled(nonce, answer);
+                Ok(Vec::new())
+            }
+            Frame::Command { nonce, message, .. } => Ok(vec![self.command(nonce, message).await]),
             Frame::Hello { .. } | Frame::Heartbeat { .. } => {
                 let state = self.state.lock().expect("the daemon state lock");
                 let heartbeat = self.heartbeat(&state);
@@ -364,6 +390,8 @@ impl NodeDaemon {
             | Frame::Rejected { .. }
             | Frame::Gap { .. }
             | Frame::Event { .. }
+            | Frame::Recall { .. }
+            | Frame::Answered { .. }
             | Frame::NodeLost { .. } => {
                 self.options.log.warn(
                     "the head sent a frame meant for the other side",
@@ -437,6 +465,43 @@ impl NodeDaemon {
                 );
                 Ok(vec![Self::rejected(thread_id, refusal)])
             }
+        }
+    }
+
+    /// Hands the head's memory answer to the session waiting on it.
+    fn recalled(&self, nonce: u64, answer: MemoryAnswer) {
+        let waited = self
+            .options
+            .memory
+            .as_ref()
+            .is_some_and(|memory| memory.answered(nonce, answer));
+        if !waited {
+            self.options.log.warn(
+                "the head answered about memory after the ask was given up",
+                &fields([("nonce", LogValue::from(nonce))]),
+            );
+        }
+    }
+
+    /// Runs a command the head relayed, answering under its nonce.
+    async fn command(&self, nonce: u64, message: Message) -> Frame {
+        let answer = match &self.options.host_command {
+            Some(run) => {
+                self.options.log.info(
+                    "running a command the head relayed",
+                    &fields([
+                        ("command", LogValue::from(first_word(&message.content))),
+                        ("user", LogValue::from(message.author_id.as_str())),
+                    ]),
+                );
+                run(message).await
+            }
+            None => Answer::Text("this node takes no commands from its head".to_owned()),
+        };
+        Frame::Answered {
+            version: FRAME_VERSION,
+            nonce,
+            answer,
         }
     }
 
@@ -537,6 +602,10 @@ fn frame_version(frame: &Frame) -> u8 {
         | Frame::Gap { version, .. }
         | Frame::Withdraw { version, .. }
         | Frame::RefreshModels { version, .. }
+        | Frame::Recall { version, .. }
+        | Frame::Recalled { version, .. }
+        | Frame::Command { version, .. }
+        | Frame::Answered { version, .. }
         | Frame::Event { version, .. }
         | Frame::Shutdown { version }
         | Frame::NodeLost { version, .. } => *version,

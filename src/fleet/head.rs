@@ -11,7 +11,11 @@
 //!
 //! What each node last reported, its models and usage windows among it, is
 //! kept in memory, so a command typed in the channel is answered here
-//! without asking a node and waiting.
+//! without asking a node and waiting. A command that acts on one node, such
+//! as `!gc`, names it and is relayed there.
+//!
+//! The fleet's memory of people and projects is kept here too, in one store
+//! every node asks, so a fact learned on one node is known on all of them.
 //!
 //! Which node runs each thread, and the last sequence shown in it, is kept
 //! in the registry. A restarted head reads it back and dials those nodes
@@ -28,12 +32,14 @@ use crate::chat::inbound::{InboundDecision, RawMessage};
 use crate::chat::render::thread_name;
 use crate::chat::render::{listed_models, model_pages, models_refresh_report, usage_card};
 use crate::config::live::LiveConfig;
-use crate::daemon::{ReplyInChannel, SlashCommand};
+use crate::daemon::{ReplyInChannel, SlashCommand, answer_about_memory};
 use crate::fleet::placement::{
     Channel, ConfiguredNode, Dial, FrameReader, FrameWriter, PlacementFailure, Placer, Reservation,
 };
 use crate::fleet::registry::{NodeRegistry, Placement};
 use crate::log::{LogValue, Logger, fields};
+use crate::memory::handle::{self as memory, Memory, MemoryAnswer, MemoryAsk};
+use crate::memory::store::MemoryStore;
 use crate::node::protocol::{
     Attachment, EndCause, FRAME_VERSION, Frame, Limits, Message, ModelsRefresh, Refusal,
     ServedModel, SessionViewClass, Spec, UsageWindow, class_of,
@@ -57,6 +63,12 @@ use crate::session::views::SessionView;
 /// on a cold node, so this is generous. A node that has not answered by then
 /// is told to end the session and treated as having refused.
 pub const START_ANSWER_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How long a command relayed to a node waits for its answer.
+///
+/// `!gc` sweeps every cold session on the node, which can take minutes, and
+/// a slash command can answer for fifteen.
+pub const COMMAND_ANSWER_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How long a head waits before its first redial of a lost node.
 ///
@@ -111,6 +123,10 @@ pub struct HeadOptions {
     pub link_timeout: Duration,
     /// How often each linked node is asked for a heartbeat.
     pub heartbeat_every: Duration,
+    /// How long a command relayed to a node waits for its answer.
+    pub command_timeout: Duration,
+    /// The fleet's memory, which every node reads and writes through the head.
+    pub memory: Arc<MemoryStore>,
     /// Where the head reports what it is doing.
     pub log: Logger,
 }
@@ -139,6 +155,8 @@ struct State {
     /// Refresh asks in flight, by the nonce each node echoes back.
     refreshes: BTreeMap<u64, (String, oneshot::Sender<Result<ModelsRefresh, String>>)>,
     refresh_nonce: u64,
+    /// Commands relayed to a node, by the nonce it echoes back.
+    commands: BTreeMap<u64, (String, oneshot::Sender<Result<Answer, String>>)>,
     generation: u64,
 }
 
@@ -406,6 +424,14 @@ impl Head {
                      {error}; ask again once the node is back"
                 ),
             };
+        }
+        if is_node_command(word) {
+            let here = self.shared.node_of(thread_id);
+            return self
+                .shared
+                .on_node(&incoming, here.as_deref())
+                .await
+                .words();
         }
         let message = Message {
             id: format!("slash-{}", command.user_id),
@@ -1040,6 +1066,12 @@ impl Shared {
             );
             return;
         }
+        if is_node_command(first_word(&message.content)) {
+            let here = self.node_of(&thread_id);
+            let answer = self.on_node(&message, here.as_deref()).await;
+            self.reply(message, answer).await;
+            return;
+        }
         let frame = Frame::Deliver {
             version: FRAME_VERSION,
             thread_id: thread_id.clone(),
@@ -1058,6 +1090,13 @@ impl Shared {
             )
             .await;
         }
+    }
+
+    fn node_of(&self, thread_id: &str) -> Option<String> {
+        self.lock()
+            .threads
+            .get(thread_id)
+            .map(|placed| placed.node.clone())
     }
 
     /// Asks a thread's node to end its session, and forgets the thread once
@@ -1193,7 +1232,7 @@ impl Shared {
 
     /// Applies one frame from a node, or says why the link is over.
     fn apply(
-        &self,
+        self: &Arc<Self>,
         node: &str,
         frame: Frame,
         strangers: &mut BTreeSet<String>,
@@ -1268,6 +1307,17 @@ impl Shared {
                 }
             }
             Frame::Heartbeat { .. } => self.reported(node, frame),
+            Frame::Recall { nonce, ask, .. } => self.recall(node, nonce, ask),
+            Frame::Answered { nonce, answer, .. } => {
+                if let Some((_, waiting)) = self.lock().commands.remove(&nonce) {
+                    let _ = waiting.send(Ok(answer));
+                } else {
+                    self.options.log.warn(
+                        "a node answered a command nobody was waiting for",
+                        &fields([("node", LogValue::from(node))]),
+                    );
+                }
+            }
             // A withdrawal starts in chat, where the message is already gone,
             // so a node echoing one back has nothing left to change here.
             Frame::Hello { .. } | Frame::Withdraw { .. } => {}
@@ -1276,6 +1326,8 @@ impl Shared {
             Frame::Start { .. }
             | Frame::Deliver { .. }
             | Frame::End { .. }
+            | Frame::Recalled { .. }
+            | Frame::Command { .. }
             | Frame::RefreshModels { .. } => {
                 self.options.log.warn(
                     "a node sent a frame meant for a node",
@@ -1284,6 +1336,146 @@ impl Shared {
             }
         }
         Ok(())
+    }
+
+    /// Answers a node's memory ask from the fleet's store.
+    ///
+    /// Answered as the frame is read, since the store is small and local,
+    /// and written back beside the reader so a slow link holds nothing up.
+    fn recall(self: &Arc<Self>, node: &str, nonce: u64, ask: MemoryAsk) {
+        let answer = memory::answer(&self.options.memory, ask);
+        if let MemoryAnswer::Failed(why) = &answer {
+            self.options.log.warn(
+                "the fleet's memory could not answer a node",
+                &fields([
+                    ("node", LogValue::from(node)),
+                    ("detail", LogValue::from(why.as_str())),
+                ]),
+            );
+        }
+        let shared = Arc::clone(self);
+        let node = node.to_owned();
+        tokio::spawn(async move {
+            let frame = Frame::Recalled {
+                version: FRAME_VERSION,
+                nonce,
+                answer,
+            };
+            let written = match shared.link(&node).await {
+                Ok(writer) => write(writer, frame, shared.options.link_timeout).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = written {
+                shared.options.log.warn(
+                    "a memory answer could not reach its node",
+                    &fields([
+                        ("node", LogValue::from(node)),
+                        ("detail", LogValue::from(error)),
+                    ]),
+                );
+            }
+        });
+    }
+
+    /// Relays a command that acts on one node, such as `!gc forge`, to the
+    /// node it names, or in a session's thread to the node running it.
+    ///
+    /// The node has no list of operators, so who may is decided here,
+    /// against the head's configuration, and the node is told only the
+    /// command.
+    async fn on_node(self: &Arc<Self>, message: &IncomingMessage, here: Option<&str>) -> Answer {
+        let command = first_word(&message.content);
+        let rest = argument_of(&message.content, command);
+        let nodes: Vec<String> = self
+            .options
+            .placer
+            .nodes()
+            .iter()
+            .map(|node| node.name.clone())
+            .collect();
+        let (named, after) = rest
+            .split_once(char::is_whitespace)
+            .map_or((rest, ""), |(node, after)| (node, after.trim()));
+        let (node, after) = match here {
+            _ if nodes.iter().any(|name| name == named) => (named, after),
+            Some(here) => (here, rest),
+            None => {
+                return Answer::Text(format!(
+                    "say which node, as `{command} <node>`; the nodes are {}",
+                    nodes.join(", ")
+                ));
+            }
+        };
+        let allowed = if command == "!shutdown" {
+            self.options
+                .config
+                .get()
+                .shutdown
+                .allowed_user_ids
+                .iter()
+                .any(|id| id == &message.author_id)
+        } else {
+            self.is_operator(&message.author_id)
+        };
+        if !allowed {
+            return Answer::Text(if command == "!shutdown" {
+                "you are not on the list of accounts that may power off a node".to_owned()
+            } else {
+                format!("only an operator may use `{command}`")
+            });
+        }
+
+        let nonce = {
+            let mut state = self.lock();
+            state.refresh_nonce += 1;
+            state.refresh_nonce
+        };
+        let (answer, answered) = oneshot::channel();
+        self.lock()
+            .commands
+            .insert(nonce, (node.to_owned(), answer));
+        let frame = Frame::Command {
+            version: FRAME_VERSION,
+            nonce,
+            message: Message {
+                id: message.id.clone(),
+                author_id: message.author_id.clone(),
+                author_name: message.author_name.clone(),
+                content: if after.is_empty() {
+                    command.to_owned()
+                } else {
+                    format!("{command} {after}")
+                },
+                attachments: Vec::new(),
+            },
+        };
+        let sent = match self.link(node).await {
+            Ok(writer) => write(writer, frame, self.options.link_timeout).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = sent {
+            self.lock().commands.remove(&nonce);
+            return Answer::Text(format!("{node} could not be reached: {error}"));
+        }
+        let answered = match tokio::time::timeout(self.options.command_timeout, answered).await {
+            Ok(Ok(Ok(answer))) => answer,
+            Ok(Ok(Err(lost))) => return Answer::Text(format!("{node} went away: {lost}")),
+            Ok(Err(_)) => return Answer::Text(format!("{node} went away before it answered")),
+            Err(_) => {
+                self.lock().commands.remove(&nonce);
+                return Answer::Text(format!(
+                    "{node} did not answer within {}s; it may still be working",
+                    self.options.command_timeout.as_secs()
+                ));
+            }
+        };
+        match answered {
+            Answer::Text(text) => Answer::Text(format!("{node}: {text}")),
+            Answer::Card(mut card) => {
+                card.title = format!("{node}: {}", card.title);
+                Answer::Card(card)
+            }
+        }
     }
 
     /// Whether this account may ask the providers again, under the
@@ -1339,6 +1531,17 @@ impl Shared {
                     .to_owned(),
             ),
             "!models" => self.refresh_nodes_models(message).await,
+            "!facts" | "!forget" => {
+                let memory = Memory::Local(Arc::clone(&self.options.memory));
+                let operator = self.is_operator(&message.author_id);
+                answer_about_memory(&memory, content, &message.author_id, operator)
+                    .await
+                    .map_or_else(
+                        || Answer::Text("say who, as `!facts @somebody`".to_owned()),
+                        Answer::Text,
+                    )
+            }
+            command if is_node_command(command) => self.on_node(message, None).await,
             _ => Answer::Text(
                 "that command runs on a node, so say it inside a session thread".to_owned(),
             ),
@@ -1702,6 +1905,17 @@ impl Shared {
                     let _ = answer.send(Err(detail.clone()));
                 }
             }
+            let relayed: Vec<u64> = state
+                .commands
+                .iter()
+                .filter(|(_, (name, _))| name == node)
+                .map(|(nonce, _)| *nonce)
+                .collect();
+            for nonce in relayed {
+                if let Some((_, answer)) = state.commands.remove(&nonce) {
+                    let _ = answer.send(Err(detail.clone()));
+                }
+            }
             waiting
                 .into_iter()
                 .filter_map(|thread| state.pending.remove(&thread))
@@ -1779,6 +1993,14 @@ impl Shared {
     async fn reply(&self, message: IncomingMessage, answer: impl Into<Answer>) {
         (self.options.reply_in_channel)(message, answer.into()).await;
     }
+}
+
+/// Whether a command acts on a node's host rather than on a session.
+fn is_node_command(word: &str) -> bool {
+    matches!(
+        word,
+        "!gc" | "!drain" | "!undrain" | "!restart" | "!shutdown"
+    )
 }
 
 /// Opens a channel to a node and exchanges `Hello`s on it.
