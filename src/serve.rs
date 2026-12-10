@@ -1602,7 +1602,7 @@ async fn run_head(
         None => chat_threads,
     };
     let responses = budget.responses();
-    let (reply_in_channel, _reply_with_file) = reply_callbacks(
+    let (reply_in_channel, reply_with_file) = reply_callbacks(
         Some(&http),
         budget,
         *served_channel,
@@ -1649,6 +1649,7 @@ async fn run_head(
         dial: Arc::new(SshDial::new(&config.state_dir, log.clone())),
         threads,
         reply_in_channel,
+        reply_with_file,
         registry: Arc::clone(&registry),
         provider,
         model,
@@ -2387,7 +2388,8 @@ async fn run(
                                 from_interface: false,
                             })
                             .await
-                    }) as crate::node::daemon::BoxFuture<'static, Answer>
+                    })
+                        as crate::node::daemon::BoxFuture<'static, crate::node::protocol::Relayed>
                 })
             }),
             log: log.clone(),

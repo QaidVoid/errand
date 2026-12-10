@@ -207,6 +207,7 @@ fn head(
             replies.lock().expect("the reply lock").push(answer.words());
             Box::pin(async {})
         }),
+        reply_with_file: Arc::new(|_, _, _, _| Box::pin(async { true })),
         registry: Arc::new(Mutex::new(registry)),
         provider: "acme".to_owned(),
         model: "muse-lite".to_owned(),

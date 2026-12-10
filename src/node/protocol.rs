@@ -281,6 +281,23 @@ pub struct ModelsRefresh {
     pub providers: Vec<ProviderRefresh>,
 }
 
+/// What a node made of a command the head relayed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Relayed {
+    /// Words, or a card, for the head to post.
+    Said(Answer),
+    /// A file to post, such as a picture drawn or a text read aloud.
+    File {
+        /// The file name, with the extension the bytes declare.
+        name: String,
+        /// The bytes to post.
+        bytes: Vec<u8>,
+        /// What the file is posted with.
+        caption: String,
+    },
+}
+
 /// One message on the link between a head and a node.
 ///
 /// The tag names the message and every variant carries its own format
@@ -474,8 +491,8 @@ pub enum Frame {
         version: u8,
         /// The nonce of the command this answers.
         nonce: u64,
-        /// What the node said.
-        answer: Answer,
+        /// What the node said or made.
+        answer: Relayed,
     },
     /// Tells the other side that the link is closing.
     Shutdown {

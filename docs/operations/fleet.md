@@ -220,6 +220,13 @@ answer under the node's name. Typed in a session's thread, the same command
 needs no name and goes to the node running that session. `!facts` and
 `!forget` are answered by the head from the fleet's memory, described below.
 
+`!gen-image` and `!gen-speech` in the channel need a provider, which the head
+does not hold, so the head relays each to the first configured node it can
+reach. That node draws the picture or reads the text aloud and sends the file
+back, and the head posts it in the channel, or posts why there is none. Every
+node is expected to configure the same `agent.imageGen` and
+`agent.speechGen`. In a session's thread the session makes them itself.
+
 ## Memory
 
 The fleet keeps one memory, on the head, in `memory.db` under the head's

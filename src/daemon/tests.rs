@@ -4120,3 +4120,37 @@ async fn a_cold_session_with_an_absent_state_directory_is_logged_and_forgotten()
     )
     .await;
 }
+
+/// A picture a head relays is drawn here and handed back as a file, since
+/// the head has no provider to draw with and posts it itself.
+#[tokio::test]
+async fn a_picture_the_head_relays_comes_back_as_a_file() {
+    let (asked, draw) = drawing();
+    with_daemon(image_case("acme/pic", Some(draw)), |harness| {
+        Box::pin(async move {
+            let relayed = harness
+                .daemon
+                .answer_for_head(IncomingMessage {
+                    id: "m1".to_owned(),
+                    author_id: OWNER.to_owned(),
+                    channel_id: String::new(),
+                    author_name: None,
+                    content: "!gen-image a lighthouse".to_owned(),
+                    attachments: Vec::new(),
+                    from_interface: false,
+                })
+                .await;
+
+            let crate::node::protocol::Relayed::File { bytes, .. } = relayed else {
+                panic!("a drawn picture comes back as a file: {relayed:?}");
+            };
+            assert_eq!(bytes, PNG.to_vec());
+            assert_eq!(asked.lock().unwrap().len(), 1);
+            assert!(
+                harness.files.lock().unwrap().is_empty(),
+                "the head posts it"
+            );
+        })
+    })
+    .await;
+}

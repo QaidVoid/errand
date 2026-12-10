@@ -18,7 +18,7 @@ use crate::daemon::RefreshModels;
 use crate::log::{LogValue, Logger, fields};
 use crate::memory::handle::{HeadMemory, MemoryAnswer, SendAsk};
 use crate::node::protocol::{
-    EndCause, FRAME_VERSION, Frame, Limits, Message, ModelsRefresh, Refusal, RejectReason,
+    EndCause, FRAME_VERSION, Frame, Limits, Message, ModelsRefresh, Refusal, RejectReason, Relayed,
     ServedModel, Spec, UsageWindow, events_behind,
 };
 use crate::provider::discover::Catalog;
@@ -185,7 +185,7 @@ pub struct NodeDaemonOptions {
 
 /// Runs a command that acts on the node itself, such as `!gc` or `!drain`,
 /// for someone the head has already allowed it.
-pub type HostCommand = Arc<dyn Fn(Message) -> BoxFuture<'static, Answer> + Send + Sync>;
+pub type HostCommand = Arc<dyn Fn(Message) -> BoxFuture<'static, Relayed> + Send + Sync>;
 
 struct State {
     /// The last sequence the head has for each thread: what it named in its
@@ -496,7 +496,9 @@ impl NodeDaemon {
                 );
                 run(message).await
             }
-            None => Answer::Text("this node takes no commands from its head".to_owned()),
+            None => Relayed::Said(Answer::Text(
+                "this node takes no commands from its head".to_owned(),
+            )),
         };
         Frame::Answered {
             version: FRAME_VERSION,

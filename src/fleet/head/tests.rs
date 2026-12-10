@@ -18,6 +18,7 @@ use crate::fleet::registry::NodeRegistry;
 use crate::log::{LogFields, Logger};
 use crate::memory::handle::{MemoryAnswer, MemoryAsk};
 use crate::memory::store::{MemoryStore, Scope};
+use crate::node::protocol::Relayed;
 use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, ModelsRefresh, RejectReason};
 use crate::provider::discover::{ProviderRefresh, ProviderRefreshResult};
 use crate::session::event::{Answer, Card, CardColor, EndReason, SessionEvent};
@@ -412,12 +413,16 @@ impl ThreadFactory for FakeThreads {
 }
 
 /// A head over scripted nodes, with what it made and said kept for checks.
+/// Files posted to the channel, by name and bytes.
+type Posted = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
 struct Harness {
     head: Head,
     nodes: Arc<Nodes>,
     threads: Arc<FakeThreads>,
     replies: Arc<Mutex<Vec<String>>>,
     cards: Arc<Mutex<Vec<Card>>>,
+    files: Posted,
     state: Arc<tempfile::TempDir>,
 }
 
@@ -443,8 +448,10 @@ fn harness_over(
     registry.load();
     let replies = Arc::new(Mutex::new(Vec::new()));
     let cards = Arc::new(Mutex::new(Vec::new()));
+    let files: Posted = Arc::default();
     let kept = Arc::clone(&replies);
     let drawn = Arc::clone(&cards);
+    let posted = Arc::clone(&files);
     let head = Head::new(HeadOptions {
         config: config(),
         placer: Arc::new(Placer::new(Some(fleet))),
@@ -456,6 +463,10 @@ fn harness_over(
             }
             kept.lock().expect("the reply lock").push(answer.words());
             Box::pin(async {})
+        }),
+        reply_with_file: Arc::new(move |_, name: String, bytes: Vec<u8>, _| {
+            posted.lock().expect("the file lock").push((name, bytes));
+            Box::pin(async { true })
         }),
         registry: Arc::new(Mutex::new(registry)),
         provider: "acme".to_owned(),
@@ -474,6 +485,7 @@ fn harness_over(
         threads,
         replies,
         cards,
+        files,
         state,
     }
 }
@@ -1723,7 +1735,7 @@ async fn only_work_in_the_channel_starts_a_session() {
         "!usage",
         "!status",
         "!help",
-        "!gen-image a cat",
+        "!compact",
         "!play song",
         "!!! aside",
     ] {
@@ -2028,7 +2040,7 @@ async fn a_node_command_reaches_the_node_it_names() {
             Frame::Answered {
                 version: FRAME_VERSION,
                 nonce,
-                answer: Answer::Text("nothing is cold".to_owned()),
+                answer: Relayed::Said(Answer::Text("nothing is cold".to_owned())),
             },
         );
     };
@@ -2161,7 +2173,7 @@ async fn a_node_command_in_a_thread_goes_to_its_node() {
             Frame::Answered {
                 version: FRAME_VERSION,
                 nonce,
-                answer: Answer::Text("nothing is cold".to_owned()),
+                answer: Relayed::Said(Answer::Text("nothing is cold".to_owned())),
             },
         );
     };
@@ -2180,5 +2192,102 @@ async fn a_node_command_in_a_thread_goes_to_its_node() {
             .received("build-1")
             .iter()
             .any(|frame| matches!(frame, Frame::Deliver { .. }))
+    );
+}
+
+/// A picture asked for in the channel is made on the first node that can be
+/// reached and posted there as a file.
+#[tokio::test]
+async fn a_picture_is_drawn_on_a_reachable_node_and_posted() {
+    let fleet = fleet(&[("build-1", 2), ("build-2", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[("build-1", Script::Unreachable)]));
+
+    let answering = async {
+        let nonce = loop {
+            let relayed =
+                harness
+                    .nodes
+                    .received("build-2")
+                    .into_iter()
+                    .find_map(|frame| match frame {
+                        Frame::Command { nonce, message, .. } => Some((nonce, message.content)),
+                        _ => None,
+                    });
+            if let Some((nonce, content)) = relayed {
+                assert_eq!(content, "!gen-image a lighthouse");
+                break nonce;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        harness.nodes.push(
+            "build-2",
+            Frame::Answered {
+                version: FRAME_VERSION,
+                nonce,
+                answer: Relayed::File {
+                    name: "lighthouse.png".to_owned(),
+                    bytes: vec![1, 2, 3],
+                    caption: "a lighthouse".to_owned(),
+                },
+            },
+        );
+    };
+    let asked = channel("!gen-image a lighthouse");
+    let (said, ()) = tokio::join!(harness.head.run_command(&asked), answering);
+
+    assert_eq!(said, "drew it, and the picture is in the channel");
+    assert_eq!(
+        *harness.files.lock().expect("the file lock"),
+        vec![("lighthouse.png".to_owned(), vec![1, 2, 3])]
+    );
+}
+
+/// A node that cannot make the picture says why, in the channel.
+#[tokio::test]
+async fn a_picture_a_node_cannot_draw_is_explained() {
+    let fleet = fleet(&[("build-1", 2)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+
+    let answering = async {
+        let nonce = loop {
+            let relayed =
+                harness
+                    .nodes
+                    .received("build-1")
+                    .into_iter()
+                    .find_map(|frame| match frame {
+                        Frame::Command { nonce, .. } => Some(nonce),
+                        _ => None,
+                    });
+            if let Some(nonce) = relayed {
+                break nonce;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        harness.nodes.push(
+            "build-1",
+            Frame::Answered {
+                version: FRAME_VERSION,
+                nonce,
+                answer: Relayed::Said(Answer::Text("no speech model is configured".to_owned())),
+            },
+        );
+    };
+    tokio::join!(
+        harness
+            .head
+            .handle(raw("m-1", "!gen-speech hello"), InboundDecision::Start),
+        answering
+    );
+
+    assert_eq!(harness.replies(), vec!["no speech model is configured"]);
+    assert!(harness.files.lock().expect("the file lock").is_empty());
+    assert!(
+        harness
+            .threads
+            .views
+            .lock()
+            .expect("the view lock")
+            .is_empty()
     );
 }

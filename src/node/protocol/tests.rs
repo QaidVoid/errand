@@ -299,7 +299,18 @@ fn asks() -> Vec<Frame> {
         Frame::Answered {
             version: FRAME_VERSION,
             nonce: 4,
-            answer: crate::session::event::Answer::Text("nothing is cold".to_owned()),
+            answer: super::Relayed::Said(crate::session::event::Answer::Text(
+                "nothing is cold".to_owned(),
+            )),
+        },
+        Frame::Answered {
+            version: FRAME_VERSION,
+            nonce: 5,
+            answer: super::Relayed::File {
+                name: "lighthouse.png".to_owned(),
+                bytes: vec![1, 2, 3],
+                caption: "a lighthouse".to_owned(),
+            },
         },
     ]
 }
@@ -407,6 +418,7 @@ const ALLOWED_KEYS: &[&str] = &[
     "now",
     "facts",
     "createdAt",
+    "said",
 ];
 
 fn keys(value: &Value, into: &mut Vec<String>) {

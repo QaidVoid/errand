@@ -32,7 +32,10 @@ use crate::chat::inbound::{InboundDecision, RawMessage};
 use crate::chat::render::thread_name;
 use crate::chat::render::{listed_models, model_pages, models_refresh_report, usage_card};
 use crate::config::live::LiveConfig;
-use crate::daemon::{ReplyInChannel, SlashCommand, answer_about_memory};
+use crate::daemon::{
+    IMAGE_GENERATION, ReplyInChannel, ReplyWithFile, SPEECH_GENERATION, SlashCommand,
+    answer_about_memory, posted_reply,
+};
 use crate::fleet::placement::{
     Channel, ConfiguredNode, Dial, FrameReader, FrameWriter, PlacementFailure, Placer, Reservation,
 };
@@ -41,7 +44,7 @@ use crate::log::{LogValue, Logger, fields};
 use crate::memory::handle::{self as memory, Memory, MemoryAnswer, MemoryAsk};
 use crate::memory::store::MemoryStore;
 use crate::node::protocol::{
-    Attachment, EndCause, FRAME_VERSION, Frame, Limits, Message, ModelsRefresh, Refusal,
+    Attachment, EndCause, FRAME_VERSION, Frame, Limits, Message, ModelsRefresh, Refusal, Relayed,
     ServedModel, SessionViewClass, Spec, UsageWindow, class_of,
 };
 use crate::node::ssh::Stop;
@@ -108,6 +111,8 @@ pub struct HeadOptions {
     pub threads: Arc<dyn ThreadFactory>,
     /// Posts a refusal back to the channel.
     pub reply_in_channel: ReplyInChannel,
+    /// Posts a file, a picture or a clip a node made, to the channel.
+    pub reply_with_file: ReplyWithFile,
     /// The node registry, kept current from heartbeats.
     pub registry: Arc<Mutex<NodeRegistry>>,
     /// The provider name a session starts under.
@@ -156,7 +161,7 @@ struct State {
     refreshes: BTreeMap<u64, (String, oneshot::Sender<Result<ModelsRefresh, String>>)>,
     refresh_nonce: u64,
     /// Commands relayed to a node, by the nonce it echoes back.
-    commands: BTreeMap<u64, (String, oneshot::Sender<Result<Answer, String>>)>,
+    commands: BTreeMap<u64, (String, oneshot::Sender<Result<Relayed, String>>)>,
     generation: u64,
 }
 
@@ -376,7 +381,9 @@ impl Head {
                     return;
                 }
                 if is_addressed_to_bot(&message.content) {
-                    if is_command(&message.content) {
+                    if is_generation(first_word(&message.content)) {
+                        self.shared.generate(message).await;
+                    } else if is_command(&message.content) {
                         let answer = self.shared.answer_in_channel(&message).await;
                         self.shared.reply(message, answer).await;
                     }
@@ -410,6 +417,9 @@ impl Head {
             .as_deref()
             .is_some_and(|thread_id| self.places(thread_id));
         if !placed {
+            if is_generation(word) {
+                return self.shared.generate(incoming).await;
+            }
             return self.shared.answer_in_channel(&incoming).await.words();
         }
         let thread_id = command
@@ -544,6 +554,10 @@ impl Shared {
         // an aside is people talking, and a `!` word is a command the head
         // answers itself or refuses, never a prompt for a session.
         if is_aside(&message.content) {
+            return;
+        }
+        if is_generation(first_word(&message.content)) {
+            self.generate(message).await;
             return;
         }
         if is_addressed_to_bot(&message.content) {
@@ -1425,6 +1439,88 @@ impl Shared {
             });
         }
 
+        let content = if after.is_empty() {
+            command.to_owned()
+        } else {
+            format!("{command} {after}")
+        };
+        match self.relay(node, message, content).await {
+            Ok(Relayed::Said(Answer::Text(text))) => Answer::Text(format!("{node}: {text}")),
+            Ok(Relayed::Said(Answer::Card(mut card))) => {
+                card.title = format!("{node}: {}", card.title);
+                Answer::Card(card)
+            }
+            Ok(Relayed::File { name, .. }) => Answer::Text(format!(
+                "{node} answered with a file, {name}, nobody asked for"
+            )),
+            Err(failure) => Answer::Text(failure.to_string()),
+        }
+    }
+
+    /// Draws a picture or reads a text aloud, asked for in the channel, on
+    /// the first node that can be reached, and posts it there.
+    ///
+    /// The head holds no provider key, so a node makes it. Every node serves
+    /// the same image and speech models, so any reachable one will do, tried
+    /// in the order they are configured. What the person sees in the channel
+    /// is the file, or why there is none, which is also what a slash command
+    /// acknowledges with.
+    async fn generate(self: &Arc<Self>, message: IncomingMessage) -> String {
+        let (done, file) = if first_word(&message.content) == IMAGE_GENERATION {
+            ("drew it", "picture")
+        } else {
+            ("read it", "clip")
+        };
+        let nodes: Vec<String> = self
+            .options
+            .placer
+            .nodes()
+            .iter()
+            .map(|node| node.name.clone())
+            .collect();
+        let mut unreachable = Vec::new();
+        for node in nodes {
+            let relayed = match self.relay(&node, &message, message.content.clone()).await {
+                Ok(relayed) => relayed,
+                Err(RelayFailure::Unreachable { why, .. }) => {
+                    unreachable.push(format!("{node} ({why})"));
+                    continue;
+                }
+                Err(failure) => {
+                    let said = failure.to_string();
+                    self.reply(message, said.clone()).await;
+                    return said;
+                }
+            };
+            return match relayed {
+                Relayed::File {
+                    name,
+                    bytes,
+                    caption,
+                } => {
+                    let posted =
+                        (self.options.reply_with_file)(message, name, bytes, caption).await;
+                    posted_reply(posted, done, file)
+                }
+                Relayed::Said(answer) => {
+                    let said = answer.clone().words();
+                    self.reply(message, answer).await;
+                    said
+                }
+            };
+        }
+        let said = format!("no node could be reached: {}", unreachable.join(", "));
+        self.reply(message, said.clone()).await;
+        said
+    }
+
+    /// Sends a command to one node and waits for what it made of it.
+    async fn relay(
+        self: &Arc<Self>,
+        node: &str,
+        message: &IncomingMessage,
+        content: String,
+    ) -> Result<Relayed, RelayFailure> {
         let nonce = {
             let mut state = self.lock();
             state.refresh_nonce += 1;
@@ -1441,11 +1537,7 @@ impl Shared {
                 id: message.id.clone(),
                 author_id: message.author_id.clone(),
                 author_name: message.author_name.clone(),
-                content: if after.is_empty() {
-                    command.to_owned()
-                } else {
-                    format!("{command} {after}")
-                },
+                content,
                 attachments: Vec::new(),
             },
         };
@@ -1453,27 +1545,25 @@ impl Shared {
             Ok(writer) => write(writer, frame, self.options.link_timeout).await,
             Err(error) => Err(error),
         };
-        if let Err(error) = sent {
+        if let Err(why) = sent {
             self.lock().commands.remove(&nonce);
-            return Answer::Text(format!("{node} could not be reached: {error}"));
+            return Err(RelayFailure::Unreachable {
+                node: node.to_owned(),
+                why,
+            });
         }
-        let answered = match tokio::time::timeout(self.options.command_timeout, answered).await {
-            Ok(Ok(Ok(answer))) => answer,
-            Ok(Ok(Err(lost))) => return Answer::Text(format!("{node} went away: {lost}")),
-            Ok(Err(_)) => return Answer::Text(format!("{node} went away before it answered")),
+        match tokio::time::timeout(self.options.command_timeout, answered).await {
+            Ok(Ok(Ok(relayed))) => Ok(relayed),
+            Ok(Ok(Err(lost))) => Err(RelayFailure::Failed(format!("{node} went away: {lost}"))),
+            Ok(Err(_)) => Err(RelayFailure::Failed(format!(
+                "{node} went away before it answered"
+            ))),
             Err(_) => {
                 self.lock().commands.remove(&nonce);
-                return Answer::Text(format!(
+                Err(RelayFailure::Failed(format!(
                     "{node} did not answer within {}s; it may still be working",
                     self.options.command_timeout.as_secs()
-                ));
-            }
-        };
-        match answered {
-            Answer::Text(text) => Answer::Text(format!("{node}: {text}")),
-            Answer::Card(mut card) => {
-                card.title = format!("{node}: {}", card.title);
-                Answer::Card(card)
+                )))
             }
         }
     }
@@ -1993,6 +2083,30 @@ impl Shared {
     async fn reply(&self, message: IncomingMessage, answer: impl Into<Answer>) {
         (self.options.reply_in_channel)(message, answer.into()).await;
     }
+}
+
+/// Why a command relayed to a node came to nothing.
+enum RelayFailure {
+    /// The node could not be sent the command at all.
+    Unreachable { node: String, why: String },
+    /// The node had it, and then went away or did not answer in time.
+    Failed(String),
+}
+
+impl std::fmt::Display for RelayFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RelayFailure::Unreachable { node, why } => {
+                write!(f, "{node} could not be reached: {why}")
+            }
+            RelayFailure::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+/// Whether a command asks for a picture or a clip, which a node makes.
+fn is_generation(word: &str) -> bool {
+    word == IMAGE_GENERATION || word == SPEECH_GENERATION
 }
 
 /// Whether a command acts on a node's host rather than on a session.

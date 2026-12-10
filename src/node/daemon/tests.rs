@@ -11,7 +11,7 @@ use crate::config::schema::EgressMode;
 use crate::daemon::RefreshModels;
 use crate::log::{LogFields, Logger};
 use crate::memory::handle::{HeadMemory, Memory, MemoryAnswer};
-use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, Limits};
+use crate::node::protocol::{EndCause, FRAME_VERSION, Frame, Limits, Relayed};
 use crate::provider::usage::Provider429Counter;
 use crate::session::event::Answer;
 use crate::session::event_log::EventRecord;
@@ -601,7 +601,7 @@ async fn a_relayed_command_is_run_and_answered() {
     let mut options = daemon(Arc::new(FakeOps::default())).options;
     options.host_command = Some(Arc::new(move |message: crate::node::protocol::Message| {
         into.lock().expect("ran").push(message.content);
-        Box::pin(async { Answer::Text("collected".to_owned()) })
+        Box::pin(async { Relayed::Said(Answer::Text("collected".to_owned())) })
     }));
     let node = NodeDaemon::new(options);
 
@@ -626,7 +626,7 @@ async fn a_relayed_command_is_run_and_answered() {
         vec![Frame::Answered {
             version: FRAME_VERSION,
             nonce: 9,
-            answer: Answer::Text("collected".to_owned()),
+            answer: Relayed::Said(Answer::Text("collected".to_owned())),
         }]
     );
 }

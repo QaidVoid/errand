@@ -27,6 +27,7 @@ use crate::log::now_ms;
 use crate::log::{LogValue, Logger, fields};
 use crate::memory::handle::Memory;
 use crate::memory::store::Scope;
+use crate::node::protocol::Relayed;
 use crate::provider::discover::{Catalog, ProviderRefresh};
 use crate::provider::images::{Picture, endpoint_with_effort};
 use crate::provider::speech;
@@ -148,7 +149,7 @@ pub fn create_sandbox(
 
 /// What a slash command that posts a file to the channel answers, once it
 /// knows whether the file went out.
-fn posted_reply(posted: bool, done: &str, file: &str) -> String {
+pub fn posted_reply(posted: bool, done: &str, file: &str) -> String {
     if posted {
         format!("{done}, and the {file} is in the channel")
     } else {
@@ -354,10 +355,10 @@ pub type ReplyWithFile = Arc<
 >;
 
 /// The one command that starts work from the channel itself.
-const IMAGE_GENERATION: &str = "!gen-image";
+pub const IMAGE_GENERATION: &str = "!gen-image";
 
 /// The other one: a clip needs no conversation to live in either.
-const SPEECH_GENERATION: &str = "!gen-speech";
+pub const SPEECH_GENERATION: &str = "!gen-speech";
 
 /// Everything the daemon needs, with the transport injected for testability.
 pub struct DaemonOptions {
@@ -722,21 +723,44 @@ impl Daemon {
         }
     }
 
-    /// Runs a command that acts on this host, relayed by a head that has
-    /// already decided the person may.
+    /// Runs a command relayed by a head: one that acts on this host, which
+    /// the head has already decided the person may run, or a picture or clip
+    /// asked for in the channel, which the head cannot make itself.
     ///
     /// A node keeps no chat configuration, so it has no operators of its own
     /// to check against; the head it serves is the only one that can reach
     /// it, over a link it authenticated.
-    pub async fn answer_for_head(&self, message: IncomingMessage) -> Answer {
-        match first_word(&message.content) {
-            "!drain" | "!undrain" | "!restart" => Answer::Card(self.maintain_as_operator(&message)),
-            "!gc" => self.collect(&message.content, &message.author_id).await,
-            "!shutdown" => Answer::Text(self.power_off_now(&message.author_id).await),
-            other => Answer::Text(format!(
+    pub async fn answer_for_head(&self, message: IncomingMessage) -> Relayed {
+        let made = match first_word(&message.content) {
+            "!drain" | "!undrain" | "!restart" => {
+                return Relayed::Said(Answer::Card(self.maintain_as_operator(&message)));
+            }
+            "!gc" => {
+                return Relayed::Said(self.collect(&message.content, &message.author_id).await);
+            }
+            "!shutdown" => {
+                return Relayed::Said(Answer::Text(self.power_off_now(&message.author_id).await));
+            }
+            IMAGE_GENERATION => self
+                .picture_for(&message.content)
+                .await
+                .map(|picture| (picture.name, picture.bytes, picture.caption)),
+            SPEECH_GENERATION => self
+                .clip_for(&message.content)
+                .await
+                .map(|clip| (clip.name, clip.bytes, clip.caption)),
+            other => Err(format!(
                 "this node does not take `{}` from its head",
                 crate::chat::render::inert(other)
             )),
+        };
+        match made {
+            Ok((name, bytes, caption)) => Relayed::File {
+                name,
+                bytes,
+                caption,
+            },
+            Err(why) => Relayed::Said(Answer::Text(why)),
         }
     }
 
@@ -1307,27 +1331,7 @@ impl Daemon {
     /// is one call, and opening a conversation to make one is what used to
     /// send the prompt to a chat model instead.
     async fn draw_into_channel(&self, message: &IncomingMessage) {
-        let asked = match image_args(argument_of(&message.content, IMAGE_GENERATION)) {
-            Ok(asked) => asked,
-            Err(refused) => {
-                (self.options.reply_in_channel)(message.clone(), refused.into()).await;
-                return;
-            }
-        };
-        if asked.prompt.is_empty() {
-            (self.options.reply_in_channel)(
-                message.clone(),
-                "say what to generate, as `!gen-image [--effort <level>] <prompt>`"
-                    .to_owned()
-                    .into(),
-            )
-            .await;
-            return;
-        }
-        match self
-            .draw(asked.model, asked.effort.as_deref(), asked.prompt)
-            .await
-        {
+        match self.picture_for(&message.content).await {
             Ok(drawn) => {
                 (self.options.reply_with_file)(
                     message.clone(),
@@ -1350,17 +1354,7 @@ impl Daemon {
     /// posted as an upload. No session, no thread, and no sandbox, as for a
     /// picture.
     async fn speak_into_channel(&self, message: &IncomingMessage) {
-        let asked = match speech_args(argument_of(&message.content, SPEECH_GENERATION)) {
-            Ok(asked) => asked,
-            Err(refused) => {
-                (self.options.reply_in_channel)(message.clone(), refused.into()).await;
-                return;
-            }
-        };
-        match self
-            .read_aloud(asked.voice, asked.language, asked.text)
-            .await
-        {
+        match self.clip_for(&message.content).await {
             Ok(clip) => {
                 (self.options.reply_with_file)(
                     message.clone(),
@@ -1374,6 +1368,25 @@ impl Daemon {
                 (self.options.reply_in_channel)(message.clone(), reason.into()).await;
             }
         }
+    }
+
+    /// The picture `!gen-image` asks for, or why there is none.
+    async fn picture_for(&self, content: &str) -> Result<Picture, String> {
+        let asked = image_args(argument_of(content, IMAGE_GENERATION))?;
+        if asked.prompt.is_empty() {
+            return Err(
+                "say what to generate, as `!gen-image [--effort <level>] <prompt>`".to_owned(),
+            );
+        }
+        self.draw(asked.model, asked.effort.as_deref(), asked.prompt)
+            .await
+    }
+
+    /// The clip `!gen-speech` asks for, or why there is none.
+    async fn clip_for(&self, content: &str) -> Result<speech::Clip, String> {
+        let asked = speech_args(argument_of(content, SPEECH_GENERATION))?;
+        self.read_aloud(asked.voice, asked.language, asked.text)
+            .await
     }
 
     /// Draws one picture, with the model and effort it was asked for.
