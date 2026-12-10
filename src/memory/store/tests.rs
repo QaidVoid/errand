@@ -179,7 +179,7 @@ fn being_forgotten_removes_the_facts_and_the_name_and_says_how_many() {
         memory
             .render("u1", DEFAULT_MEMORY_BUDGET)
             .expect("rendered"),
-        ""
+        "You are talking to somebody in a chat thread; their handle is <@u1>."
     );
     memory.close().expect("closes");
 }
@@ -199,22 +199,23 @@ fn a_name_is_kept_and_updated_when_it_changes() {
     memory.close().expect("closes");
 }
 
-/// Somebody new must cost no context at all.
+/// Somebody new costs one line: their handle, which their notes are filed
+/// by. A project nothing is known about costs nothing.
 #[test]
-fn nothing_known_about_somebody_renders_nothing() {
+fn somebody_new_is_given_only_their_handle() {
     let memory = store();
 
     assert_eq!(
         memory
             .render("nobody", DEFAULT_MEMORY_BUDGET)
             .expect("rendered"),
-        ""
+        "You are talking to somebody in a chat thread; their handle is <@nobody>."
     );
     assert_eq!(
         memory
             .render_for_speaker("nobody", DEFAULT_MEMORY_BUDGET)
             .expect("rendered"),
-        ""
+        "[context: You are talking to somebody in a chat thread; their handle is <@nobody>.]"
     );
     assert_eq!(
         memory
@@ -237,7 +238,7 @@ fn what_is_known_is_rendered_as_the_agent_will_read_it() {
         .render("u1", DEFAULT_MEMORY_BUDGET)
         .expect("rendered");
 
-    assert!(block.contains("You are talking to amelia."));
+    assert!(block.contains("You are talking to amelia; their handle is <@u1>."));
     assert!(block.contains("- prefers jj over git"));
     memory.close().expect("closes");
 }

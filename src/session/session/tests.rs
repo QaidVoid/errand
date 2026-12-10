@@ -2646,7 +2646,9 @@ async fn what_is_remembered_is_written_into_the_agents_own_prompt() {
                         .display()
                         .to_string()
                 );
-                assert!(written.contains("You are talking to amelia."));
+                assert!(written.contains(&format!(
+                    "You are talking to amelia; their handle is <@{OWNER}>."
+                )));
                 assert!(written.contains("prefers jj over git"));
                 assert!(written.contains("the build is deno task check"));
                 // The block tells the agent its recall is here, not in the
@@ -2677,7 +2679,7 @@ async fn what_the_agent_writes_down_is_remembered_when_the_turn_settles() {
             Box::pin(async move {
                 std::fs::write(
                     std::path::Path::new(&harness.state_dir).join("remember.md"),
-                    "- likes short commits\n",
+                    format!("- <@{OWNER}> likes short commits\n"),
                 )
                 .unwrap();
                 std::fs::write(
@@ -2716,6 +2718,55 @@ async fn what_the_agent_writes_down_is_remembered_when_the_turn_settles() {
     .await;
 }
 
+/// A note is filed under the person it names, and only if they have spoken
+/// in the session. One that names nobody, or somebody who never took part,
+/// is thrown away rather than pinned on whoever spoke last.
+#[tokio::test(start_paused = true)]
+async fn a_note_is_filed_only_under_the_participant_it_names() {
+    let memory = Arc::new(MemoryStore::open(":memory:").expect("the store opens"));
+
+    with_session(
+        SessionTestCase {
+            guest_ids: vec![GUEST.to_owned()],
+            memory: Some(Memory::Local(Arc::clone(&memory))),
+            ..Default::default()
+        },
+        |harness| {
+            Box::pin(async move {
+                harness
+                    .session
+                    .handle(message_from("have a look at the tests", GUEST, "m2"))
+                    .await;
+                std::fs::write(
+                    std::path::Path::new(&harness.state_dir).join("remember.md"),
+                    format!(
+                        "- <@{GUEST}> reviews on weekends\n\
+                         - <@{OWNER}>: likes short commits\n\
+                         - <@{STRANGER}> was mentioned once\n\
+                         - names nobody at all\n"
+                    ),
+                )
+                .unwrap();
+
+                harness.run_turn().await;
+
+                let about = |who: &str| -> Vec<String> {
+                    memory
+                        .facts_for(Scope::User, who, 100)
+                        .unwrap()
+                        .into_iter()
+                        .map(|fact| fact.fact)
+                        .collect()
+                };
+                assert_eq!(about(GUEST), ["reviews on weekends".to_owned()]);
+                assert_eq!(about(OWNER), ["likes short commits".to_owned()]);
+                assert!(about(STRANGER).is_empty());
+            })
+        },
+    )
+    .await;
+}
+
 /// Notes the head could not be reached to store stay where the agent wrote
 /// them, to be stored after a later turn instead of lost.
 #[tokio::test(start_paused = true)]
@@ -2728,14 +2779,12 @@ async fn notes_wait_in_their_file_while_the_head_is_unreachable() {
         |harness| {
             Box::pin(async move {
                 let notes = std::path::Path::new(&harness.state_dir).join("remember.md");
-                std::fs::write(&notes, "- likes short commits\n").unwrap();
+                let written = format!("- <@{OWNER}> likes short commits\n");
+                std::fs::write(&notes, &written).unwrap();
 
                 harness.run_turn().await;
 
-                assert_eq!(
-                    std::fs::read_to_string(&notes).unwrap(),
-                    "- likes short commits\n"
-                );
+                assert_eq!(std::fs::read_to_string(&notes).unwrap(), written);
             })
         },
     )

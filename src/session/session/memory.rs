@@ -160,36 +160,24 @@ impl Running {
         let Some(memory) = self.options.memory.clone() else {
             return;
         };
-
-        // Attributed to whoever spoke this turn, not to the session's owner:
-        // in a shared thread the facts being recorded are about the person
-        // talking.
-        let about = self
-            .last_speaker_id
-            .clone()
-            .unwrap_or_else(|| self.options.owner_id.clone());
-        let stored = self.harvest(&memory, NOTES_FILENAME, true, &about).await
+        let stored = self.harvest(&memory, NOTES_FILENAME, None).await
             + self
                 .harvest(
                     &memory,
                     PROJECT_NOTES_FILENAME,
-                    false,
-                    &self.options.project.name,
+                    Some(&self.options.project.name),
                 )
                 .await;
-
         if stored > 0 {
             self.log.info(
                 "recorded facts from a turn",
-                &fields([
-                    ("stored", LogValue::from(stored)),
-                    ("about", LogValue::from(about.as_str())),
-                ]),
+                &fields([("stored", LogValue::from(stored))]),
             );
         }
     }
 
-    /// Reads one notes file and stores what it holds.
+    /// Reads one notes file and stores what it holds: under `project` when
+    /// one is given, and otherwise under the person each line names.
     ///
     /// The file is emptied rather than deleted, so the agent's next append
     /// lands in a file it already knows exists and no line is ever ingested
@@ -199,8 +187,7 @@ impl Running {
         &self,
         memory: &Memory,
         filename: &str,
-        user_scope: bool,
-        subject: &str,
+        project: Option<&str>,
     ) -> usize {
         let contents =
             match paths::read_beneath(&self.options.state_dir, filename, paths::MAX_READ_BYTES) {
@@ -229,15 +216,19 @@ impl Running {
                 Err(_) => return 0,
             };
 
-        let scope = if user_scope {
-            Scope::User
-        } else {
-            Scope::Project
-        };
         let mut stored = 0;
-        for fact in parse_notes(&contents) {
+        let mut unowned = 0_usize;
+        for line in parse_notes(&contents) {
+            let (scope, subject, fact) = if let Some(project) = project {
+                (Scope::Project, project.to_owned(), line)
+            } else if let Some((subject, fact)) = self.named_participant(&line) {
+                (Scope::User, subject, fact)
+            } else {
+                unowned += 1;
+                continue;
+            };
             match memory
-                .remember(scope, subject, &fact, &self.options.id, now_ms())
+                .remember(scope, &subject, &fact, &self.options.id, now_ms())
                 .await
             {
                 Ok(true) => stored += 1,
@@ -251,10 +242,30 @@ impl Running {
                 }
             }
         }
+        if unowned > 0 {
+            self.log.warn(
+                "notes that named nobody who took part were thrown away",
+                &fields([("lines", LogValue::from(unowned))]),
+            );
+        }
         // A fact offered again is deduplicated, so a failure to empty the
         // file is not worth failing on.
         let _ = paths::truncate_beneath(&self.options.state_dir, filename);
         stored
+    }
+
+    /// Who a note is about, and what it says of them, when it starts with
+    /// the handle of somebody who has spoken in this session.
+    ///
+    /// Anything else is refused rather than guessed at: a note filed under
+    /// the wrong person is told to every later session of theirs.
+    fn named_participant(&self, line: &str) -> Option<(String, String)> {
+        let rest = line.strip_prefix("<@")?;
+        let end = rest.find('>')?;
+        let subject = parse_user_id(&line[..end + 3])?;
+        let fact = rest[end + 1..].trim_start_matches([' ', ':', '-']).trim();
+        let present = subject == self.options.owner_id || self.introduced.contains(&subject);
+        (present && !fact.is_empty()).then(|| (subject, fact.to_owned()))
     }
 
     /// Who or what a memory command was aimed at.

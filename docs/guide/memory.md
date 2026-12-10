@@ -5,7 +5,7 @@ errand keeps two kinds of short facts between conversations.
 
 | Kind | Follows | Good for |
 | --- | --- | --- |
-| **About a person** | Whoever is speaking, into any thread they open | Preferences, how they like things done, what they are working on |
+| **About a person** | That person, into any thread they open | Preferences, how they like things done, what they are working on |
 | **About a project** | The working directory, whoever starts the next thread | Conventions, approaches already rejected, where things live |
 
 ## How a fact is stored
@@ -13,8 +13,17 @@ errand keeps two kinds of short facts between conversations.
 The sandbox cannot call back into the daemon, so remembering is a file write.
 The agent appends a line to one of two files in its state directory:
 
-- `remember.md` for a fact about the person
+- `remember.md` for a fact about a person
 - `project-notes.md` for a fact about the project
+
+Each line in `remember.md` starts with the handle of the person it is about,
+as in `<@1234> prefers short answers`. The agent is given each participant's
+handle: the owner's in its prompt, and anyone else's with their first message.
+A line is stored only under a handle that belongs to somebody who has spoken in
+the session. A line with no handle, or with the handle of someone who was only
+mentioned, is thrown away and counted in the log. Nothing is filed under
+whoever happened to speak last, so a remark about one person cannot end up in
+another person's memory.
 
 After each turn the daemon reads both files, stores what it finds, and empties
 them. Storing is idempotent, so a fact offered twice is kept once.

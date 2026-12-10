@@ -283,18 +283,21 @@ impl MemoryStore {
     /// prompt.
     ///
     /// Newest facts win the budget, because a contradiction is usually a
-    /// correction. Returns an empty string when there is nothing worth
-    /// sending, so somebody new costs no context at all.
+    /// correction. Somebody new is still named, with their handle, since a
+    /// note about them is filed by it.
     pub fn render(&self, user_id: &str, budget: usize) -> rusqlite::Result<String> {
         let name = self.display_name(user_id)?;
         let facts = self.facts_for(Scope::User, user_id, DEFAULT_FACT_LIMIT)?;
-        if name.is_none() && facts.is_empty() {
-            return Ok(String::new());
-        }
 
+        // Always said, even about somebody new: a note about a person is
+        // filed only under the handle it starts with, so the agent has to
+        // know each person's.
+        let handle = handle(user_id);
         let header = match name {
-            None => "You are talking to somebody in a chat thread.".to_owned(),
-            Some(name) => format!("You are talking to {name}."),
+            None => {
+                format!("You are talking to somebody in a chat thread; their handle is {handle}.")
+            }
+            Some(name) => format!("You are talking to {name}; their handle is {handle}."),
         };
         let mut lines = vec![header.clone()];
         let mut used = header.len();
@@ -331,9 +334,6 @@ impl MemoryStore {
     /// not once per turn.
     pub fn render_for_speaker(&self, user_id: &str, budget: usize) -> rusqlite::Result<String> {
         let block = self.render(user_id, budget)?;
-        if block.is_empty() {
-            return Ok(String::new());
-        }
         let joined = collapse_newlines(&block);
         Ok(format!("[context: {joined}]"))
     }
@@ -441,13 +441,14 @@ pub fn memory_instructions(notes_path: &str, project_notes_path: &str) -> String
         "nothing, and what you know is above, not in them. Never record secrets,".to_owned(),
         "credentials, or anything you were told in confidence.".to_owned(),
         String::new(),
-        format!("About the person speaking: append to {notes_path}. Their preferences, how"),
-        "they want things done, what they are working on. More than one person may".to_owned(),
-        "take part here; what is known about somebody new is given to you at the".to_owned(),
-        "start of their first message, and facts are held per person.".to_owned(),
-        "Everything in this file is filed under whoever spoke last, so write only".to_owned(),
-        "about them. Leave out what you learn about anyone else, even someone".to_owned(),
-        "mentioned or present, or it will be told about the wrong person.".to_owned(),
+        format!("About people: append to {notes_path}. Their preferences, how they want"),
+        "things done, what they are working on. More than one person may take part".to_owned(),
+        "here; each one's handle is given above or at the start of their first".to_owned(),
+        "message, with what is known about them, and facts are held per person.".to_owned(),
+        "Start every line with the handle of the person it is about, as in".to_owned(),
+        "`<@1234> prefers short answers`. Only people who have spoken in this".to_owned(),
+        "thread can be remembered. A line with no handle, or with anyone else's, is".to_owned(),
+        "thrown away, so never write about someone who is only mentioned.".to_owned(),
         String::new(),
         format!("About this project: append to {project_notes_path}. Decisions taken and why,"),
         "conventions, where things live, approaches already tried and rejected.".to_owned(),
@@ -456,6 +457,12 @@ pub fn memory_instructions(notes_path: &str, project_notes_path: &str) -> String
         "reader who was not present.".to_owned(),
     ]
     .join("\n")
+}
+
+/// How a person is written in the agent's notes, which is also how chat
+/// mentions them.
+pub fn handle(user_id: &str) -> String {
+    format!("<@{user_id}>")
 }
 
 /// Reads facts an agent wrote, one per line.
