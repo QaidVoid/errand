@@ -1086,6 +1086,26 @@ fn a_status_the_service_decided_on_is_permanent_and_a_wait_is_not() {
     }
 }
 
+/// A request the chat library refuses before sending it would be refused
+/// the same way every time, so it is not tried again.
+#[test]
+fn a_request_the_library_refuses_is_permanent() {
+    use super::classified;
+    use crate::chat::budget::ResponseCounter;
+    use crate::chat::outbox::PermanentFailure;
+
+    let observer = ResponseCounter::new();
+    let refused = classified(
+        &observer,
+        Box::new(serenity::Error::Model(
+            serenity::model::ModelError::MessageTooLong(1),
+        )),
+    );
+    assert!(refused.is::<PermanentFailure>(), "{refused}");
+    let outage = classified(&observer, Box::new(std::io::Error::other("reset")));
+    assert!(!outage.is::<PermanentFailure>(), "{outage}");
+}
+
 /// The agent's reasoning shows where it happened: one card for a run of it,
 /// which the next thing the agent says finishes, so the reply comes after.
 /// Bookkeeping in the middle of a run, which shows nothing, does not cut it.

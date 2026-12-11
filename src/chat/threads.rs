@@ -92,8 +92,9 @@ pub struct MessageHandle {
 pub type ServiceError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Marks a service failure that running the task again cannot fix, which is
-/// a response [`a_service_decision`] accepts. Anything else is worth another
-/// try.
+/// a response [`a_service_decision`] accepts or a request the chat library
+/// refused before sending it, such as a message over the length limit.
+/// Anything else is worth another try.
 ///
 /// The response is reported to `observer` before this decision is made, so a
 /// 401, 403 or 429 that reached the daemon is counted even when the decision
@@ -108,12 +109,13 @@ pub(crate) fn classified(observer: &dyn ResponseObserver, error: ServiceError) -
         let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
         observer.observe(&route, &ids, response.status_code.as_u16());
     }
-    let permanent = matches!(
-        error.downcast_ref::<serenity::Error>(),
-        Some(serenity::Error::Http(
-            serenity::http::HttpError::UnsuccessfulRequest(response),
-        )) if a_service_decision(response.status_code.as_u16())
-    );
+    let permanent = match error.downcast_ref::<serenity::Error>() {
+        Some(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(response))) => {
+            a_service_decision(response.status_code.as_u16())
+        }
+        Some(serenity::Error::Model(_)) => true,
+        _ => false,
+    };
     if permanent {
         return Box::new(PermanentFailure(error.to_string()));
     }
