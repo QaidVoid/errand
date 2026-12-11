@@ -106,6 +106,44 @@ fn a_single_line_longer_than_the_limit_is_broken_up_before_anything_else() {
     }
 }
 
+/// Inline code fences on one long line are not fences, so cutting the line
+/// where one starts does not open a block the next message repeats.
+#[test]
+fn a_long_line_of_inline_fences_splits_within_the_limit() {
+    let line = "say ```x``` again ".repeat(7_000);
+
+    let pieces = split_message(&line, MESSAGE_LIMIT);
+
+    assert!(pieces.len() > 50);
+    for piece in &pieces {
+        assert!(
+            piece.encode_utf16().count() <= MESSAGE_LIMIT,
+            "{}",
+            piece.len()
+        );
+    }
+    assert_eq!(pieces.concat(), line);
+}
+
+/// A fence whose language is too long to carry is reopened without it, so
+/// the reopened fence never pushes a message past the limit.
+#[test]
+fn a_fence_with_a_long_language_is_reopened_bare() {
+    let text = format!("```{}\n{}\n```", "l".repeat(3_000), "body\n".repeat(1_000));
+
+    let pieces = split_message(&text, MESSAGE_LIMIT);
+
+    assert!(pieces.len() > 2);
+    for piece in &pieces {
+        assert!(
+            piece.encode_utf16().count() <= MESSAGE_LIMIT,
+            "{}",
+            piece.len()
+        );
+    }
+    assert!(pieces[2].starts_with("```\nbody"), "{}", &pieces[2][..20]);
+}
+
 #[test]
 fn a_thread_is_named_after_what_was_asked() {
     let name = thread_name("fix the failing test\nand explain why");

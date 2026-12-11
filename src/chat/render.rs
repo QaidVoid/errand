@@ -102,7 +102,12 @@ const FENCE: &str = "```";
 const CLOSING_COST: usize = FENCE.len() + 1;
 
 /// Room left for a reopened fence when pre-splitting an over-long line.
-const FENCE_HEADROOM: usize = 16;
+const FENCE_HEADROOM: usize = 32;
+
+/// The longest fence language carried into a reopened fence. A longer one
+/// is left behind, so the reopened fence, its line break and the closing
+/// fence always fit the headroom.
+const REOPENED_LANGUAGE_LIMIT: usize = FENCE_HEADROOM - FENCE.len() - 1 - CLOSING_COST;
 
 /// Most entries listed in a thread before the rest is summarised.
 pub const MAX_LISTED_ENTRIES: usize = 200;
@@ -151,12 +156,16 @@ fn take_units(text: &str, limit: usize) -> String {
 
 /// Returns the fence language when the line opens or closes a fenced block,
 /// or nothing when it is ordinary text.
+///
+/// A backtick after the fence makes it inline code rather than a fence, as
+/// in markdown itself. A model that loops can write thousands of those on
+/// one line.
 fn fence_language(line: &str) -> Option<String> {
-    let trimmed = line.trim_start();
-    if !trimmed.starts_with(FENCE) {
+    let info = line.trim_start().strip_prefix(FENCE)?;
+    if info.contains('`') {
         return None;
     }
-    Some(trimmed[FENCE.len()..].trim().to_owned())
+    Some(info.trim().to_owned())
 }
 
 /// Splits text into messages that each fit the limit, preferring line
@@ -170,9 +179,19 @@ pub fn split_message(text: &str, limit: usize) -> Vec<String> {
         };
     }
 
+    // Each piece is marked with whether it starts a line, since only a
+    // line's start can open or close a fence, and the rest of a cut line
+    // starts a message of its own rather than being joined on with a line
+    // break the text never had.
     let mut lines = Vec::new();
     for line in text.split('\n') {
-        lines.extend(split_by_utf16(line, limit - FENCE_HEADROOM));
+        let pieces = split_by_utf16(line, limit - FENCE_HEADROOM);
+        lines.extend(
+            pieces
+                .into_iter()
+                .enumerate()
+                .map(|(index, piece)| (piece, index == 0)),
+        );
     }
 
     let mut chunks: Vec<String> = Vec::new();
@@ -180,7 +199,7 @@ pub fn split_message(text: &str, limit: usize) -> Vec<String> {
     let mut current_length = 0;
     let mut open_language: Option<String> = None;
 
-    for line in &lines {
+    for (line, starts_line) in &lines {
         let reserve = if open_language.is_some() {
             CLOSING_COST
         } else {
@@ -191,7 +210,7 @@ pub fn split_message(text: &str, limit: usize) -> Vec<String> {
         } else {
             length(line) + 1
         };
-        if current_length + cost + reserve > limit {
+        if !starts_line || current_length + cost + reserve > limit {
             flush(
                 &mut chunks,
                 &mut current,
@@ -208,7 +227,7 @@ pub fn split_message(text: &str, limit: usize) -> Vec<String> {
             length(line) + 1
         };
 
-        if let Some(language) = fence_language(line) {
+        if let Some(language) = fence_language(line).filter(|_| *starts_line) {
             open_language = if open_language.is_none() {
                 Some(language)
             } else {
@@ -247,6 +266,11 @@ fn flush(
     current.clear();
     *current_length = 0;
     if let Some(language) = open_language {
+        let language = if length(language) <= REOPENED_LANGUAGE_LIMIT {
+            language.as_str()
+        } else {
+            ""
+        };
         let reopened = format!("{FENCE}{language}");
         *current_length = length(&reopened);
         current.push(reopened);
