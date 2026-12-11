@@ -873,6 +873,23 @@ impl Shared {
         self.persist();
     }
 
+    /// Holds a slot on a thread's node while its session runs.
+    ///
+    /// A session that closes on its own, by idling out or failing, gives its
+    /// slot back but keeps its node, since the next message in its thread
+    /// resumes it there. Its first event after that takes a slot again. One
+    /// that finds no room still runs, because the node already admitted it.
+    fn hold(&self, placed: &mut Placed, event: &SessionEvent, thread: &str) {
+        let capacity = self.options.placer.capacity();
+        if matches!(event, SessionEvent::Close { .. }) {
+            if let Some(reservation) = placed.reservation.take() {
+                capacity.release(&reservation);
+            }
+        } else if placed.reservation.is_none() {
+            placed.reservation = capacity.try_reserve(&placed.node, thread).ok();
+        }
+    }
+
     /// Keeps each thread's node, and how far it was shown, on disk.
     ///
     /// A start still waiting for its answer is kept too: the node may have
@@ -902,6 +919,9 @@ impl Shared {
     }
 
     /// Registers a thread a previous head placed, and names its node.
+    ///
+    /// No slot is held for it: most kept sessions have long since idled out,
+    /// and one that still runs takes its slot back with its next event.
     fn restore(&self, thread: &str, placement: Placement) -> Option<String> {
         if self.options.placer.node(&placement.node).is_none() {
             self.options.log.warn(
@@ -913,23 +933,7 @@ impl Shared {
             );
             return None;
         }
-        let reservation = self
-            .options
-            .placer
-            .capacity()
-            .try_reserve(&placement.node, thread)
-            .ok();
-        if reservation.is_none() {
-            self.options.log.warn(
-                "a kept thread does not fit its node's capacity, so it is kept \
-                     without a slot and the node may run over its limit",
-                &fields([
-                    ("thread", LogValue::from(thread)),
-                    ("node", LogValue::from(placement.node.as_str())),
-                ]),
-            );
-        }
-        let mut placed = self.placed(&placement.node, thread, None, reservation);
+        let mut placed = self.placed(&placement.node, thread, None, None);
         placed.applied = placement.applied;
         placed.shown.store(placement.applied, Ordering::Relaxed);
         self.lock().threads.insert(thread.to_owned(), placed);
@@ -1284,6 +1288,7 @@ impl Shared {
                     Some(placed) if placed.node == node => {
                         if seq > placed.applied {
                             placed.applied = seq;
+                            self.hold(placed, &event, &thread_id);
                             placed.show(Some(seq), event, &thread_id, &self.options.log);
                         }
                     }

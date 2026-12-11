@@ -180,7 +180,10 @@ Before a node is dialled, the head checks the node's advertised caps for
 summed cap. The fleet cap is the sum at enrolment and stays fixed even if a
 node later advertises more. A node or fleet with no room is skipped as if it
 had refused, so no link opens for a start that cannot be admitted. An admitted
-session holds one slot on its node and on the fleet until it ends.
+session holds one slot on its node and on the fleet until it ends. A session
+that ends on its own, by idling out or failing, gives its slot back but keeps
+its node, since the next message in its thread resumes it there, and its first
+event after that takes a slot again.
 
 When a node's link drops, the head logs it, marks the node lost, and dials it
 again. The first redial waits one second and each failure doubles the wait,
@@ -195,8 +198,10 @@ A head keeps which node runs each thread, and the last event it showed
 there, in `placements.json` in its state directory, written owner-only under
 a temporary name and renamed into place. A restarted head reads it and
 dials each node naming what it showed, so the threads carry on and nothing
-is shown twice. It looks a thread up in chat only when that thread has
-something to show, because looking up an archived thread reopens it. The
+is shown twice. It holds no slot for a kept thread until that thread's
+session says something, since most of them have idled out. It looks a
+thread up in chat only when that thread has something to show, because
+looking up an archived thread reopens it. The
 head asks every linked node for a heartbeat every 15 seconds, which keeps
 fleet status current and writes the file again. A head that dies without
 stopping may repeat up to that much in each thread. A thread whose node is

@@ -1364,6 +1364,73 @@ async fn a_resumed_session_is_shown_after_its_close() {
     assert_eq!(posts(&closed), ["before"]);
 }
 
+/// A session that idles out gives its slot back and keeps its thread, and
+/// takes the slot again once it is resumed.
+#[tokio::test]
+async fn a_closed_session_frees_its_slot_until_it_resumes() {
+    let fleet = fleet(&[("build-1", 1)]);
+    let harness = harness(&fleet, Nodes::with(&[]));
+    harness.start("m-1").await;
+    harness.nodes.push(
+        "build-1",
+        Frame::Event {
+            version: FRAME_VERSION,
+            thread_id: "thread-m-1".to_owned(),
+            seq: 1,
+            event: SessionEvent::Close {
+                reason: EndReason::Idle,
+            },
+        },
+    );
+    let closed = harness.threads.view("thread-m-1");
+    eventually("the close is shown", || closed.is_closed()).await;
+    harness.start("m-2").await;
+    assert!(
+        harness.head.places("thread-m-1"),
+        "the thread keeps its node"
+    );
+    assert_eq!(
+        starts(&harness.nodes.received("build-1")),
+        ["thread-m-1", "thread-m-2"]
+    );
+
+    harness.head.thread_closed("thread-m-2").await;
+    harness
+        .nodes
+        .push("build-1", event("thread-m-1", 2, "resumed"));
+    eventually("the resumed session is shown", || {
+        posts(&harness.threads.view("thread-m-1")) == ["resumed"]
+    })
+    .await;
+    harness.start("m-3").await;
+    assert_eq!(
+        starts(&harness.nodes.received("build-1")),
+        ["thread-m-1", "thread-m-2"],
+        "the resumed session holds the only slot"
+    );
+}
+
+/// A restarted head holds no slot for the threads it kept, since most of
+/// their sessions have idled out.
+#[tokio::test]
+async fn a_restarted_head_holds_no_slot_for_kept_threads() {
+    let fleet = fleet(&[("build-1", 1)]);
+    let first = harness(&fleet, Nodes::with(&[]));
+    first.start("m-1").await;
+    first.head.shutdown().await;
+
+    let second = harness_over(
+        &fleet,
+        Nodes::with(&[]),
+        Arc::clone(&first.threads),
+        Arc::clone(&first.state),
+    );
+    second.head.resume();
+    second.start("m-2").await;
+    assert!(second.head.places("thread-m-1"));
+    assert_eq!(starts(&second.nodes.received("build-1")), ["thread-m-2"]);
+}
+
 /// The head asks its nodes for heartbeats on its own, and keeps how far
 /// each thread was shown on disk without waiting to stop.
 #[tokio::test]
